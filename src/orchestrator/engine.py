@@ -172,7 +172,12 @@ class ProviderSnapshot:
     quota, see ``ROADMAP.md``): empty tuples by default, so any existing
     caller ignoring them is unaffected. ``reset_at`` is kept for backward
     compatibility (the reset timestamps of every quota window, flattened);
-    a new caller should prefer ``quota_windows`` for the full picture."""
+    a new caller should prefer ``quota_windows`` for the full picture.
+
+    For Ollama, ``available`` means the installed inventory was observable.
+    ``installed_models`` and ``loaded_models`` report independent inventories.
+    ``None`` means no observation. An empty tuple is an observed empty list.
+    """
 
     provider: str
     available: bool
@@ -180,6 +185,8 @@ class ProviderSnapshot:
     reset_at: tuple[str, ...] = ()
     quota_windows: tuple[QuotaWindowSnapshot, ...] = ()
     reset_credits: tuple[ResetCreditSnapshot, ...] = ()
+    installed_models: tuple[str, ...] | None = None
+    loaded_models: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,7 +407,7 @@ class OrchestratorEngine:
             adapters = {p: a for p, a in self._provider_adapters.items() if p in providers}
         else:
             try:
-                adapters = resolve_provider_adapters(providers, workers=enabled_workers)
+                adapters = resolve_provider_adapters(providers)
             except ProjectRuntimeError as exc:
                 raise EngineConfigError(str(exc)) from exc
 
@@ -451,6 +458,12 @@ class OrchestratorEngine:
                 ProviderSnapshot(
                     provider=provider, available=state.availability.available, reason=reason,
                     reset_at=reset_at, quota_windows=quota_windows, reset_credits=reset_credits,
+                    installed_models=(
+                        tuple(sorted(state.installed_models)) if state.installed_models is not None else None
+                    ),
+                    loaded_models=(
+                        tuple(sorted(state.loaded_models)) if state.loaded_models is not None else None
+                    ),
                 )
             )
         return tuple(snapshots)

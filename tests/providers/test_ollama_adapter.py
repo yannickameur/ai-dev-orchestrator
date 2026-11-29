@@ -3,12 +3,14 @@
 import asyncio
 import json
 import threading
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import monotonic
 
 import pytest
 
+from orchestrator.adaptive_execution import resolve_profile
 from orchestrator.project_runtime import resolve_provider_adapters
 from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.providers.contracts import ProviderAvailability, ProviderState, UnavailabilityReason
@@ -28,29 +30,33 @@ def _worker(model: str) -> Worker:
 
 
 @pytest.mark.parametrize("body,expected", [
-    (b'{"models":[{"name":"qwen2.5-coder:7b"}]}', True),
-    (b'{"models":[{"name":"other:latest"}]}', False),
-    (b'{"models":[]}', False),
-    (b'{}', False),
-    (b'{"models":"wrong"}', False),
-    (b'{"models":[{}]}', False),
-    (b'not json', False),
+    (b'{"models":[{"name":"qwen2.5-coder:7b"}]}', frozenset({"qwen2.5-coder:7b"})),
+    (b'{"models":[{"model":"other:latest"}]}', frozenset({"other:latest"})),
+    (b'{"models":[]}', frozenset()),
+    (b'{}', None),
+    (b'{"models":"wrong"}', None),
+    (b'{"models":[{}]}', None),
+    (b'not json', None),
 ])
-def test_tags_probe(body: bytes, expected: bool) -> None:
+def test_tags_probe(body: bytes, expected: frozenset[str] | None) -> None:
     calls = []
 
     async def get(url: str, timeout: float):
         calls.append((url, timeout))
-        return 200, body
+        return 200, body if url.endswith("/api/tags") else b'{"models":[]}'
 
-    adapter = OllamaAdapter(required_models=frozenset({"qwen2.5-coder:7b"}), http_get=get, clock=lambda: NOW)
+    adapter = OllamaAdapter(http_get=get, clock=lambda: NOW)
     state = asyncio.run(adapter.probe())
     assert state.provider == "ollama"
     assert state.observed_at == NOW
-    assert state.availability.available is expected
-    assert state.availability.reason == (None if expected else UnavailabilityReason.PROVIDER_ERROR)
+    assert state.availability.available is (expected is not None)
+    assert state.availability.reason == (None if expected is not None else UnavailabilityReason.PROVIDER_ERROR)
+    assert state.installed_models == expected
+    assert state.loaded_models == frozenset()
     assert state.quota_windows == ()
-    assert calls == [("http://localhost:11434/api/tags", 10.0)]
+    assert sorted(calls) == [
+        ("http://localhost:11434/api/ps", 10.0), ("http://localhost:11434/api/tags", 10.0),
+    ]
 
 
 @pytest.mark.parametrize("failure", ["timeout", "connection", "http"])
@@ -90,7 +96,6 @@ def test_default_http_probe_returns_at_deadline_during_slow_response() -> None:
         adapter = OllamaAdapter(
             base_url=f"http://127.0.0.1:{server.server_port}",
             timeout_seconds=0.05,
-            required_models=frozenset({"model:latest"}),
             clock=lambda: NOW,
         )
         started = monotonic()
@@ -103,37 +108,59 @@ def test_default_http_probe_returns_at_deadline_during_slow_response() -> None:
         server.server_close()
 
 
-def test_registry_models_are_passed_to_adapter() -> None:
-    workers = (_worker("qwen2.5-coder:7b"),)
-    adapter = resolve_provider_adapters({"ollama"}, workers=workers)["ollama"]
-    assert isinstance(adapter, OllamaAdapter)
-    assert adapter._required_models == frozenset({"qwen2.5-coder:7b"})
-
-
-def test_probe_uses_codex_oss_endpoint_host(monkeypatch) -> None:
+def test_probe_uses_codex_oss_endpoint_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CODEX_OSS_BASE_URL", "http://ollama.example:11434/v1/")
-    adapter = resolve_provider_adapters({"ollama"}, workers=(_worker("qwen2.5-coder:7b"),))["ollama"]
-    assert adapter._url == "http://ollama.example:11434/api/tags"
+    adapter = resolve_provider_adapters({"ollama"})["ollama"]
+    assert isinstance(adapter, OllamaAdapter)
+    assert adapter._base_url == "http://ollama.example:11434"
 
 
-def test_pulled_but_unloaded_model_is_available() -> None:
+def test_failed_loaded_probe_leaves_installed_inventory_available() -> None:
     async def get(url: str, timeout: float):
-        return 200, json.dumps({"models": [{"name": "qwen2.5-coder:7b"}]}).encode()
+        if url.endswith("/api/ps"):
+            return 503, b""
+        return 200, b'{"models":[{"name":"qwen2.5-coder:7b"}]}'
 
-    state = asyncio.run(OllamaAdapter(required_models=frozenset({"qwen2.5-coder:7b"}), http_get=get).probe())
+    state = asyncio.run(OllamaAdapter(http_get=get).probe())
     assert state.availability.available is True
+    assert state.installed_models == frozenset({"qwen2.5-coder:7b"})
+    assert state.loaded_models is None
+
+
+def test_loaded_inventory_cannot_make_missing_model_eligible() -> None:
+    async def get(url: str, timeout: float):
+        if url.endswith("/api/ps"):
+            return 200, b'{"models":[{"name":"removed:latest"}]}'
+        return 200, b'{"models":[]}'
+
+    cloud = _selection_workers()[-1]
+    manager = _selection_manager(get)
+    selector = WorkerSelector([_worker("removed:latest"), cloud], manager, WorkerSelectionPolicy(preferred_provider="ollama"))
+
+    async def scenario() -> None:
+        state = await manager.get("ollama")
+        assert state.loaded_models == frozenset({"removed:latest"})
+        assert state.installed_models == frozenset()
+        assert await selector.select(WorkerSelectionRequest(required_capabilities={"development"})) is cloud
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("required,listed", [
     ("qwen2.5-coder", "qwen2.5-coder:latest"),
     ("qwen2.5-coder:latest", "qwen2.5-coder"),
+    ("registry.local:11434/team/model", "registry.local:11434/team/model:latest"),
 ])
 def test_bare_model_and_latest_tag_are_equivalent(required: str, listed: str) -> None:
     async def get(url: str, timeout: float):
-        return 200, json.dumps({"models": [{"name": listed}]}).encode()
+        models = [{"name": listed}] if url.endswith("/api/tags") else []
+        return 200, json.dumps({"models": models}).encode()
 
-    state = asyncio.run(OllamaAdapter(required_models=frozenset({required}), http_get=get).probe())
-    assert state.availability.available is True
+    worker = _worker(required)
+    selected = asyncio.run(WorkerSelector([worker], _selection_manager(get)).select(
+        WorkerSelectionRequest(required_capabilities={"development"})
+    ))
+    assert selected is worker
 
 
 def test_failed_local_probe_does_not_block_cloud_selection() -> None:
@@ -167,12 +194,12 @@ def test_failed_refresh_replaces_previous_available_observation() -> None:
     responses = iter((b'{"models":[{"name":"qwen2.5-coder:7b"}]}', b'broken'))
 
     async def get(url: str, timeout: float):
+        if url.endswith("/api/ps"):
+            return 200, b'{"models":[]}'
         return 200, next(responses)
 
     manager = QuotaManager(
-        {"ollama": OllamaAdapter(
-            required_models=frozenset({"qwen2.5-coder:7b"}), http_get=get, clock=lambda: NOW
-        )},
+        {"ollama": OllamaAdapter(http_get=get, clock=lambda: NOW)},
         QuotaPolicy(state_ttl=timedelta(minutes=2)), clock=lambda: NOW,
     )
 
@@ -224,7 +251,7 @@ def _selection_workers(*, second_local: bool = True) -> list[Worker]:
 def _selection_manager(get) -> QuotaManager:
     return QuotaManager(
         {
-            "ollama": OllamaAdapter(required_models=frozenset({"qwen3.5:9b"}), http_get=get, clock=lambda: NOW),
+            "ollama": OllamaAdapter(http_get=get, clock=lambda: NOW),
             "anthropic": _cloud_adapter("anthropic"),
             "openai": _cloud_adapter("openai"),
         },
@@ -292,6 +319,48 @@ def test_local_preference_with_one_qwen_uses_cloud_reviewer() -> None:
         assert (dev_a.worker_id, dev_b.worker_id) == ("qwen_developer", "cloud_anthropic")
 
     asyncio.run(scenario())
+
+
+def test_missing_preferred_model_does_not_disable_other_profiles_or_workers() -> None:
+    async def get(url: str, timeout: float):
+        if url.endswith("/api/ps"):
+            return 200, b'{"models":[]}'
+        return 200, b'{"models":[{"name":"installed:26b"}]}'
+
+    workers = _selection_workers()
+    present = ExecutionProfile("fallback", QualityTier.STANDARD, "installed:26b", cost_rank=1)
+    absent = ExecutionProfile("default", QualityTier.COMPLEX, "absent:35b")
+    workers[0] = replace(workers[0], profiles=(absent, present), default_profile_id="default")
+    workers[1] = replace(workers[1], priority=20)
+    selector = WorkerSelector(workers, _selection_manager(get), WorkerSelectionPolicy(preferred_provider="ollama"))
+
+    async def scenario() -> None:
+        dev_a = await selector.select(WorkerSelectionRequest(required_capabilities={"development"}))
+        assert dev_a.worker_id == workers[0].worker_id
+        assert dev_a.profile() == present
+        assert resolve_profile(dev_a, minimum_quality_tier=QualityTier.STANDARD, recommended_reasoning=None)[0] == present
+        assert workers[0].profile() == absent
+        dev_b = await selector.select(WorkerSelectionRequest(
+            required_capabilities={"development"}, author_worker_id=dev_a.worker_id,
+        ))
+        assert dev_b.worker_id == "cloud_anthropic"
+
+    asyncio.run(scenario())
+
+
+def test_installed_profile_must_satisfy_minimum_quality() -> None:
+    async def get(url: str, timeout: float):
+        return 200, b'{"models":[{"name":"installed:26b"}]}'
+
+    local = _worker("installed:26b")
+    local = replace(local, profiles=local.profiles + (ExecutionProfile("complex", QualityTier.COMPLEX, "missing:35b"),))
+    cloud = replace(_selection_workers()[-1], profiles=(
+        ExecutionProfile("default", QualityTier.COMPLEX, "gpt"),
+    ))
+    selector = WorkerSelector([local, cloud], _selection_manager(get), WorkerSelectionPolicy(preferred_provider="ollama"))
+    assert asyncio.run(selector.select(WorkerSelectionRequest(
+        required_capabilities={"development"}, minimum_quality_tier=QualityTier.COMPLEX,
+    ))) is cloud
 
 
 def test_hard_cross_provider_review_rule_overrides_local_preference() -> None:

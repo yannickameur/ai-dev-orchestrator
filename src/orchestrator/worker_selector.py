@@ -56,13 +56,14 @@ Selection order:
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import IntEnum
 from typing import Iterable, Sequence
 
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
 from orchestrator.providers.contracts import QuotaWindow
+from orchestrator.providers.ollama_adapter import normalize_model_name
 
 
 def _require_non_empty_str(value: object, *, field_name: str) -> None:
@@ -328,12 +329,8 @@ class WorkerSelectionRequest:
     ``minimum_quality_tier`` (Slice 17), when supplied, is the smallest
     additional filter this module accepts: a worker is only a candidate if
     at least one of its declared ``ExecutionProfile``s satisfies
-    ``profile.quality_tier >= minimum_quality_tier``. This module never
-    picks *which* profile — that stays entirely
-    ``orchestrator.adaptive_execution``'s job — it only ever decides
-    whether a worker is capable of reaching that tier *at all*, using the
-    exact same capability/governance/quota pipeline as every other
-    selection (never a second, parallel filtering path).
+    ``profile.quality_tier >= minimum_quality_tier``. Adaptive execution
+    ranks the eligible profiles itself.
     """
 
     required_capabilities: frozenset[str] = field(default_factory=frozenset)
@@ -378,6 +375,7 @@ class ProviderSelectionDiagnostic:
     reason: str
     reset_at: tuple[datetime, ...] = ()
     quota_pressure: float | None = None
+    installed_models: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "reset_at", tuple(sorted(self.reset_at)))
@@ -467,8 +465,27 @@ class WorkerSelector:
 
         candidates = self._filter_by_capabilities_and_governance(request, author)
         diagnostics = await self._diagnose_candidate_providers(candidates)
-        available_by_provider = {d.provider: d.available for d in diagnostics}
-        eligible = [w for w in candidates if available_by_provider.get(w.provider, False)]
+        by_provider = {d.provider: d for d in diagnostics}
+        eligible = []
+        for worker in candidates:
+            diagnostic = by_provider[worker.provider]
+            if not diagnostic.available:
+                continue
+            if worker.provider == "ollama":
+                worker = self._installed_profiles(worker, request, diagnostic.installed_models)
+                if worker is None:
+                    continue
+            eligible.append(worker)
+
+        eligible_providers = {worker.provider for worker in eligible}
+        diagnostics = tuple(
+            replace(diagnostic, available=False, reason=(
+                "model_inventory_unknown" if diagnostic.installed_models is None else "model_not_installed"
+            ))
+            if diagnostic.available and diagnostic.provider not in eligible_providers
+            else diagnostic
+            for diagnostic in diagnostics
+        )
 
         if not eligible:
             raise NoEligibleWorkerError(request, diagnostics=diagnostics)
@@ -493,6 +510,30 @@ class WorkerSelector:
             return self._pick_best(cross_provider, quota_pressure_by_provider)
 
         return self._pick_best(eligible, quota_pressure_by_provider)
+
+    @staticmethod
+    def _installed_profiles(
+        worker: Worker, request: WorkerSelectionRequest, installed: frozenset[str] | None,
+    ) -> Worker | None:
+        if not installed:
+            return None
+        profiles = tuple(profile for profile in worker.profiles if normalize_model_name(profile.model) in installed)
+        capable = [
+            profile for profile in profiles
+            if request.minimum_quality_tier is None or profile.quality_tier >= request.minimum_quality_tier
+        ]
+        if not capable:
+            return None
+        if profiles == worker.profiles:
+            return worker
+        profile_ids = {profile.profile_id for profile in profiles}
+        default_id = worker.default_profile_id
+        if default_id not in profile_ids:
+            default_id = min(capable, key=lambda profile: (profile.cost_rank, profile.profile_id)).profile_id
+        return replace(
+            worker, profiles=profiles, default_profile_id=default_id,
+            estimator_profile_id=worker.estimator_profile_id if worker.estimator_profile_id in profile_ids else None,
+        )
 
     def _preferred_candidates(self, candidates: Sequence[Worker]) -> list[Worker]:
         provider = self._policy.preferred_provider
@@ -567,6 +608,7 @@ class WorkerSelector:
                         quota_pressure=(
                             _known_quota_pressure(result.quota_windows) if available else None
                         ),
+                        installed_models=result.installed_models,
                     )
                 )
         return tuple(diagnostics)

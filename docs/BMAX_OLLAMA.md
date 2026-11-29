@@ -15,8 +15,8 @@ The shared HA-AI Ollama service was not changed.
    the environment that launches AIDO/Ralph to that endpoint's `/v1` URL,
    for example `http://<ollama-host>:11434/v1`. Do not put a machine address
    in `aido.yaml` or the shared worker registry. `OLLAMA_BASE_URL` did not
-   route Codex in the observed smoke test. The engine probes `/api/tags` on
-   the same host after removing `/v1`.
+   route Codex in the observed smoke test. The engine probes `/api/tags`
+   and `/api/ps` on the same host after removing `/v1`.
 2. In the **global** `workers.yaml`, declare two enabled workers with distinct
    `worker_id` values (`qwen_developer`, `qwen_reviewer`), `provider: ollama`,
    `backend: codex`, the `development` capability, and profiles using a model
@@ -32,6 +32,11 @@ The shared HA-AI Ollama service was not changed.
    This preference belongs to the global registry, not a project manifest.
    It does not override availability, capability, or author/reviewer
    separation. See [worker selection](PROJECT_CONFIG.md#worker-selection).
+   Ollama profiles are eligible only if their exact model tag appears in
+   `/api/tags`. A missing default profile can be replaced by an eligible
+   profile on the same worker. The selector uses the lowest configured
+   `cost_rank` and then the profile ID to resolve ties. With no eligible
+   local profile, selection continues with the remaining providers.
 3. The engine passes `--oss --local-provider ollama`,
    `-c model_provider="ollama"`, `--disable goals`, `--disable apps`, and
    `-c web_search="disabled"` to Codex for Ollama workers. The provider setting
@@ -49,6 +54,13 @@ small work items and inspect `/api/ps` during the real run; do not claim 16K
 capacity from a warmup alone. Avoid running two model sessions concurrently
 on this 32 GB machine. A pulled model need not already be loaded in RAM for
 the availability probe to pass.
+
+`OrchestratorEngine.probe_workers()` reports `installed_models` from
+`/api/tags` and `loaded_models` from `/api/ps`. An empty inventory is a
+successful observation. `None` means the inventory could not be observed
+or the provider does not report it. The probe does not run inference.
+Check compatibility and effective inference limits in the governed
+Ralph/Codex acceptance.
 
 The first governed attempt stalled while Ralph injected its built-in skill
 reference into that 4096-token context. For Ollama Codex workers, AIDO now
