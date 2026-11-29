@@ -112,10 +112,14 @@ view_image = false
 skill_search = false
 ```
 
-In `instructions.txt`, use a short instruction such as: “Complete the assigned
-coding task using the available tools. Stay in the repository, respect
-sandbox permissions, verify any changes, and follow the task's Ralph event
-instructions.” The ordinary shell tool remains enabled. Run small tasks and
+Use the following short instruction in `instructions.txt`:
+
+> Complete the assigned coding task using the available tools. If Ralph points
+> to a temporary task file, immediately read that exact file with cat. Work in
+> the repository, respect sandbox permissions, verify changes, and follow
+> Ralph's event instructions. Keep shell output and tool calls small.
+
+The ordinary shell tool remains enabled. Run small tasks and
 verify the actual prompt size in Ollama's runner log. The context budget
 includes the prompt, tool schemas, tool results, and subsequent conversation.
 Keep at least 6 GiB available before starting. On the dedicated instance,
