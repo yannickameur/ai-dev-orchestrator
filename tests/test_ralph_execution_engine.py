@@ -169,11 +169,6 @@ class TestParseRalphEventsOffline:
         assert events[0].iteration is None
         assert events[0].hat is None
 
-    def test_nanosecond_timestamp_is_parsed(self) -> None:
-        lines = ['{"payload":"review_candidate.py","topic":"review.ready","ts":"2026-09-12T13:30:55.703784543+00:00"}']
-        events = parse_ralph_events(lines)
-        assert events[0].timestamp.tzinfo is not None
-
     @pytest.mark.parametrize("timestamp, expected", [
         ("2026-09-12T13:30:55Z", "2026-09-12T13:30:55+00:00"),
         ("2026-09-12T13:30:55.703784543Z", "2026-09-12T13:30:55.703784+00:00"),

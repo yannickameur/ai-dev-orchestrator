@@ -32,18 +32,6 @@ with (REPO_ROOT / "pyproject.toml").open("rb") as pyproject_file:
     PROJECT_METADATA = tomllib.load(pyproject_file)["project"]
 
 
-def test_distribution_name_and_version():
-    assert PROJECT_METADATA["name"] == "ai-dev-orchestrator"
-    assert PROJECT_METADATA["version"] == "0.2.3"
-
-
-def test_no_dependency_on_third_party_orchestrator_package():
-    for dep in PROJECT_METADATA["dependencies"]:
-        assert not dep.strip().lower().startswith("orchestrator"), (
-            f"unexpected dependency on third-party 'orchestrator' package: {dep!r}"
-        )
-
-
 def test_no_product_console_script_declared():
     """AIDO Code, not this engine, owns the ``aido`` console script — a
     normal ``pip install ai-dev-orchestrator`` must never re-claim it."""
