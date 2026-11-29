@@ -126,6 +126,14 @@ Keep at least 6 GiB available before starting. On the dedicated instance,
 verify a 4096-token context, a batch of 128, and limits of one concurrent
 request and one loaded model before qualification.
 
+For an isolated CPU qualification with Ollama 0.40.19, set
+`LLAMA_ARG_CACHE_RAM=0` and `LLAMA_ARG_CTX_CHECKPOINTS=0` in the temporary
+Ollama process environment. Its bundled llama-server otherwise allows an
+8 GiB prompt cache and 32 context checkpoints per slot. Disabling them can
+add prompt processing time. Confirm the settings and the RAM margin in the
+next short recipe before relying on them. Keep the 6 GiB guard on Linux
+`MemAvailable` (an estimate of RAM available without swapping).
+
 ## Rollback
 
 Remove `selection.preferred_provider: ollama` from the global registry to
