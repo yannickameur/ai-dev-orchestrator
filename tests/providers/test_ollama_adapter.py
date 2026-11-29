@@ -396,3 +396,28 @@ def test_without_opt_in_cloud_and_cross_provider_preference_remain() -> None:
         assert (dev_a.worker_id, dev_b.worker_id) == ("cloud_anthropic", "cloud_openai")
 
     asyncio.run(scenario())
+
+
+def test_missing_estimator_profile_falls_back_to_cloud() -> None:
+    async def get(url: str, timeout: float):
+        return 200, b'{"models":[{"name":"installed:26b"}]}'
+
+    local = _worker("installed:26b")
+    capability = frozenset({"complexity_estimation"})
+    local = replace(
+        local, capabilities=local.capabilities | capability, estimator_profile_id="estimate",
+        profiles=local.profiles + (ExecutionProfile("estimate", QualityTier.STANDARD, "missing:35b"),),
+    )
+    cloud = _selection_workers()[-1]
+    cloud = replace(cloud, capabilities=cloud.capabilities | capability, estimator_profile_id=cloud.default_profile_id)
+    selector = WorkerSelector([local, cloud], _selection_manager(get), WorkerSelectionPolicy(preferred_provider="ollama"))
+    assert asyncio.run(selector.select(WorkerSelectionRequest(required_capabilities=capability))) is cloud
+
+
+def test_explicit_required_models_preserve_probe_contract() -> None:
+    async def get(url: str, timeout: float):
+        return 200, b'{"models":[{"name":"installed:26b"}]}'
+
+    state = asyncio.run(OllamaAdapter(required_models=frozenset({"missing:35b"}), http_get=get).probe())
+    assert not state.availability.available
+    assert state.installed_models == frozenset({"installed:26b"})

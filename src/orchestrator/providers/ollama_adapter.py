@@ -78,6 +78,7 @@ class OllamaAdapter(ProviderAdapter):
         *,
         base_url: str = "http://localhost:11434",
         timeout_seconds: float = 10.0,
+        required_models: frozenset[str] = frozenset(),
         http_get: HttpGet | None = None,
         clock: Clock | None = None,
     ) -> None:
@@ -85,6 +86,7 @@ class OllamaAdapter(ProviderAdapter):
             raise ValueError("timeout_seconds must be finite and positive")
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
+        self._required_models = frozenset(map(normalize_model_name, required_models))
         self._http_get = http_get or _default_http_get
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
@@ -101,7 +103,7 @@ class OllamaAdapter(ProviderAdapter):
         installed, loaded = await asyncio.gather(
             self._probe_models("/api/tags"), self._probe_models("/api/ps"),
         )
-        available = installed is not None
+        available = installed is not None and self._required_models <= installed
         observed_at = self._clock()
         return ProviderState(
             provider="ollama",

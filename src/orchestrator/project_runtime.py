@@ -55,7 +55,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import Callable, Iterable
 
 from orchestrator.execution_store import ExecutionStore
 from orchestrator.git_governance import GitGovernancePolicy, GitGovernanceService, GitWorkItemStore
@@ -80,7 +80,7 @@ from orchestrator.ralph_execution_engine import RalphExecutionEngine
 from orchestrator.validation import QualityGateRunner, ValidationStore
 from orchestrator.wait import WaitStore
 from orchestrator.worker_registry import WorkerRegistry
-from orchestrator.worker_selector import WorkerSelector
+from orchestrator.worker_selector import Worker, WorkerSelector
 
 Clock = Callable[[], datetime]
 
@@ -151,12 +151,15 @@ class ConfigRuntimeConflictError(ProjectRuntimeError):
     historical Project/MVP/WorkItem definition."""
 
 
-def resolve_provider_adapters(providers: set[str]) -> dict[str, ProviderAdapter]:
+def resolve_provider_adapters(
+    providers: set[str], *, workers: Iterable[Worker] = (),
+) -> dict[str, ProviderAdapter]:
     """Builds one real provider adapter per name in ``providers`` from the
     explicit factory table above. Public (P13, ROADMAP.md): also the
     primitive ``orchestrator.engine.OrchestratorEngine.probe_workers()``
     reuses for an explicit, on-demand provider probe, never a second,
-    parallel way to resolve a provider adapter."""
+    parallel way to resolve a provider adapter. Explicit callers can still
+    opt into the original aggregate probe with ``workers``."""
     adapters: dict[str, ProviderAdapter] = {}
     for provider in sorted(providers):
         factory = _PROVIDER_ADAPTER_FACTORIES.get(provider)
@@ -169,7 +172,11 @@ def resolve_provider_adapters(providers: set[str]) -> dict[str, ProviderAdapter]
                 base_url = os.environ.get("CODEX_OSS_BASE_URL", "http://localhost:11434").rstrip("/")
                 if base_url.endswith("/v1"):
                     base_url = base_url[:-3]
-                adapters[provider] = factory(base_url=base_url)
+                required_models = frozenset(
+                    profile.model for worker in workers if worker.provider == "ollama"
+                    for profile in worker.profiles
+                )
+                adapters[provider] = factory(base_url=base_url, required_models=required_models)
             else:
                 adapters[provider] = factory()
         except ProviderConfigError as exc:

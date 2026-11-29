@@ -524,9 +524,14 @@ class WorkerSelector:
         ]
         if not capable:
             return None
+        profile_ids = {profile.profile_id for profile in profiles}
+        if (
+            "complexity_estimation" in request.required_capabilities
+            and worker.estimator_profile_id not in profile_ids
+        ):
+            return None
         if profiles == worker.profiles:
             return worker
-        profile_ids = {profile.profile_id for profile in profiles}
         default_id = worker.default_profile_id
         if default_id not in profile_ids:
             default_id = min(capable, key=lambda profile: (profile.cost_rank, profile.profile_id)).profile_id
