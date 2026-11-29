@@ -149,7 +149,7 @@ from typing import Callable
 from orchestrator.adaptive_execution import AdaptiveExecutionSelector
 from orchestrator.complexity_estimation import ComplexityEstimationRequest
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
-from orchestrator.execution_store import ExecutionRecord, ExecutionStatus, ExecutionStore, UnknownExecutionError
+from orchestrator.execution_store import ExecutionRecord, ExecutionStatus, ExecutionStore
 from orchestrator.git_governance import (
     RALPH_RUNTIME_NOISE_PREFIXES,
     GitGovernanceError,
@@ -1556,28 +1556,6 @@ class MVPManager:
         if left is not None:
             text += f"\nRecovery attempts remaining after this one: {left}. Do not redo work already verified."
         return text
-
-    def _find_last_developer_handoff(self, work_item_id: str) -> HandoffRecord | None:
-        """The most recent handoff that came out of an actual development-role execution.
-
-        Deliberately NOT ``HandoffStore.latest_for_work_item``: a recovery
-        handoff created for an orphaned/interrupted *review* execution
-        records the reviewer's own identity as an audit fact and can be
-        the most recent handoff overall — using it as "the author" would
-        be wrong (and could even make a reviewer equal its own author).
-        Requires ``execution_store`` (only called when recovery is
-        configured).
-        """
-        for handoff in reversed(self._handoff_store.list_for_work_item(work_item_id)):
-            if handoff.execution_id is None:
-                continue
-            try:
-                execution = self._execution_store.get(handoff.execution_id)
-            except UnknownExecutionError:
-                continue
-            if execution.role == DEFAULT_WORK_ITEM_ROLE:
-                return handoff
-        return None
 
     def _record_dev_wait(
         self, *, project_id: str, mvp_id: str, work_item: WorkItem, is_rework: bool,
