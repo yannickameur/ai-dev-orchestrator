@@ -2414,8 +2414,9 @@ def test_git_progress_ignores_reads_staging_and_ralph_noise(tmp_path: Path) -> N
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
     file = tmp_path / "result.txt"
-    file.write_text("baseline")
-    git("add", "result.txt")
+    (tmp_path / ".gitattributes").write_text("*.txt text eol=crlf\n")
+    file.write_bytes(b"baseline\r\n")
+    git("add", ".gitattributes", "result.txt")
     git("commit", "-qm", "baseline")
     baseline = _git_progress_state(tmp_path)
     assert baseline is not None

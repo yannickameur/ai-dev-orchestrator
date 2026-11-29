@@ -627,10 +627,12 @@ def _git_progress_state(workspace: Path) -> tuple[bytes, tuple[tuple[bytes, str 
         for entry in git("ls-tree", "-z", head).split(b"\0"):
             if entry and entry.partition(b"\t")[2] != b".ralph":
                 tree.update(entry + b"\0")
-        entries = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
-                      "--", ".", ":(exclude).ralph").split(b"\0")
+        paths_to_check = ("--", ".", ":(exclude).ralph")
+        edited = git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", head,
+                     *paths_to_check)
+        untracked = git("ls-files", "--others", "--exclude-standard", "-z", *paths_to_check)
         # shortcut: bound polling I/O; large or numerous edits become evidence when committed.
-        paths = [entry[3:] for entry in entries[:128] if entry[3:]]
+        paths = sorted(set((edited + untracked).split(b"\0")) - {b""})[:128]
         baseline = {}
         if paths:
             tracked = git("--literal-pathspecs", "ls-tree", "-r", "-z", head, "--", *map(os.fsdecode, paths))
