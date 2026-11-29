@@ -90,6 +90,38 @@ event; neither may produce PASS. Confirm unknown local quota stays unknown
 and cloud workers remain selectable. A single Codex smoke test cannot satisfy
 these gates.
 
+## Codex profile for 4096-token local runs
+
+For Ollama workers using Codex, set `AIDO_OLLAMA_CODEX_HOME` to the absolute
+path of a separate Codex home when launching AIDO. Only those worker
+subprocesses receive this home. Keep the regular Codex home for cloud workers.
+Point `CODEX_OSS_BASE_URL` at the dedicated Ollama endpoint. Keep the registry
+model configurable and use Ralph's existing local settings for tasks, skills
+and memories.
+
+Create the local home's `config.toml` with:
+
+```toml
+model_instructions_file = "/absolute/path/to/instructions.txt"
+
+[features]
+multi_agent = false
+unified_exec = false
+image_generation = false
+view_image = false
+skill_search = false
+```
+
+In `instructions.txt`, use a short instruction such as: “Complete the assigned
+coding task using the available tools. Stay in the repository, respect
+sandbox permissions, verify any changes, and follow the task's Ralph event
+instructions.” The ordinary shell tool remains enabled. Run small tasks and
+verify the actual prompt size in Ollama's runner log. The context budget
+includes the prompt, tool schemas, tool results, and subsequent conversation.
+Keep at least 6 GiB available before starting. On the dedicated instance,
+verify a 4096-token context, a batch of 128, and limits of one concurrent
+request and one loaded model before qualification.
+
 ## Rollback
 
 Remove `selection.preferred_provider: ollama` from the global registry to

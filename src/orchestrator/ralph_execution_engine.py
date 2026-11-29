@@ -911,6 +911,14 @@ def _worker_git_identity_env(worker: Worker) -> dict[str, str]:
     }
 
 
+def _worker_subprocess_env(worker: Worker) -> dict[str, str]:
+    env = _worker_git_identity_env(worker)
+    local_home = os.environ.get("AIDO_OLLAMA_CODEX_HOME")
+    if local_home and worker.provider == "ollama" and worker.backend == "codex":
+        env["CODEX_HOME"] = local_home
+    return env
+
+
 def _worker_git_identity_name_email(worker: Worker) -> tuple[str, str]:
     return worker.display_name, f"{worker.worker_id}@{_WORKER_GIT_EMAIL_DOMAIN}"
 
@@ -1260,7 +1268,7 @@ class RalphExecutionEngine:
                         # unless an output observer is explicitly set.
                         exit_code, stdout, stderr = await _default_subprocess_runner(
                             args, request.workspace, request.timeout_seconds,
-                            env=_worker_git_identity_env(request.worker),
+                            env=_worker_subprocess_env(request.worker),
                             on_output=observer, on_heartbeat=heartbeat,
                         )
                     elif (observer is not None and _accepts_on_output(self._run_subprocess)) or (

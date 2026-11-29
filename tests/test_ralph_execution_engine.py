@@ -48,6 +48,7 @@ from orchestrator.ralph_execution_engine import (
     _codex_permission_args,
     _default_subprocess_runner,
     _worker_git_identity_env,
+    _worker_subprocess_env,
     parse_ralph_events,
     scoped_worker_git_identity,
 )
@@ -1015,6 +1016,18 @@ class TestWorkerGitIdentity:
         env = _worker_git_identity_env(_victor())
         assert env["GIT_AUTHOR_NAME"] == "Victor"
         assert env["GIT_COMMITTER_NAME"] == "Victor"
+
+    def test_local_codex_home_override_is_scoped(self, monkeypatch, tmp_path) -> None:
+        local = _victor(provider="ollama", reasoning_effort=None)
+        monkeypatch.delenv("AIDO_OLLAMA_CODEX_HOME", raising=False)
+        assert _worker_subprocess_env(local) == _worker_git_identity_env(local)
+
+        monkeypatch.setenv("AIDO_OLLAMA_CODEX_HOME", str(tmp_path))
+        assert _worker_subprocess_env(local) == {
+            **_worker_git_identity_env(local), "CODEX_HOME": str(tmp_path),
+        }
+        assert _worker_subprocess_env(_victor()) == _worker_git_identity_env(_victor())
+        assert _worker_subprocess_env(_alice()) == _worker_git_identity_env(_alice())
 
     def test_email_is_deterministic_and_technical(self) -> None:
         env = _worker_git_identity_env(_alice())
