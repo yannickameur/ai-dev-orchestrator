@@ -589,3 +589,18 @@ class TestOptionalWorkersSection:
         assert config.workers_registry_path is not None
         registry = config.load_worker_registry()
         assert [w.worker_id for w in registry.all_workers()] == ["alice"]
+
+
+def test_execution_policy_configures_sliding_and_absolute_deadlines(tmp_path: Path) -> None:
+    path = _minimal_project(tmp_path)
+    original = path.read_text()
+    defaults = ProjectConfig.load(path).execution
+    assert (defaults.progress_timeout_seconds, defaults.attempt_timeout_seconds) == (300, 1800)
+
+    path.write_text(original.replace("permission_mode: standard", "permission_mode: standard\n  progress_timeout_seconds: 60\n  attempt_timeout_seconds: 120"))
+    override = ProjectConfig.load(path).execution
+    assert (override.progress_timeout_seconds, override.attempt_timeout_seconds) == (60, 120)
+
+    path.write_text(path.read_text().replace("attempt_timeout_seconds: 120", "attempt_timeout_seconds: 1801"))
+    with pytest.raises(InvalidProjectConfigError, match="attempt_timeout_seconds"):
+        ProjectConfig.load(path)

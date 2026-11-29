@@ -71,7 +71,9 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
-from orchestrator.execution_policy import ExecutionPermissionMode
+from orchestrator.execution_policy import (
+    DEFAULT_PROGRESS_TIMEOUT_SECONDS, MAX_ATTEMPT_SECONDS, ExecutionPermissionMode,
+)
 from orchestrator.validation import ValidationCommand, ValidationKind
 from orchestrator.worker_registry import WorkerRegistry, WorkerRegistryError
 
@@ -86,7 +88,7 @@ _TOP_LEVEL_KEYS = frozenset({
 })
 _PROJECT_KEYS = frozenset({"id", "name", "workspace", "state_dir"})
 _WORKERS_KEYS = frozenset({"registry"})
-_EXECUTION_KEYS = frozenset({"permission_mode"})
+_EXECUTION_KEYS = frozenset({"permission_mode", "progress_timeout_seconds", "attempt_timeout_seconds"})
 _GIT_KEYS = frozenset({"base_branch"})
 _MVP_KEYS = frozenset({"id", "objective", "acceptance_criteria"})
 _WORK_ITEM_KEYS = frozenset({"id", "title", "required_capabilities", "dependencies", "acceptance_criteria"})
@@ -259,10 +261,24 @@ def _is_inside_git_work_tree(path: Path) -> bool:
 class ExecutionConfig:
     """Project-controlled worker execution permission policy (P12)."""
 
-    __slots__ = ("permission_mode",)
+    __slots__ = ("permission_mode", "progress_timeout_seconds", "attempt_timeout_seconds")
 
-    def __init__(self, *, permission_mode: ExecutionPermissionMode) -> None:
+    def __init__(
+        self, *, permission_mode: ExecutionPermissionMode,
+        progress_timeout_seconds: int = DEFAULT_PROGRESS_TIMEOUT_SECONDS,
+        attempt_timeout_seconds: int = MAX_ATTEMPT_SECONDS,
+    ) -> None:
+        for name, value in (
+            ("progress_timeout_seconds", progress_timeout_seconds),
+            ("attempt_timeout_seconds", attempt_timeout_seconds),
+        ):
+            if type(value) is not int or not 1 <= value <= MAX_ATTEMPT_SECONDS:
+                raise InvalidProjectConfigError(f"execution.{name} must be an integer in 1..{MAX_ATTEMPT_SECONDS}")
+        if progress_timeout_seconds > attempt_timeout_seconds:
+            raise InvalidProjectConfigError("execution.progress_timeout_seconds exceeds attempt_timeout_seconds")
         self.permission_mode = permission_mode
+        self.progress_timeout_seconds = progress_timeout_seconds
+        self.attempt_timeout_seconds = attempt_timeout_seconds
 
 
 class GitConfig:
@@ -489,7 +505,11 @@ class ProjectConfig:
         permission_mode = _parse_permission_mode(
             execution_data.get("permission_mode"), context="execution.permission_mode"
         )
-        execution = ExecutionConfig(permission_mode=permission_mode)
+        execution = ExecutionConfig(
+            permission_mode=permission_mode,
+            progress_timeout_seconds=execution_data.get("progress_timeout_seconds", DEFAULT_PROGRESS_TIMEOUT_SECONDS),
+            attempt_timeout_seconds=execution_data.get("attempt_timeout_seconds", MAX_ATTEMPT_SECONDS),
+        )
 
         git_data = top.get("git", {})
         git_data = _require_mapping(git_data, context="git")

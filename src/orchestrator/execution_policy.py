@@ -1,8 +1,7 @@
 """execution_policy — provider-neutral worker execution permission policy.
 
-``ExecutionPermissionMode`` is the *only* generic concept this module
-defines: how permissive a worker is allowed to be when Ralph actually
-launches it. It knows nothing about Claude/Codex/Vibe CLI flags — that
+``ExecutionPermissionMode`` defines how permissive a worker is allowed to
+be when Ralph launches it. It knows nothing about Claude/Codex/Vibe CLI flags — that
 translation lives exclusively at the execution/backend boundary
 (``orchestrator.ralph_execution_engine``), never here, never in
 ``MVPManager``, never in ``WorkerSelector``. See ROADMAP.md for the
@@ -27,6 +26,9 @@ module has no notion of credentials at all.
 from __future__ import annotations
 
 from enum import Enum
+
+DEFAULT_PROGRESS_TIMEOUT_SECONDS = 300
+MAX_ATTEMPT_SECONDS = 1800
 
 
 class ExecutionPermissionMode(str, Enum):

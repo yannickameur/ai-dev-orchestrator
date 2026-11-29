@@ -45,6 +45,10 @@ class StopCause(str, Enum):
     MAX_ITERATIONS = "max_iterations"
     TIMEOUT = "timeout"
     INACTIVITY = "inactivity"
+    STAGNATION = "stagnation"
+    CONTEXT_ERROR = "context_error"
+    MEMORY_ERROR = "memory_error"
+    PROVIDER_ERROR = "provider_error"
     TECHNICAL_ERROR = "technical_error"
     INCONSISTENT_EVENTS = "inconsistent_events"
     #: An attributed, valid ``work.failed``: a genuine business failure.
@@ -59,11 +63,18 @@ def classify_stop(result: ExecutionResult) -> StopCause:
     if result.record.status is ExecutionStatus.INTERRUPTED:
         if result.interruption_reason == "inactivity":
             return StopCause.INACTIVITY
+        if result.interruption_reason == "stagnation":
+            return StopCause.STAGNATION
         return StopCause.TIMEOUT
     if result.event_anomaly is not None:
         return StopCause.INCONSISTENT_EVENTS
     if _determine_verdict(result.events, success_topics=_SUCCESS, failure_topics=_FAILURE) is False:
         return StopCause.EXPLICIT_FAILURE
-    if ralph_termination(result.events)[0] == "max_iterations":
+    if result.backend_failure in ("context", "memory", "provider"):
+        return StopCause(f"{result.backend_failure}_error")
+    reason, _ = ralph_termination(result.events)
+    if reason == "max_runtime_seconds":
+        return StopCause.TIMEOUT
+    if reason == "max_iterations":
         return StopCause.MAX_ITERATIONS
     return StopCause.TECHNICAL_ERROR

@@ -279,6 +279,8 @@ class ProjectRuntime:
                 wait_store=wait_store, execution_store=execution_store, git_governance_service=git_service,
                 qa_engine=qa_engine, qa_policy=QAPolicy(), qa_run_store=qa_run_store,
                 qa_protected_paths=config.qa_protected_paths,
+                timeout_seconds=config.execution.attempt_timeout_seconds,
+                progress_timeout_seconds=config.execution.progress_timeout_seconds,
                 clock=clock,
             )
         except Exception:

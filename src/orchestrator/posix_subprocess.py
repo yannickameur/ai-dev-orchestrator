@@ -37,7 +37,7 @@ import os
 import signal
 import time
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Awaitable, Callable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -69,12 +69,27 @@ class SubprocessInactivityError(asyncio.TimeoutError):
     """No stdout or stderr bytes arrived within the configured interval."""
 
 
+class SubprocessProgressTimeoutError(asyncio.TimeoutError):
+    """No verified progress within the configured interval."""
+
+
+async def _watch_progress(probe: Callable[[], Awaitable[bool]], timeout: float, progress: list[float]) -> None:
+    while True:
+        await asyncio.sleep(min(2.0, timeout / 3))
+        if await probe():
+            now = time.monotonic()
+            if now < progress[0] + timeout:
+                progress[0] = now
+
+
 async def run_in_new_process_group(
     argv: Sequence[str], cwd: Path, timeout: float, *, env: Mapping[str, str] | None = None,
     on_output: OutputObserver | None = None,
     on_heartbeat: HeartbeatObserver | None = None,
     heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     inactivity_timeout: float | None = None,
+    progress_timeout: float | None = None,
+    progress_probe: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Runs ``argv`` in its own POSIX session/process group
     (``start_new_session=True``) so the whole group — not just the
@@ -107,48 +122,67 @@ async def run_in_new_process_group(
     """
     if inactivity_timeout is not None and inactivity_timeout <= 0:
         raise ValueError("inactivity_timeout must be positive")
+    if (progress_timeout is None) != (progress_probe is None) or (
+        progress_timeout is not None and progress_timeout <= 0
+    ):
+        raise ValueError("progress_timeout and progress_probe must be configured together")
     process = await asyncio.create_subprocess_exec(
         *argv, cwd=str(cwd), env=dict(env) if env is not None else None,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
     communication: asyncio.Task[tuple[bytes, bytes]] | None = None
+    watcher: asyncio.Task[None] | None = None
     try:
-        if on_output is None and on_heartbeat is None and inactivity_timeout is None:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        elif inactivity_timeout is not None:
+        if inactivity_timeout is not None or progress_timeout is not None:
             started = time.monotonic()
             output_activity = [started]
+            progress = [started]
             communication = asyncio.create_task(_communicate_observed(
                 process, on_output, on_heartbeat, heartbeat_interval, output_activity,
             ))
+            watched = [communication]
+            if progress_probe is not None and progress_timeout is not None:
+                watcher = asyncio.create_task(_watch_progress(progress_probe, progress_timeout, progress))
+                watched.append(watcher)
             deadline = started + timeout
             while True:
                 now = time.monotonic()
                 if now >= deadline:
                     raise asyncio.TimeoutError
-                if now >= output_activity[0] + inactivity_timeout:
-                    raise SubprocessInactivityError
+                if watcher is not None and watcher.done():
+                    watcher.result()
                 if communication.done():
                     stdout, stderr = communication.result()
                     break
-                try:
-                    await asyncio.wait_for(
-                        asyncio.shield(communication),
-                        min(deadline - now, output_activity[0] + inactivity_timeout - now),
-                    )
-                except asyncio.TimeoutError:
-                    continue
+                remaining = deadline - now
+                if inactivity_timeout is not None:
+                    idle = output_activity[0] + inactivity_timeout - now
+                    if idle <= 0:
+                        raise SubprocessInactivityError
+                    remaining = min(remaining, idle)
+                if progress_timeout is not None:
+                    idle = progress[0] + progress_timeout - now
+                    if idle <= 0:
+                        raise SubprocessProgressTimeoutError
+                    remaining = min(remaining, idle)
+                await asyncio.wait(watched, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+        elif on_output is None and on_heartbeat is None:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
         else:
             stdout, stderr = await asyncio.wait_for(
                 _communicate_observed(process, on_output, on_heartbeat, heartbeat_interval), timeout=timeout,
             )
-    except (asyncio.TimeoutError, asyncio.CancelledError):
+    except (Exception, asyncio.CancelledError):
         if communication is not None:
             communication.cancel()
             await asyncio.gather(communication, return_exceptions=True)
         await _terminate_process_group(process)
         raise
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
     return process.returncode, stdout, stderr
 
 

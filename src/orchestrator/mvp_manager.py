@@ -146,6 +146,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from orchestrator.execution_policy import DEFAULT_PROGRESS_TIMEOUT_SECONDS, MAX_ATTEMPT_SECONDS
 from orchestrator.adaptive_execution import AdaptiveExecutionSelector
 from orchestrator.complexity_estimation import ComplexityEstimationRequest
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
@@ -211,7 +212,7 @@ Clock = Callable[[], datetime]
 IdFactory = Callable[[], str]
 
 DEFAULT_WORK_ITEM_ROLE = "developer"
-DEFAULT_TIMEOUT_SECONDS = 900.0
+DEFAULT_TIMEOUT_SECONDS = MAX_ATTEMPT_SECONDS
 #: Hotfix #58 — bounded automatic recovery of a recoverable stop (Ralph
 #: ``max_iterations``, timeout, technical error, inconsistent events).
 DEFAULT_MAX_STOP_RECOVERIES = 2
@@ -268,6 +269,8 @@ def _build_failure_diagnostic(
     summary = f"{termination}; {outcome}; {exit_part}."
     if result.record.status is ExecutionStatus.INTERRUPTED:
         summary = f"Execution interrupted ({result.interruption_reason or 'timeout or cancellation'}); {summary}"
+    if result.backend_failure is not None:
+        summary = f"Backend error ({result.backend_failure}); {summary}"
     return FailureDiagnostic(
         work_item_id=work_item_id, phase=phase, execution_id=result.record.execution_id,
         worker_id=worker.worker_id, worker_display_name=worker.display_name,
@@ -429,6 +432,7 @@ class MVPManager:
         clock: Clock | None = None,
         id_factory: IdFactory | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        progress_timeout_seconds: float = DEFAULT_PROGRESS_TIMEOUT_SECONDS,
         max_stop_recoveries: int = DEFAULT_MAX_STOP_RECOVERIES,
         recovery_budget_seconds: float = DEFAULT_RECOVERY_BUDGET_SECONDS,
     ) -> None:
@@ -439,6 +443,7 @@ class MVPManager:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._id_factory = id_factory or _default_id_factory
         self._timeout_seconds = timeout_seconds
+        self._progress_timeout_seconds = progress_timeout_seconds
         self._max_stop_recoveries = max_stop_recoveries
         self._recovery_budget_seconds = recovery_budget_seconds
         self._wait_store = wait_store
@@ -778,6 +783,7 @@ class MVPManager:
             failure_topics=frozenset({FAILURE_TOPIC}), timeout_seconds=self._timeout_seconds,
             model=model, reasoning_effort=reasoning_effort,
             output_observer=observe_output, heartbeat_observer=observe_heartbeat,
+            progress_timeout_seconds=self._progress_timeout_seconds,
         )
         if on_event is not None:
             on_event(EngineEvent(
@@ -824,6 +830,8 @@ class MVPManager:
         if on_event is not None:
             if result.interruption_reason == "inactivity":
                 deliver("execution.inactivity", {"reason": "no_subprocess_output"})
+            elif result.interruption_reason == "stagnation":
+                deliver("execution.stagnation", {"reason": "no_verified_progress"})
             outcome_kind = {
                 ExecutionStatus.SUCCEEDED: "completed",
                 ExecutionStatus.INTERRUPTED: "interrupted",
