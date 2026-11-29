@@ -403,7 +403,7 @@ def test_missing_estimator_profile_falls_back_to_cloud() -> None:
         return 200, b'{"models":[{"name":"installed:26b"}]}'
 
     local = _worker("installed:26b")
-    capability = frozenset({"complexity_estimation"})
+    capability = frozenset({"custom_estimation"})
     local = replace(
         local, capabilities=local.capabilities | capability, estimator_profile_id="estimate",
         profiles=local.profiles + (ExecutionProfile("estimate", QualityTier.STANDARD, "missing:35b"),),
@@ -411,7 +411,9 @@ def test_missing_estimator_profile_falls_back_to_cloud() -> None:
     cloud = _selection_workers()[-1]
     cloud = replace(cloud, capabilities=cloud.capabilities | capability, estimator_profile_id=cloud.default_profile_id)
     selector = WorkerSelector([local, cloud], _selection_manager(get), WorkerSelectionPolicy(preferred_provider="ollama"))
-    assert asyncio.run(selector.select(WorkerSelectionRequest(required_capabilities=capability))) is cloud
+    assert asyncio.run(selector.select(WorkerSelectionRequest(
+        required_capabilities=capability, require_installed_estimator_profile=True,
+    ))) is cloud
 
 
 def test_explicit_required_models_preserve_probe_contract() -> None:

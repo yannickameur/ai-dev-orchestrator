@@ -638,5 +638,8 @@ class ExecutionRecommendationService:
         # arbitrary other Worker. Capability/governance/quota filtering is
         # entirely WorkerSelector's, never duplicated here.
         return await self._worker_selector.select(
-            WorkerSelectionRequest(required_capabilities=frozenset({self._estimator_capability}))
+            WorkerSelectionRequest(
+                required_capabilities=frozenset({self._estimator_capability}),
+                require_installed_estimator_profile=True,
+            )
         )

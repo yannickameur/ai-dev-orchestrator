@@ -337,6 +337,7 @@ class WorkerSelectionRequest:
     author_worker_id: str | None = None
     excluded_worker_ids: frozenset[str] = field(default_factory=frozenset)
     minimum_quality_tier: QualityTier | None = None
+    require_installed_estimator_profile: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -526,7 +527,7 @@ class WorkerSelector:
             return None
         profile_ids = {profile.profile_id for profile in profiles}
         if (
-            "complexity_estimation" in request.required_capabilities
+            request.require_installed_estimator_profile
             and worker.estimator_profile_id not in profile_ids
         ):
             return None
