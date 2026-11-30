@@ -21,118 +21,16 @@ jamais sur la seule parole d'un LLM.
   fast-forward-only, tag, jamais de réécriture d'historique, jamais de
   `--force`.
 
-## État du projet
+## Fonctionnement
 
-Voir [`ROADMAP.md`](ROADMAP.md) pour l'état courant, les principes et
-les travaux futurs (source de vérité fonctionnelle de ce projet).
+Le chemin nominal est DEV A → DEV B distinct → QA déterministe sur le SHA
+revu → merge fast-forward et tag. Le moteur sélectionne les workers selon
+leurs capacités, la politique de revue et l'état des fournisseurs. Consultez
+le [WorkItem Flow](ROADMAP.md#4-workitem-flow) pour les reprises et la QA.
 
-**MVP 0.1 : `DONE`.** Gouvernance Git/merge/tag, QA gouvernée et le
-workflow ci-dessous sont implémentés, testés et validés par des
-exécutions réelles de bout en bout.
-
-## Comment ça marche
-
-### WorkItem Flow
-
-Chaque WorkItem passe par un chemin nominal court — exactement **2
-exécutions LLM** sur le chemin heureux (DEV A, DEV B). La QA n'est pas un
-agent IA : elle est déterministe, non-LLM, ne consomme donc aucun worker
-IA supplémentaire.
-
-```
-FEATURE
-  ↓
-DEV A — AI
-  ↓
-DEV B — AI corrective review  (2e développeur indépendant, pas en
-  ↓                             lecture seule — il corrige et committe)
-QA — deterministic             (unique, lecture seule, non-LLM)
-  ↓
-PASS
-  ↓
-MERGE + TAG + DONE
-
-QA FAIL
-  ↓
-DEV FIX — AI
-  ↓
-QA — deterministic
-  ↓ (jusqu'à 3 tentatives QA au total)
-HUMAN_REVIEW_REQUIRED     (BLOCKED + TODO ajouté à la roadmap du projet
-                            cible ; les autres WorkItems continuent)
-```
-
-Pas d'estimation de complexité obligatoire, pas de phase QA Test Authoring
-séparée, pas de Final QA séparée — volontairement KISS/YAGNI. C'est le
-**seul** workflow d'exécution de WorkItem que ce projet implémente : un
-ancien pipeline plus lourd (`GOVERNED_FULL` — Reviewer indépendant en
-lecture seule, QA Test Authoring isolée, Final QA séparée) a été retiré
-avant la première release publique. Voir `ROADMAP.md`, section « WorkItem
-Flow », pour le détail complet.
-
-### Sélection des workers et fallback provider
-
-Un `Worker` (`config/workers.yaml`) est une identité d'exécution avec un
-`provider`/`backend` **fixes** et un ou plusieurs `ExecutionProfile`
-(`model`/`reasoning_effort`/`quality_tier`/`cost_rank`). `Worker !=
-Provider` : plusieurs workers peuvent partager le même provider sans
-jamais créer plusieurs quotas — `QuotaManager` observe un seul état par
-provider.
-
-**Un quota provider épuisé ne doit jamais forcer une attente (`WAITING`)
-tant qu'un autre worker compatible, sur un provider disponible, peut
-continuer.** `DEV_B.worker_id != DEV_A.worker_id` est **obligatoire** ;
-un provider différent est **préféré** mais jamais requis — un repli sur
-un second worker du même provider reste toujours valide. Le pool actuel
-déclare au moins 2 workers indépendants par provider participant.
-
-## Architecture
-
-```
-Project (workspace, roadmap, MVP courant)
-  ↓
-MVPManager (WorkItems, dépendances, handoff durable, WorkItem Flow)
-  ↓
-WorkerSelector (capability > governance > provider availability > priority)
-  ↓
-RalphExecutionEngine (execution, hats, TDD, review Ralph)
-  ↓
-ExecutionRecord + HandoffRecord (audit + reprise durable)
-```
-
-En dessous de `WorkerSelector` :
-
-```
-Provider Adapters (probe() → ProviderState)
-        ↓
-    QuotaManager (multi-fenêtres, fraîcheur)
-```
-
-![Architecture d'orchestration IA multi-agents](docs/images/Architecture_orchestration_IA_multi-agents.png)
-
-Voir `ROADMAP.md` — vision, état actuel du produit, architecture,
-WorkItem Flow, invariants, validations réelles et propositions à voter —
-pour la source de vérité fonctionnelle complète.
-
-### Frontière moteur/librairie
-
-**`ai-dev-orchestrator` est le moteur/librairie embarqué par AIDO.**
-L'application produit (**AIDO**, [AIDO Code](https://github.com/yannickameur/aido-code))
-pilote ce moteur via `orchestrator.engine.OrchestratorEngine` et lui
-fournit son propre plan de projet et son propre `WorkerRegistry`
-construit en Python — `aido.yaml` n'est plus obligatoirement la source
-de configuration complète du produit utilisateur (P13.5). **Depuis le
-cutover produit (AIDO Code, M1.4/M8), ce dépôt n'installe plus aucune
-commande console** : la commande `aido` appartient désormais uniquement
-à AIDO Code. La CLI historique `orchestrator.cli` (`init`/`validate`/
-`run`/`status`) reste dans le code source, importable, pour compatibilité
-interne uniquement — jamais réinstallée comme surface produit. P13 (le
-découplage initial) et P13.5 (l'injection `WorkerRegistry`) restent les
-jalons historiques ayant rendu ce découplage possible ; voir
-[`docs/PROJECT_CONFIG.md`](docs/PROJECT_CONFIG.md), « Engine/library
-boundary ».
-Les champs publics des événements d'activité sont décrits dans
-[`docs/ENGINE_EVENTS.md`](docs/ENGINE_EVENTS.md).
+[AIDO Code](https://github.com/yannickameur/aido-code) installe la commande
+`aido` et fournit au moteur un plan typé et un registre de workers.
+`OrchestratorEngine` porte la gouvernance et l'état d'exécution.
 
 ## Providers intégrés
 
@@ -143,18 +41,15 @@ Les champs publics des événements d'activité sont décrits dans
 | Mistral | Vibe | ✅ VALIDATED. Son signal de disponibilité reste `EXECUTION_PROBE_ONLY` (pas de fenêtre de quota observable), jamais fabriqué en pourcentage |
 | Gravity | agy | ✅ VALIDATED — voir `ROADMAP.md`. Son état de quota provient du probe read-only `agy -p "/usage" --output-format json` (aucun tour modèle consommé). Workers : Arthur et Nora |
 
-Workers actifs (8, 4 providers) : Alice, Lydie (Anthropic) ; Victor, Yannick
-(OpenAI) ; Nathaniel, Juno (Mistral) ; Arthur, Nora (Gravity). DeepSeek et
-Kimi ont été retirés (P20) : aucune preuve d'exécution réelle, voir
-`ROADMAP.md` (P3 — RETIRÉ). Les providers locaux, dont Ollama, font partie
-des propositions à voter dans `ROADMAP.md` (section « Propositions à
-voter »), et ne sont ni un travail approuvé, ni un travail en cours.
+Ollama est disponible via Codex/Ralph avec un registre global opt-in.
+La [recette BMAX](docs/BMAX_OLLAMA.md) documente la configuration, les
+limites observées et le repli cloud.
 
 ## Démarrage rapide
 
 Prérequis :
-- Python 3.10+ ;
-- Ralph CLI (`ralph`) installé et sur le `PATH` ;
+- Python 3.14 ;
+- Ralph CLI 2.12.0 (`ralph`) installé et sur le `PATH` ;
 - Claude Code CLI et/ou Codex CLI et/ou Mistral Vibe CLI et/ou Gravity
   (`agy`), authentifiés pour les providers que vous comptez utiliser
   réellement ;
@@ -167,7 +62,7 @@ installés. Les CLI `agy` et `vibe` doivent rester exécutables et sur le `PATH`
 Installation depuis la release publiée (GitHub Release, pas de PyPI) :
 
 ```bash
-python3 -m venv .venv
+python3.14 -m venv .venv
 source .venv/bin/activate
 pip install https://github.com/yannickameur/ai-dev-orchestrator/releases/download/v0.2.2/ai_dev_orchestrator-0.2.2-py3-none-any.whl
 ```
@@ -177,7 +72,7 @@ Installation pour le développement :
 ```bash
 git clone https://github.com/yannickameur/ai-dev-orchestrator.git
 cd ai-dev-orchestrator
-python3 -m venv .venv
+python3.14 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 ```
@@ -191,140 +86,22 @@ pytest
 Configuration locale Ollama sur BMAX, limites de contexte et retour arrière :
 [`docs/BMAX_OLLAMA.md`](docs/BMAX_OLLAMA.md).
 
-**Pour utiliser AIDO comme produit** (lancer un vrai projet gouverné),
-installez [AIDO Code](https://github.com/yannickameur/aido-code) : c'est
-elle qui possède désormais la commande `aido` (voir « Frontière moteur/
-librairie » ci-dessous). Ce dépôt (`ai-dev-orchestrator`) n'installe plus
-aucune commande console — il n'est destiné qu'à être embarqué comme
-dépendance, ou développé/testé directement (ci-dessous).
+Pour lancer un projet gouverné, utilisez la commande `aido` fournie par
+[AIDO Code](https://github.com/yannickameur/aido-code).
 
-### CLI historique `orchestrator.cli` (legacy, interne)
+### CLI interne
 
-**N'installe plus de commande console.** Cette CLI (`init`/`validate`/
-`run`/`status`) reste dans le code source pour compatibilité interne —
-tests existants, développement de l'engine lui-même en checkout sibling
-(voir `aido-code`'s `CONTRIBUTING.md`) — jamais comme surface produit.
-Invoquez-la directement en Python (`python -c "from orchestrator.cli
-import main; main([...])"`) ou via `python -m orchestrator.cli` si
-besoin ; elle consomme le même format de configuration `aido.yaml`
-(P12 — voir [`docs/PROJECT_CONFIG.md`](docs/PROJECT_CONFIG.md)).
+Le module `orchestrator.cli` reste utilisable pour les projets historiques
+du moteur, par exemple `python -m orchestrator.cli validate`. La
+[configuration du moteur](docs/PROJECT_CONFIG.md) détaille l'initialisation,
+le registre, les permissions et la reprise.
 
-```bash
-cd ~/projects
-aido init . roadmaplab
-cd roadmaplab
+## État de projet
 
-# Éditer README.md / ROADMAP.md / aido.yaml avant tout développement.
-aido validate
-git add README.md ROADMAP.md aido.yaml
-git commit -m "Define initial project"
-aido run
-aido status
-```
-
-*(Le reste de cette section garde la forme `aido ...` pour rester lisible
-— ce dépôt n'installant plus la commande, il s'agit toujours en réalité
-de `python -m orchestrator.cli ...`/l'appel direct à `cli.main([...])`,
-jamais un exécutable `aido` réellement présent sur le `PATH`.)*
-
-`aido init <parent-path> <project-name>` crée un projet local avec
-`README.md`, `ROADMAP.md`, `aido.yaml` et `.gitignore`, puis un dépôt Git
-sur `main` et le commit `Initialize AIDO project`. Le répertoire cible
-doit être absent ou vide ; un répertoire non vide est refusé sans
-modification. `~` est développé ; le nom doit être un simple nom de
-répertoire, jamais un chemin. Aucun `--force`.
-
-`init` n'appelle aucun provider, worker, Ralph ou probe, ne crée aucun
-état métier et ne lance aucun développement. Il ne crée aucun remote et
-ne pousse rien. Les CLI providers/Ralph ne sont nécessaires qu'au moment
-d'une exécution explicite avec `aido run`.
-
-Le README décrit le contexte humain ; ROADMAP porte la vision produit ;
-`aido.yaml` définit le MVP exécutable (objectif, critères d'acceptation,
-WorkItems, commandes QA). Les TODO sont à remplir par l'utilisateur :
-aucune synchronisation ni extraction automatique depuis ROADMAP.
-Le registry existant est référencé, pas copié dans le nouveau projet :
-`--workers-registry` explicite, sinon `config/workers.yaml` du répertoire
-courant s'il existe, sinon configuration utilisateur globale créée ou
-réutilisée (`$XDG_CONFIG_HOME/ai-dev-orchestrator/workers.yaml`, par défaut
-`~/.config/ai-dev-orchestrator/workers.yaml`).
-
-**Git absent ou en échec** : les fichiers sont conservés, `init` retourne
-un code non nul et affiche l'étape en échec ainsi que les commandes de
-reprise. Après installation de Git (et configuration de votre identité
-Git si le commit l'exige), terminer manuellement :
-
-```bash
-cd /chemin/absolu/vers/roadmaplab
-git init -b main
-git add .
-git commit -m "Initialize AIDO project"
-```
-
-AIDO n'installe jamais Git et ne change pas sa configuration globale.
-Reprendre ensuite l'édition des trois fichiers et `aido validate`.
-
-**Compatibilité / dépôt existant** : zéro ou un argument positionnel
-conserve la création historique du seul `aido.yaml`, sans initialisation
-Git ni README/ROADMAP :
-
-```bash
-# Depuis un dépôt existant :
-aido init
-# Ou avec chemin de configuration et registry explicites :
-aido init ./aido.yaml --workers-registry /chemin/vers/workers.yaml
-```
-
-Les options historiques restent disponibles dans ce mode. Avec deux
-arguments positionnels, le parent et le nom définissent le workspace et
-le nom humain ; `--workspace` et `--project-name` sont donc refusés.
-`--project-id`, `--workers-registry` et `--permission-mode` restent utilisables.
-
-`aido run` est à la fois le démarrage **et** la reprise : le relancer
-plus tard, contre le même `aido.yaml`, rouvre le même état persistant
-(`project.state_dir`) et reprend via les mécanismes `WAITING`/
-`RECOVERY_REQUIRED` existants — il n'existe pas de commande `aido resume`
-séparée.
-
-**Permissions d'exécution réelle** : les tests offline ci-dessus ne
-nécessitent aucun accès provider. Une exécution réelle de worker exige en
-revanche des CLI providers déjà authentifiées et capables d'une exécution
-non interactive. Le mode de permission d'exécution des workers
-(`standard`/`unrestricted`) est un contrat explicite et project-controlled
-— `aido.yaml`'s `execution.permission_mode`, traduit en flags CLI réels et
-vérifiés à la frontière d'exécution (`RalphExecutionEngine`) — plutôt que
-de dépendre implicitement de la configuration locale de chaque CLI. Pour
-`unrestricted`, `aido run` imprime un avertissement visible avant toute
-exécution réelle, sans jamais demander de confirmation interactive
-(l'exécution non surveillée est un besoin produit). Voir
-[`docs/PROJECT_CONFIG.md`](docs/PROJECT_CONFIG.md) pour le contrat complet
-et `CONTRIBUTING.md`, « Real worker execution and permissions », pour la
-mise en garde de sécurité — vous avez toujours besoin des CLI providers
-installées et authentifiées vous-même, AIDO ne les gère jamais.
-
-## État de projet / persistance
-
-Deux choses distinctes :
-
-- **Configuration déclarative** (`config/workers.yaml`, roadmap/MVP
-  d'un projet cible) : décrit *ce qui peut être fait*, versionné,
-  relu par un humain.
-- **État d'exécution** (`ProjectStateStore`, `WaitStore`,
-  `ExecutionStore`, `GitWorkItemStore`, `QARunStore`, ... — des SQLite
-  dédiées) : décrit *ce qui a réellement été fait*, jamais reconstruit
-  à la main.
-
-Un WorkItem peut légitimement rester `WAITING` (ex. quota provider) et
-doit pouvoir reprendre plus tard, par un tout autre process. Quand ce
-délai peut dépasser la durée de vie d'un process (redémarrage machine
-inclus), l'état d'exécution doit vivre **hors `/tmp`** — `/tmp` est
-généralement vidé au redémarrage, ce qui n'est *pas* la même garantie
-qu'une simple survie inter-process. Un chemin persistant typique :
-`~/.local/state/ai-dev-orchestrator/projects/<project-id>/`, passé
-explicitement aux constructeurs de store existants (aucun nouveau
-framework de persistance). Une copie de travail purement jetable
-(checkout temporaire pour reproduire un bug) peut en revanche rester
-sous `/tmp` sans problème.
+La configuration versionnée définit le travail à réaliser. Le moteur conserve
+l'exécution, les handoffs, la QA et l'audit Git sous le répertoire d'état du
+projet. Pour reprendre après un redémarrage, utilisez un
+[répertoire persistant](docs/PROJECT_CONFIG.md#persistent-state) hors de `/tmp`.
 
 ## Soutenir le projet
 
@@ -356,10 +133,6 @@ KISS/YAGNI, `LLM IS NOT ORACLE`, ...), règles Git.
 Voir [`SECURITY.md`](SECURITY.md) pour signaler une vulnérabilité
 (jamais via une issue publique).
 
-## Contributing
-
-Voir [`CONTRIBUTING.md`](CONTRIBUTING.md).
-
 ## License
 
 [Apache License 2.0](LICENSE).
@@ -370,4 +143,5 @@ Voir [`CONTRIBUTING.md`](CONTRIBUTING.md).
 - [docs/PROJECT_CONFIG.md](docs/PROJECT_CONFIG.md) — format de configuration public `aido.yaml` (P12) et mode de permission d'exécution des workers
 - [docs/GIT_GOVERNANCE.md](docs/GIT_GOVERNANCE.md) — contrat de gouvernance Git
 - [docs/QA_GOVERNANCE.md](docs/QA_GOVERNANCE.md) — contrat de QA gouvernée
+- [Contrats d'événements et de Ralph](docs/ENGINE_EVENTS.md)
 - [docs/ADAPTIVE_EXECUTION.md](docs/ADAPTIVE_EXECUTION.md) — sélection adaptative worker/profil

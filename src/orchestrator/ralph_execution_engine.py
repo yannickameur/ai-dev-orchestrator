@@ -79,7 +79,6 @@ import inspect
 import json
 import logging
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -511,19 +510,6 @@ class ExecutionResult:
     interruption_reason: str | None = None
 
 
-_FRACTIONAL_SECONDS_RE = re.compile(r"\.(\d+)")
-
-
-def _parse_ralph_timestamp(value: str) -> datetime:
-    # Ralph emits nanosecond-precision fractional seconds
-    # (e.g. "...088945824+00:00"); datetime.fromisoformat only supports up
-    # to microseconds on some Python versions, so truncate defensively.
-    match = _FRACTIONAL_SECONDS_RE.search(value)
-    if match and len(match.group(1)) > 6:
-        value = value[: match.start(1)] + match.group(1)[:6] + value[match.end(1) :]
-    return datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-
-
 def parse_ralph_events(lines: Sequence[str]) -> list[RalphEvent]:
     """Parse Ralph's events-*.jsonl lines into RalphEvent, offline-testable.
 
@@ -545,7 +531,7 @@ def parse_ralph_events(lines: Sequence[str]) -> list[RalphEvent]:
                 f"Ralph event line missing required 'topic'/'ts' fields: {data!r}"
             )
         try:
-            timestamp = _parse_ralph_timestamp(data["ts"])
+            timestamp = datetime.fromisoformat(data["ts"])
         except (ValueError, TypeError) as exc:
             raise RalphEventParseError(f"invalid Ralph event timestamp {data['ts']!r}: {exc}") from exc
         events.append(

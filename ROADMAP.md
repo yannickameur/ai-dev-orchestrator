@@ -84,6 +84,8 @@ GitGovernanceService (merge fast-forward, tag)
   (`~/.local/state/ai-dev-orchestrator/projects/<project-id>/`). Jamais
   reconstruit ni modifié à la main.
 
+[Schéma de l'architecture](docs/images/Architecture_orchestration_IA_multi-agents.png).
+
 Contrats détaillés : [`docs/PROJECT_CONFIG.md`](docs/PROJECT_CONFIG.md)
 (`aido.yaml`, permissions, frontière moteur/librairie),
 [`docs/GIT_GOVERNANCE.md`](docs/GIT_GOVERNANCE.md),
@@ -205,66 +207,6 @@ synthétiques déterministes. Les statuts historiques WI-P21.1-04
 
 ## 8. Travaux futurs
 
-### P2 — Deux workers Qwen prioritaires via Ollama et Ralph (`VALIDÉ`, release v0.2.2 publiée)
-
-**Décision du 2026-10-31.** Priorité au support de deux agents locaux sur le **BMAX Ubuntu**. Dépôts sur **GitHub**, sans GitLab, Mac, SwiftUI, HA-AI ou travaux annexes. Issue de réalisation : [#63](https://github.com/yannickameur/ai-dev-orchestrator/issues/63). L'objectif est un chemin réel et séquentiel `DEV A (Qwen Developer) → DEV B (Qwen Reviewer, correctif) → QA déterministe → merge gouverné` ; les fournisseurs cloud actuels restent utilisables en fallback.
-
-**Contexte à vérifier sur BMAX**, pas une intégration déjà validée : Ollama 0.40.13, modèle initial `qwen3.5:9b`, Radeon 780M/Vulkan, 32 Go RAM, profil Codex `bmax` annoncé. `qwen3.5:4b` ne sera envisagé pour la revue que si sa qualité est mesurée. Une inférence à 16K ne prouve ni les appels d'outils ni les événements de fin Ralph. Ne pas modifier le service Ollama utilisé par HA-AI. L'endpoint est configurable localement, sans IP codée en dur ; `127.0.0.1:11434` est préféré si vérifié.
-
-**Architecture cible minimale :** réutiliser `WorkerRegistry`, `WorkerSelector`, `QuotaManager`, `RalphExecutionEngine`, `ProjectRuntime`, `MVPManager`, la QA et Git existants. Provider `ollama` distinct de `openai`; probe HTTP réel et borné, modèles requis réellement présents, absence de faux quotas/crédits/reset. Exécuter via Codex/Ralph si le profil local sait réellement appeler des outils ; adaptation/bridge seulement après preuve d'un besoin. Deux `worker_id` et sessions distincts, même modèle et même fournisseur déclarés honnêtement. Aucun appel parallèle à des gros modèles.
-
-**WorkItems proposés pour le prochain cycle gouverné (ce bloc n'est pas un état d'exécution persisté) :**
-
-#### WI-P2-01 — Probe Ollama local, sans quota fictif
-
-Dependencies: none
-Capabilities: development
-
-Acceptance criteria:
-
-- Ajouter l'adaptateur minimal de fournisseur `ollama` en réutilisant les contrats `ProviderAdapter` et `ProviderState`, enregistré dans `project_runtime.py`; pas de réinterprétation des quotas OpenAI.
-- Sonde HTTP avec timeout borné, lecture de `/api/tags` et, seulement si utile, `/api/ps` ; vérifier les modèles réellement requis par le registre sans coder le nom de modèle en dur ; modèle non chargé n'implique pas modèle absent.
-- Sur indisponibilité du service, modèle absent, réponse invalide ou timeout : jamais de sélection sur observation périmée ni de succès inventé. Provider state normalisé et `quota_windows=()` si rien de mesurable.
-- Tests offline via fakes HTTP/horloge ; état Ollama indisponible sans bloquer les workers cloud.
-
-#### WI-P2-02 — Exécution Qwen via Codex/Ralph
-
-Dependencies: WI-P2-01
-Capabilities: development
-
-Acceptance criteria:
-
-- Vérifier localement sur BMAX la version effective de Codex et de Ralph, le profil `bmax`, le modèle réellement servi et l'exécution **non interactive avec appels d'outils** dans un dépôt jetable, avant de déclarer ce backend validé.
-- Réutiliser le backend `codex` et les mécanismes Ralph existants ; ajouter le minimum nécessaire pour sélectionner le fournisseur Ollama explicitement, sans repli silencieux vers OpenAI ou une configuration machine codée en dur.
-- Préserver les permissions, l'identité Git par worker, les événements Ralph, le fail-closed, la reprise après erreur, l'arrêt de l'arbre de processus et la QA existante.
-- Tests offline sur génération des arguments, absence de chute vers OpenAI, défaillances, interruptions et traces du modèle/provider.
-
-#### WI-P2-03 — Sélection locale prioritaire avec relecteur distinct
-
-Dependencies: WI-P2-01, WI-P2-02
-Capabilities: development
-
-Acceptance criteria:
-
-- Tester le cas réel où Qwen Developer et Qwen Reviewer sont disponibles **en même temps que les workers cloud** : DEV A = `qwen_developer`, DEV B = `qwen_reviewer`, identités/sessions différentes.
-- Examiner `WorkerSelectionPolicy.prefer_distinct_provider_for_review` : une simple priorité YAML ne suffit pas nécessairement. Offrir une préférence locale explicite **globale et opt-in**, à l'endroit architectural approprié ; préserver le comportement par défaut et la sélection cloud.
-- `DEV_B.worker_id != DEV_A.worker_id` reste absolu ; faire un vrai fallback cloud si Qwen est indisponible ou non éligible, sans quota fictif, `WAITING` fictif ou contournement de QA.
-- Tests offline : 2 Qwen choisis malgré cloud disponible, serveur en panne, modèle manquant, 1 worker seulement, politique non opt-in inchangée.
-
-#### WI-P2-04 — Recette BMAX et préparation release moteur
-
-Dependencies: WI-P2-03
-Capabilities: development
-
-Acceptance criteria:
-
-- Tests CI offline Python 3.10 et 3.12, puis **recette réelle et explicite sur BMAX** sur un Git test jetable avec deux sessions Qwen successives via AIDO + Ralph ; commits audités et QA liée au SHA avant merge.
-- Vérifier les pannes Ollama et événements Ralph manquants (aucun faux PASS), les quotas inconnus et le fonctionnement conservé des providers cloud ; éviter toute coupure d'Ollama impactant HA-AI.
-- Documenter la configuration BMAX, la limitation mémoire/contexte et la procédure de retour arrière ; publier la release moteur seulement après QA gouvernée, tests et recette PASS.
-- Version cible indicative `v0.2.2` (à confirmer au moment de tagger) : wheel, sdist, SHA256SUMS ; pas de PyPI ; mettre à jour la roadmap avec des preuves, pas des statuts supposés.
-
-**Gouvernance :** suivre `CONTRIBUTING.md`. Les changements fonctionnels du moteur doivent passer par le WorkItem Flow réellement installé et opérationnel ; un agent Codex/Qwen qui prépare le cycle ne peut pas s'attribuer seul DEV A, DEV B et QA. Avant de remplacer le jalon courant d'un projet auto-gouverné, contrôler l'état persistant local et exécuter `aido validate` ; ne jamais éditer SQLite manuellement.
-
 ### P14 — Observabilité de consommation (`APPROUVÉ`, version simplifiée livrée)
 
 Enregistrer par exécution, quand réellement disponible : projet/MVP/
@@ -317,15 +259,12 @@ Candidats connus, à traiter un par un avec preuve de gain net
 Aucun WorkItem n'est créé pour une proposition `À VOTER` sans vote
 explicite de l'utilisateur.
 
-## 9. Prochain jalon à discuter
+## 9. Jalon actif et preuves
 
-P2 est implémenté et validé par le WorkItem Flow : quatre WorkItems terminés, QA moteur 1 541 tests PASS sur `d7f08b1`, recette BMAX `LIVE-QWEN-06` avec DEV A `qwen_developer`, DEV B correctif `qwen_reviewer`, QA PASS et merge gouverné sur `d66b5bd`. Preuves structurées : [`docs/P2_ACCEPTANCE.json`](docs/P2_ACCEPTANCE.json). Release moteur [v0.2.2](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.2) publiée après merge de la PR #65, CI Python 3.10/3.12 verte sur `4b505d4` et vérification des wheel, sdist et SHA256SUMS téléchargés. La partie AIDO Code est suivie dans [M3.6 / issue #17](https://github.com/yannickameur/aido-code/issues/17).
-
-La migration Ralph et la supervision sont suivies dans [#67](https://github.com/yannickameur/ai-dev-orchestrator/issues/67). Un dépôt BMAX jetable avec les configurations générées par le moteur a vérifié `doctor` et `run -a -q -c -H -P`. Face à une citation de `Event emitted:` suivie d’un véritable `ralph emit` après six secondes, 2.10.1 atteint la limite d’itérations sans événement métier. 2.12.0 émet `work.completed` et termine en une itération. Le JSONL observé conserve `topic` et `ts`. Cet essai utilise un backend Codex simulé. La recette Qwen réelle reste une condition de release.
-
-WI-R212-02 a été bloqué avant QA par des modifications non commitées après le SHA `614e70c` annoncé par DEV B. Son état et ses preuves restent dans l'historique. WI-R212-02R reprend les mêmes critères et couvre le rejet des horodatages UTC terminés par `Z` sous Python 3.10, mis en évidence par la [CI de la PR #69](https://github.com/yannickameur/ai-dev-orchestrator/pull/69).
-
-La [PR #71](https://github.com/yannickameur/ai-dev-orchestrator/pull/71) passe la CI mais le candidat interrompt les trois tentatives de recette Qwen au bout de 120 secondes de silence. Avec les mêmes commandes Ralph, la recette témoin sans ce seuil a obtenu un commit DEV A après 276,9 secondes d'itération sans sortie continue. Ralph `-q` masque ce flux. WI-R212-03 calibre le délai de silence sans toucher au plafond absolu ni aux règles de livraison.
+- P2 est livré dans [v0.2.2](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.2). Le [jalon P2 archivé](#archived-milestone-p2) conserve ses critères. La [recette BMAX](docs/P2_ACCEPTANCE.json) conserve les SHA et résultats de QA et de merge.
+- [La PR #73](https://github.com/yannickameur/ai-dev-orchestrator/pull/73) a livré le contrat Ralph 2.12 et la supervision calibrée à 360 secondes sur `fbdfa67`. Les [contrats d'exécution](docs/ENGINE_EVENTS.md) décrivent les preuves retenues.
+- WI-R212-02 reste historiquement bloqué après les modifications non commitées sur `614e70c`. Les PR [#69](https://github.com/yannickameur/ai-dev-orchestrator/pull/69) et [#71](https://github.com/yannickameur/ai-dev-orchestrator/pull/71) conservent les essais précédents, dont les trois arrêts à 120 secondes.
+- [La PR #74](https://github.com/yannickameur/ai-dev-orchestrator/pull/74) prépare Python 3.14 et la prochaine version. [L'issue #67](https://github.com/yannickameur/ai-dev-orchestrator/issues/67) suit la migration.
 
 ## Current milestone
 
@@ -343,7 +282,7 @@ Integrate the separately installed Ralph 2.12.0 and expose bounded, factual work
 
 - The engine uses the documented Ralph CLI and attributes real terminal events to the current execution. Process liveness, public output and attested work are distinguishable. Missing or contradictory verdicts cannot complete a WorkItem.
 - Track an inactivity deadline and an independent monotonic absolute deadline. Preserve interruption cleanup, bounded recovery, independent DEV B, SHA-bound QA and governed Git merge.
-- Release requires offline QA, Python 3.10 and 3.12 CI, and an operator-run acceptance with the verified isolated Ralph 2.12.0, Codex and Qwen on a disposable project.
+- Release requires offline QA, Python 3.14 CI, and an operator-run acceptance with the verified isolated Ralph 2.12.0, Codex and Qwen on a disposable project.
 
 ### WorkItems
 
@@ -377,7 +316,7 @@ Capabilities: development
 Acceptance criteria:
 
 - Implement the same three supervision criteria as WI-R212-02. Reuse the locally archived work only after inspecting it, including the uncommitted review changes. Keep the original WorkItem and its commits intact. Commit the actual reviewed files with the assigned identity and leave the workspace clean before emitting completion.
-- Extend the current Ralph timestamp parser to accept a trailing `Z` on Python 3.10. Preserve numeric offsets and fractional-second handling. Keep the original contract fixtures and check the full offline suite on both Python 3.10 and 3.12.
+- Accept a trailing `Z` in Ralph timestamps. Preserve numeric offsets and fractional-second handling. Keep the original contract fixtures and check the full offline suite on Python 3.14.
 
 #### WI-R212-03 — Calibrate bounded inactivity for quiet Ralph workers
 
@@ -389,6 +328,16 @@ Acceptance criteria:
 - Calibrate the existing default subprocess inactivity deadline against the measured quiet intervals in the BMAX Qwen reference run, with a documented margin. Keep Ralph quiet mode and the existing 900-second absolute deadline. Keep the timeout bounded and independent of the absolute deadline. Neither heartbeat nor model uptime is attested progress. Do not add configuration, an alternate supervisor or a retry exception.
 - Reuse one default for both the watchdog and its diagnostic text. Update tests for the calibrated default, short absolute deadlines and unchanged distinction between inactivity, absolute deadline and cancellation. Keep the public API and all QA/Git checks.
 - Keep the failed 120-second acceptance evidence. Actual Qwen acceptance against the newly governed SHA remains an operator gate.
+
+#### WI-R212-04 — Standardize the engine on Python 3.14
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Restrict package metadata, development environments and CI to Python 3.14. Verify dependency installation, wheel metadata and the full offline suite.
+- Update setup and CI documentation. Retain all functional and governance coverage, stable installations and persisted state.
 
 ### QA
 
