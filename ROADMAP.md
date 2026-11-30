@@ -1,270 +1,61 @@
 # ROADMAP — AI Dev Orchestrator
 
-Source de vérité fonctionnelle courante : ce que le produit est, ses
-principes, l'état des jalons et les travaux futurs. L'historique détaillé
-(slices, runs réels, incidents, rapports) vit dans Git
-(`git log -p -- ROADMAP.md`), pas ici.
+## Livré
 
-## 1. Vision
+- v0.2.3 sur `d7092c4`, Python 3.14 et Ralph 2.12.0.
+- Exécution et reprise gouvernées, sélection des workers par capacité et
+  disponibilité, revue indépendante selon la politique, QA déterministe liée
+  au SHA et confirmation de l’intégration Git avant clôture.
+- Supervision des workers et échéance d’inactivité bornée, accès Ollama
+  configurable avec repli cloud, sondes de disponibilité des fournisseurs.
+- [Release et CI](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.3)
+  · [Preuves P2](docs/P2_ACCEPTANCE.json)
+  · [Roadmap historique](https://github.com/yannickameur/ai-dev-orchestrator/blob/d7092c4/ROADMAP.md).
 
-```
-UN PROJET
-  + UNE ROADMAP VERSIONNÉE
-  + UN ÉTAT D'EXÉCUTION PERSISTANT
-  + DES WORKERS IA INTERCHANGEABLES
-  + UNE GOUVERNANCE GIT
-  + UNE QA DÉTERMINISTE
-```
+## Règles et état persistant
 
-AI Dev Orchestrator est une couche mince de gouvernance/quota/sélection
-au-dessus de Ralph Orchestrator (le CLI `ralph`, qui fait l'exécution
-fine — itérations, hats, TDD). Cette couche décide *qui* fait *quoi*,
-*quand c'est vraiment terminé* et *comment c'est intégré à Git* — elle ne
-réimplémente jamais l'exécution elle-même.
+REUSE FIRST, KISS, YAGNI. Le moteur décide et AIDO Code affiche les résultats
+via le contrat existant. Une seule couche d’orchestration. HA-AI reste hors
+périmètre.
 
-Le moteur est headless. AIDO Code (`~/projects/aido-code`) est l'unique
-frontend produit et l'unique propriétaire de la commande `aido` ; il
-consomme exclusivement la façade `orchestrator.engine.OrchestratorEngine`.
+SQLite conserve les données nécessaires pour reprendre au bon point et prouver
+les décisions de gouvernance : états et attentes, exécutions et passations,
+résultats de revue et de QA, et SHA soumis aux contrôles et à l’intégration.
+Les récits et synthèses d’audit restent consultables dans Git et les releases.
+Cette mise à jour documentaire laisse les bases intactes.
 
-## 2. Principes structurants
+## Ordre des travaux approuvés
 
-- `LLM IS NOT ORACLE` — un développeur IA seul n'est jamais l'autorité
-  finale ; un second développeur indépendant (DEV B) corrige, une QA
-  déterministe non-LLM décide seule PASS/FAIL.
-- `DEV_B.worker_id != DEV_A.worker_id` — requis, jamais désactivable ;
-  provider distinct préféré, jamais requis.
-- QA exécutable et déterministe requise pour `COMPLETED` ; preuve liée au
-  SHA exact ; tests protégés ; absence de preuve ≠ succès.
-- Un quota épuisé ne produit jamais `WAITING` tant qu'un autre worker
-  éligible sur un provider disponible existe.
-- Pas de retry aveugle : une exécution interrompue est reprise par une
-  **nouvelle** exécution (`RECOVERY_REQUIRED`), jamais rejouée.
-- Responsabilité unique par composant (voir §3) ; le moteur calcule, le
-  frontend affiche.
-- Sorties publiques sûres : seule l'observation publique (stdout/stderr
-  filtrés, diagnostics typés) traverse la frontière moteur ; aucun bloc
-  de raisonnement privé n'est exposé.
-- **REUSE FIRST**, **KISS/YAGNI** : le plus petit changement qui
-  satisfait un besoin prouvé. Ordre pour toute simplification : DELETE →
-  STDLIB → primitive existante → dépendance existante → package mature →
-  BUILD. Un audit externe est une entrée, jamais une autorité.
+Les cycles ci-dessous sont approuvés pour la roadmap. Leur exécution attend la
+validation de cette roadmap et une activation explicite compatible avec l’état
+persisté. Le bloc `Current milestone` demeure le contrat actif. La mise à jour
+documentaire ne déclenche ni développement, ni fusion, ni déploiement.
 
-## 3. Architecture actuelle
+### Cycle 1 — Modèles locaux et configuration — APPROUVÉ
 
-```
-OrchestratorEngine (façade publique, snapshots typés, on_event)
-        ↓
-ProjectRuntime (composition aido.yaml → stores → services)
-        ↓
-MVPManager ─ WorkerSelector ─ QuotaManager/ProviderAdapters
-        ↓
-RalphExecutionEngine (DEV A → DEV B → DEV FIX)
-        ↓
-QA déterministe (InternalQAEngine / evaluate_qa_verdict)
-        ↓
-GitGovernanceService (merge fast-forward, tag)
-```
+| WorkItem proposé | Dépendances | Critères d’acceptation |
+|---|---|---|
+| WI-C1-ENG — Finaliser la sélection et la configuration locales ([PR #77](https://github.com/yannickameur/ai-dev-orchestrator/pull/77)) | Baseline v0.2.3 et inventaire vérifié sur l’instance Ollama dédiée | Sélectionner uniquement un modèle installé, disponible et éligible au rôle selon le registre et les contraintes de gouvernance. Préférer Gemma, puis Qwen3.6 parmi les candidats éligibles. Si aucun candidat local ne convient, conserver le fallback cloud. Vérifier le profil Codex allégé et la configuration active effective, sans remplacer les modèles locaux par des exemples. Tester les cas de priorité, d’inéligibilité, d’indisponibilité et de repli, ainsi que l’indépendance de la revue. |
 
-- **`MVPManager`** orchestre les WorkItems ; ne sélectionne jamais un
-  worker, ne mute jamais Git, ne juge jamais la qualité.
-- **`WorkerSelector`** possède la sélection : capacités/exclusions/
-  qualité > disponibilité provider > indépendance de review > pression
-  quota observée (bande 10 points) > priorité > `worker_id`.
-- **`QuotaManager`/`ProviderAdapter`** possèdent la vérité provider (probe
-  réel, jamais un reset simulé).
-- **`RalphExecutionEngine`** lance le vrai `ralph` et applique
-  `ExecutionPermissionMode` (`standard`/`unrestricted`) à la frontière.
-- **`GitGovernanceService`** : branche `work/<work-item-id>` idempotente,
-  fast-forward uniquement, jamais de rebase/reset/force automatisé.
-- **QA déterministe** : verdict PASS/FAIL/INCONCLUSIVE lié au SHA et à
-  l'environnement observé, en lecture seule.
-- État runtime en SQLite dédiées (`ProjectStateStore`, `ExecutionStore`,
-  `WaitStore`, `GitWorkItemStore`, `QARunStore`, …), hors `/tmp` pour
-  toute reprise qui peut survivre à un redémarrage
-  (`~/.local/state/ai-dev-orchestrator/projects/<project-id>/`). Jamais
-  reconstruit ni modifié à la main.
+### Cycle 2 — Supervision des modèles lents — APPROUVÉ
 
-[Schéma de l'architecture](docs/images/Architecture_orchestration_IA_multi-agents.png).
+| WorkItem proposé | Dépendances | Critères d’acceptation |
+|---|---|---|
+| WI-C2-ENG — Finaliser la supervision sur progression ([PR #78](https://github.com/yannickameur/ai-dev-orchestrator/pull/78)) | Cycle 1 clôturé. La branche de #78 repose sur celle de #77. | Prolonger l’échéance glissante uniquement sur progression vérifiée. Le silence, le bruit et les répétitions ne repoussent pas l’échéance. Le plafond absolu s’applique même avec progression. Tester hors ligne progression lente, stagnation, plafond et interruption. Vérifier que les gates d’exécution, de revue, de QA et de Git ainsi que les règles de reprise restent applicables. |
 
-Contrats détaillés : [`docs/PROJECT_CONFIG.md`](docs/PROJECT_CONFIG.md)
-(`aido.yaml`, permissions, frontière moteur/librairie),
-[`docs/GIT_GOVERNANCE.md`](docs/GIT_GOVERNANCE.md),
-[`docs/QA_GOVERNANCE.md`](docs/QA_GOVERNANCE.md),
-[`docs/ADAPTIVE_EXECUTION.md`](docs/ADAPTIVE_EXECUTION.md).
+## Backlog approuvé
 
-## 4. WorkItem Flow
-
-Seul cycle de vie de WorkItem supporté :
-
-```
-WorkItem → WorkerSelector → DEV A → DEV B (worker distinct, correctif)
-  → QA déterministe → PASS → merge fast-forward gouverné → tag → DONE
-
-QA FAIL → DEV FIX → QA … (3 tentatives QA au total)
-  → BLOCKED (HUMAN_REVIEW_REQUIRED)
-```
-
-- Nominal : exactement deux exécutions LLM ; la QA ne consomme aucun
-  worker IA.
-- `WAITING` : aucun worker éligible et un provider candidat
-  `quota_exhausted` avec `reset_at` connu ; reprise pull-based par
-  re-probe réel.
-- `RECOVERY_REQUIRED` : exécution jamais terminée de façon fiable ;
-  ré-orchestrable via une nouvelle exécution.
-- Arrêt d'une exécution DEV A/B/FIX classé sur preuves (`stop_cause.py`) :
-  `max_iterations`, timeout, erreur technique et événements Ralph
-  incohérents/périmés/contradictoires sont **récupérables** → commits et
-  handoff conservés, `RECOVERY_REQUIRED`, nouvelle exécution (worker
-  différent préféré via `WorkerSelector`, DEV B toujours indépendant de
-  DEV A, jamais de rejeu de DEV A), bornée par `max_stop_recoveries`
-  (2) et `recovery_budget_seconds` (6 h). Seul un `work.failed` attribué
-  à l'exécution courante est un échec métier : `FAILED`, jamais converti.
-  `exit_code=0` sans événement fiable ne produit jamais de succès.
-- Diagnostic QA (DEV FIX) : méthode de triage générique et bornée injectée
-  dans le prompt (erreurs explicites d'abord, ≤ 3 hypothèses
-  falsifiables, correctif minimal, « inconclusif » si le comportement réel
-  n'est pas observable) ; consigne d'environnement seulement si la QA a
-  elle-même classé `environment_failure`, consigne applicative pour
-  `regression`, aucune supposition sinon. Un diagnostic qui dépasse son
-  budget est relayé (même mécanisme de reprise) à un autre worker avec les
-  hypothèses déjà testées, la dernière sortie publique et les tentatives
-  restantes ; la même QA est rejouée pour de vrai. Aucune règle propre à
-  une technologie dans le moteur.
-- Un `FAILED` terminal se reprend uniquement via
-  `OrchestratorEngine.reopen_work_item(id, reason=...)` : handoff d'audit,
-  budget de reprise neuf, dépendants bloqués par lui libérés ; `COMPLETED`
-  exige toujours revue, QA et gouvernance Git réelles.
-- Un WorkItem `BLOCKED`/`WAITING`/`FAILED` ne bloque jamais les
-  WorkItems indépendants ; ses dépendants directs passent `BLOCKED`.
-- Les workers implémentent, testent et corrigent avec une progression
-  brève ; AIDO collecte les preuves et gère les transitions. Les
-  rapports ne sont une tâche worker que si explicitement requis.
-- Événements live publics (`on_event`) : phases DEV A/B/FIX/QA/Git,
-  sorties worker progressives et bornées, heartbeat neutre, diagnostic
-  d'échec typé ; interruption (Ctrl+C) propre avec arrêt de l'arbre de
-  processus et recovery.
-
-## 5. Providers et workers
-
-Source de vérité : `config/workers.yaml`. 8 workers, 4 providers, tous
-`VALIDATED`, 2 workers par provider.
-
-| Workers | Provider | Backend | Capacités |
-|---|---|---|---|
-| Alice, Lydie | anthropic | claude_code | development, qa_testing, release_planning, roadmap_synthesis, complexity_estimation |
-| Victor, Yannick | openai | codex | development, qa_testing, release_planning, roadmap_synthesis, complexity_estimation |
-| Nathaniel, Juno | mistral | vibe | development uniquement |
-| Arthur, Nora | gravity | agy | development uniquement |
-
-Vibe expose une disponibilité `EXECUTION_PROBE_ONLY` (rapportée
-`unknown`, jamais fabriquée). Gravity lit son quota via le probe
-read-only `agy -p "/usage" --output-format json` ; un bucket épuisé rend
-le provider indisponible. Les bridges Vibe/Gravity passent par le Python
-de l'application (`sys.executable`), même sans droit d'exécution sur les
-scripts installés ; régression vérifiée depuis une wheel avec des fichiers
-en `644`. DeepSeek et Kimi ont été retirés faute de
-preuve d'exécution réelle. Ollama est maintenant disponible via Codex/Ralph (P2), avec opt-in global. La recette et ses limites sont documentées dans `docs/BMAX_OLLAMA.md`.
-
-## 6. Capacités optionnelles construites, non enchaînées
-
-Disponibles mais jamais appelées automatiquement par le WorkItem Flow :
-`PlanningCoordinator` (`planning.py`), `ApprovalCoordinator`
-(`approval.py`, fenêtre optimiste de 20 minutes réservée aux
-propositions de roadmap), `RoadmapApplicationService`
-(`roadmap_application.py`), `ReleaseManager` (`release_manager.py`),
-sélection adaptative / estimation de complexité (`adaptive_execution.py`,
-`complexity_estimation.py`). Le CLI historique `orchestrator.cli` reste
-importable (tests, développement dual-repo) mais n'est plus installé.
-
-## 7. État des jalons
-
-| Jalon | Statut |
-|---|---|
-| MVP 0.1, Phase 1, release v0.1.1 (open source) | `DONE` |
-| Release v0.2.0 (GitHub Release : wheel et sdist, sans PyPI) | `DONE` (2026-10-10) |
-| P1 CLI publique, P1.1 bootstrap guidé, P12 `aido.yaml` + permissions | `DONE` |
-| P13 découplage moteur / AIDO Code, P13.1–P13.7 | `DONE` |
-| P17 routing quota-aware | `DONE` |
-| P18 événements live et interruption gracieuse | `DONE` |
-| P19/P20 Gravity intégré, providers limités aux validés | `DONE` |
-| P21 observabilité live des workers | `DONE` |
-| P21.1 sorties publiques sûres | `DONE` (acceptance gouvernée 2026-10-10) |
-| P3 DeepSeek + Kimi, P4 étude Mammouth | `RETIRÉ` |
-| Hotfix #58 : arrêts récupérables et reprise gouvernée | `DONE` (PR #59) |
-| Hotfix #57 : diagnostic borné et relais IA | `DONE` (PR #60) |
-| P14 simplifié : temps d'exécution IA par fournisseur | `DONE` (2026-10-10, `execution_times()`) |
-| P14 complet : tokens, coûts, tentatives | `APPROUVÉ`, non implémenté |
-| P15 prompt optimization externe | `APPROUVÉ POUR ÉTUDE`, pas d'intégration |
-| P16 revue YAGNI/REUSE FIRST | `APPROUVÉ POUR REVUE`, pas de refactor global |
-| P2 Ollama / deux workers Qwen prioritaires | `VALIDÉ` (2026-11-01) — WI-P2-01/02/03/04 terminés, QA et recette réelle PASS ; release v0.2.2 publiée |
-
-P21.1 : `wi-acc-01` `COMPLETED`, QA gouvernée `PASS` sur `f1e28f8d`,
-1 441 tests moteur et 311 tests AIDO Code `PASS`, merge et tag gouvernés,
-Ctrl+C et reprise réelle `PASS` sur `p211-live7`. Aucun texte `thinking`
-réel non vide n'a été observé ; la suppression est prouvée par tests
-synthétiques déterministes. Les statuts historiques WI-P21.1-04
-`BLOCKED` et WI-P21.1-05 `FAILED` restent inchangés dans le runtime.
-
-## 8. Travaux futurs
-
-### P14 — Observabilité de consommation (`APPROUVÉ`, version simplifiée livrée)
-
-Enregistrer par exécution, quand réellement disponible : projet/MVP/
-WorkItem, phase (DEV A/B/FIX, QA), worker, provider, backend, modèle/
-profil, début/fin/durée, statut, tokens d'entrée/sortie/cache/
-raisonnement, appels provider, tentatives, reprises, `permission_mode`,
-coût observé ou estimé. Capacité exclusivement moteur ; AIDO Code
-affiche sans recalculer.
-
-Livré (P14 simplifié) : `OrchestratorEngine.execution_times()`, temps
-d'exécution IA par fournisseur du MVP courant (DEV A/B/FIX, toutes
-tentatives), lu en lecture seule depuis l'`ExecutionStore` ; affiché par
-AIDO Code M3.4 avec les forfaits issus de `probe_workers()`.
-
-Critères d'acceptation restants :
-- une métrique non fournie par un backend reste `None`/`UNKNOWN`, jamais
-  fabriquée ;
-- aucune influence sur la sélection de worker ni sur le verdict QA ;
-- exposée via un snapshot public typé de `OrchestratorEngine` ;
-- tests offline couvrant au moins un backend avec et un sans tokens.
-
-### P15 — Prompt optimization (`APPROUVÉ POUR ÉTUDE`)
-
-Dépend de P14 (seule source de télémétrie). Séquence obligatoire :
-MESURER → IDENTIFIER → DATASET → OPTIMISER → QA → COMPARER → DÉCISION
-HUMAINE. Jamais de modification automatique d'un prompt en production ;
-outil optionnel, externe, hors du WorkItem Flow.
-
-### P16 — Revue de simplification (`APPROUVÉ POUR REVUE`)
-
-Candidats connus, à traiter un par un avec preuve de gain net
-(avant/après LOC, fichiers, dépendances) :
-- `Project.current_mvp_id` — candidat DELETE (écrit, jamais lu),
-  analyse de compatibilité SQLite/API requise ;
-- fingerprint d'environnement QA non-Python — rejeté tant qu'aucun MVP
-  non-Python réel n'en établit le besoin.
-
-### Propositions `À VOTER`
-
-| ID | Question |
-|---|---|
-| P5 | Continuer la validation sur des projets externes plus complexes ? |
-| P6 | Étendre la gouvernance Git locale à push/PR/statut CI distants ? |
-| P7 | Une instance gérant plusieurs projets isolés ? |
-| P8 | Exécution parallèle de WorkItems/projets/workers ? |
-| P9 | QA avancée/externe, seulement quand une stack réelle l'exige ? |
-| P10 | Isolation de la QA lecture seule (worktree/copie vs solution Ralph) ? |
-| P11 | Productiser le cycle planning → approbation → application de roadmap ? |
-
-Aucun WorkItem n'est créé pour une proposition `À VOTER` sans vote
-explicite de l'utilisateur.
-
-## 9. Jalon actif et preuves
-
-- P2 est livré dans [v0.2.2](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.2). Le [jalon P2 archivé](#archived-milestone-p2) conserve ses critères. La [recette BMAX](docs/P2_ACCEPTANCE.json) conserve les SHA et résultats de QA et de merge.
-- [La PR #73](https://github.com/yannickameur/ai-dev-orchestrator/pull/73) a livré le contrat Ralph 2.12 et la supervision calibrée à 360 secondes sur `fbdfa67`. Les [contrats d'exécution](docs/ENGINE_EVENTS.md) décrivent les preuves retenues.
-- WI-R212-02 reste historiquement bloqué après les modifications non commitées sur `614e70c`. Les PR [#69](https://github.com/yannickameur/ai-dev-orchestrator/pull/69) et [#71](https://github.com/yannickameur/ai-dev-orchestrator/pull/71) conservent les essais précédents, dont les trois arrêts à 120 secondes.
-- [La PR #74](https://github.com/yannickameur/ai-dev-orchestrator/pull/74) prépare Python 3.14 et la prochaine version. [L'issue #67](https://github.com/yannickameur/ai-dev-orchestrator/issues/67) suit la migration.
+- Fournir via le moteur des données de vérification au démarrage pour les
+  releases AIDO Code et moteur, l’inventaire réel des modèles locaux et les
+  mises à jour effectivement vérifiables. Utiliser les sources officielles et
+  distinguer une mise à jour confirmée d’une source indisponible ou d’une
+  version inconnue. Aucun mécanisme de mise à jour automatique.
+- Évaluer séparément Ponytail, Token Skill / compression de contexte et
+  Graphify après les encours. Comparer à une référence utilisant les fonctions
+  natives de Codex, Ralph et des fournisseurs, sur les mêmes tâches, modèles
+  et critères de QA. Mesurer les tokens d’entrée et de sortie et vérifier la
+  qualité des résultats avant toute intégration. Aucune installation globale
+  par défaut ni injection permanente dans les prompts.
 
 ## Current milestone
 
@@ -351,83 +142,3 @@ Argv: [".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 ### Out of scope
 
 - Direct SQLite edits, HA-AI changes, concurrent worker execution, dependence on private Ralph output, and changes to the approved AIDO Code M4 behavior.
-
-## Archived milestone P2
-
-Status: APPROVED
-
-### ID
-
-p2
-
-### Objective
-
-Implement the approved P2 Ollama integration. Reuse the existing governed flow and contracts. Work only in this checkout. Do not publish releases, push, change services, modify virtualenvs, or start nested AIDO runs. Real acceptance is explicitly manual and opt-in, never part of offline QA. Keep the Git identity configured by the engine.
-
-### Acceptance criteria
-
-- Explicit Ollama routing, distinct sequential local workers, opt-in priority and cloud fallback, with offline regression tests.
-- Real BMAX acceptance evidence is required before release; never invent it.
-
-### WorkItems
-
-#### WI-P2-01 — Probe Ollama local, sans quota fictif
-
-Dependencies: none
-Capabilities: development
-
-Acceptance criteria:
-
-- Ajouter l'adaptateur minimal de fournisseur `ollama` en réutilisant les contrats `ProviderAdapter` et `ProviderState`, enregistré dans `project_runtime.py`; pas de réinterprétation des quotas OpenAI.
-- Sonde HTTP avec timeout borné, lecture de `/api/tags` et, seulement si utile, `/api/ps` ; vérifier les modèles réellement requis par le registre sans coder le nom de modèle en dur ; modèle non chargé n'implique pas modèle absent.
-- Sur indisponibilité du service, modèle absent, réponse invalide ou timeout : jamais de sélection sur observation périmée ni de succès inventé. Provider state normalisé et `quota_windows=()` si rien de mesurable.
-- Tests offline via fakes HTTP/horloge ; état Ollama indisponible sans bloquer les workers cloud.
-
-#### WI-P2-02 — Exécution Qwen via Codex/Ralph
-
-Dependencies: WI-P2-01
-Capabilities: development
-
-Acceptance criteria:
-
-- Vérifier localement sur BMAX la version effective de Codex et de Ralph, le profil `bmax`, le modèle réellement servi et l'exécution **non interactive avec appels d'outils** dans un dépôt jetable, avant de déclarer ce backend validé.
-- Réutiliser le backend `codex` et les mécanismes Ralph existants ; ajouter le minimum nécessaire pour sélectionner le fournisseur Ollama explicitement, sans repli silencieux vers OpenAI ou une configuration machine codée en dur.
-- Préserver les permissions, l'identité Git par worker, les événements Ralph, le fail-closed, la reprise après erreur, l'arrêt de l'arbre de processus et la QA existante.
-- Tests offline sur génération des arguments, absence de chute vers OpenAI, défaillances, interruptions et traces du modèle/provider.
-
-#### WI-P2-03 — Sélection locale prioritaire avec relecteur distinct
-
-Dependencies: WI-P2-01, WI-P2-02
-Capabilities: development
-
-Acceptance criteria:
-
-- Tester le cas réel où Qwen Developer et Qwen Reviewer sont disponibles **en même temps que les workers cloud** : DEV A = `qwen_developer`, DEV B = `qwen_reviewer`, identités/sessions différentes.
-- Examiner `WorkerSelectionPolicy.prefer_distinct_provider_for_review` : une simple priorité YAML ne suffit pas nécessairement. Offrir une préférence locale explicite **globale et opt-in**, à l'endroit architectural approprié ; préserver le comportement par défaut et la sélection cloud.
-- `DEV_B.worker_id != DEV_A.worker_id` reste absolu ; faire un vrai fallback cloud si Qwen est indisponible ou non éligible, sans quota fictif, `WAITING` fictif ou contournement de QA.
-- Tests offline : 2 Qwen choisis malgré cloud disponible, serveur en panne, modèle manquant, 1 worker seulement, politique non opt-in inchangée.
-
-#### WI-P2-04 — Recette BMAX et préparation release moteur
-
-Dependencies: WI-P2-03
-Capabilities: development
-
-Acceptance criteria:
-
-- Tests CI offline Python 3.10 et 3.12, puis **recette réelle et explicite sur BMAX** sur un Git test jetable avec deux sessions Qwen successives via AIDO + Ralph ; commits audités et QA liée au SHA avant merge.
-- Vérifier les pannes Ollama et événements Ralph manquants (aucun faux PASS), les quotas inconnus et le fonctionnement conservé des providers cloud ; éviter toute coupure d'Ollama impactant HA-AI.
-- Documenter la configuration BMAX, la limitation mémoire/contexte et la procédure de retour arrière ; publier la release moteur seulement après QA gouvernée, tests et recette PASS.
-- Version cible indicative `v0.2.2` (à confirmer au moment de tagger) : wheel, sdist, SHA256SUMS ; pas de PyPI ; mettre à jour la roadmap avec des preuves, pas des statuts supposés.
-
-### QA
-
-#### QA-P2-01 — Full offline engine suite
-
-Kind: unit_test
-Required: true
-Timeout: 600
-Argv: [".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
-
-### Out of scope
-
-- HA-AI, service changes, parallel model execution and PyPI.
