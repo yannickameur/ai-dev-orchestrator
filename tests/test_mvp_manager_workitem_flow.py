@@ -546,7 +546,7 @@ class TestWorkItemNominalFlow:
         constructs ``GitGovernanceService`` with a plain
         ``GitGovernancePolicy(auto_merge=True)`` — leaving
         ``require_review``/``require_required_gates`` at their real
-        default of ``True`` — gets a WorkItem stuck ``COMPLETED`` with a
+        default of ``True`` — gets a WorkItem stuck ``INTEGRATION_PENDING`` with a
         real QA `PASS` but its git record never reaches `MERGED`,
         because eligibility can never see a gate/review verdict that was
         never produced. This is exactly the trap
@@ -561,10 +561,11 @@ class TestWorkItemNominalFlow:
             dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A implementation"), None],
             git_policy=GitGovernancePolicy(auto_merge=True),
         )
-        result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        with pytest.raises(PendingMergeBlockedError, match="required quality gate has not passed"):
+            asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
 
         # QA genuinely ran and passed — this is not a QA failure.
-        assert result.work_item.status is WorkItemStatus.COMPLETED
+        assert stack["project_store"].get_work_item("wi-1").status is WorkItemStatus.INTEGRATION_PENDING
         assert len(stack["qa_engine"].requests) == 1
 
         # But the merge never happened: eligibility failed closed on the
@@ -575,7 +576,7 @@ class TestWorkItemNominalFlow:
 
 
 class TestPendingMergeResume:
-    """COMPLETED + git MERGE_READY (merge refused after QA PASS): the next
+    """INTEGRATION_PENDING + git MERGE_READY (merge refused after QA PASS): the next
     run finishes the delivery without replaying DEV A/DEV B/QA."""
 
     @staticmethod
@@ -591,11 +592,11 @@ class TestPendingMergeResume:
         )
         with pytest.raises(PendingMergeBlockedError, match="stray.pyc"):
             asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
-        assert stack["project_store"].get_work_item("wi-1").status is WorkItemStatus.COMPLETED
+        assert stack["project_store"].get_work_item("wi-1").status is WorkItemStatus.INTEGRATION_PENDING
         assert stack["git_store"].get("wi-1").status is GitWorkItemStatus.MERGE_READY
         return stack
 
-    def test_completed_merge_ready_resumes_merge_and_tag_without_replay(self, tmp_path: Path) -> None:
+    def test_pending_merge_resumes_merge_and_tag_without_replay(self, tmp_path: Path) -> None:
         stack = self._stack_with_refused_merge(tmp_path)
         (stack["repo"] / "stray.pyc").unlink()
         events: list[EngineEvent] = []
