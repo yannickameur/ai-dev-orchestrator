@@ -48,6 +48,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from orchestrator.worker_selector import WorkerSelectionRequest, WorkerSelector
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
 from orchestrator.git_governance import GitGovernanceError, GitWorkItemStatus, GitWorkItemStore
 from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE
@@ -187,6 +188,7 @@ class ProviderSnapshot:
     reset_credits: tuple[ResetCreditSnapshot, ...] = ()
     installed_models: tuple[str, ...] | None = None
     loaded_models: tuple[str, ...] | None = None
+    workers_with_installed_profiles: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,6 +475,15 @@ class OrchestratorEngine:
                     reset_at=reset_at, quota_windows=quota_windows, reset_credits=reset_credits,
                     installed_models=(
                         tuple(sorted(state.installed_models)) if state.installed_models is not None else None
+                    ),
+                    workers_with_installed_profiles=(
+                        tuple(sorted(
+                            worker.worker_id for worker in enabled_workers
+                            if worker.provider == provider and WorkerSelector.with_installed_profiles(
+                                worker, WorkerSelectionRequest(), state.installed_models,
+                            ) is not None
+                        ))
+                        if provider == "ollama" and state.installed_models is not None else None
                     ),
                     loaded_models=(
                         tuple(sorted(state.loaded_models)) if state.loaded_models is not None else None

@@ -473,7 +473,7 @@ class WorkerSelector:
             if not diagnostic.available:
                 continue
             if worker.provider == "ollama":
-                worker = self._installed_profiles(worker, request, diagnostic.installed_models)
+                worker = self.with_installed_profiles(worker, request, diagnostic.installed_models)
                 if worker is None:
                     continue
             eligible.append(worker)
@@ -513,7 +513,7 @@ class WorkerSelector:
         return self._pick_best(eligible, quota_pressure_by_provider)
 
     @staticmethod
-    def _installed_profiles(
+    def with_installed_profiles(
         worker: Worker, request: WorkerSelectionRequest, installed: frozenset[str] | None,
     ) -> Worker | None:
         if not installed:
