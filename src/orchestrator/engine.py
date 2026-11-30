@@ -44,12 +44,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
-from orchestrator.git_governance import GitGovernanceError
+from orchestrator.git_governance import GitGovernanceError, GitWorkItemStatus, GitWorkItemStore
 from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE
 from orchestrator.project_config import ProjectConfig, ProjectConfigError
 from orchestrator.project_runtime import (
@@ -295,6 +295,19 @@ def delivery_blocked_message(exc: GitGovernanceError) -> str:
     """Short, actionable text for an expected git-governance refusal; the
     technical cause stays chained on the raised exception."""
     return f"delivery blocked by git governance: {exc}. Fix the cause, then run again to resume the merge."
+
+
+def _with_delivery_status(wi: WorkItem, git_store: GitWorkItemStore | None) -> WorkItem:
+    if git_store is None or wi.status not in (WorkItemStatus.COMPLETED, WorkItemStatus.INTEGRATION_PENDING):
+        return wi
+    record = git_store.try_get(wi.work_item_id)
+    if record is None or (record.status is GitWorkItemStatus.MERGED and record.merged_sha):
+        return wi
+    # Older engines persisted COMPLETED before attempting the merge.
+    return replace(
+        wi, status=WorkItemStatus.INTEGRATION_PENDING,
+        blocked_reason=record.conflict_reason or "required Git integration has not been confirmed",
+    )
 
 
 class OrchestratorEngine:
@@ -563,6 +576,7 @@ class OrchestratorEngine:
     def _work_item_snapshot(
         self, reader: ProjectStatusReader, wi: WorkItem, registry: WorkerRegistry | None,
     ) -> WorkItemSnapshot:
+        wi = _with_delivery_status(wi, reader.git_store)
         executions = reader.list_executions_for_work_item(wi.work_item_id)
         last_execution = None
         if executions:
@@ -684,6 +698,9 @@ class OrchestratorEngine:
         cycles_run = 0
         reached_max_cycles = False
 
+        def current_items() -> list[WorkItem]:
+            return [_with_delivery_status(wi, runtime.git_store) for wi in runtime.project_store.list_work_items(mvp_id)]
+
         for cycle in range(1, max_cycles + 1):
             cycles_run = cycle
             if interrupt is not None and interrupt.is_set():
@@ -700,12 +717,12 @@ class OrchestratorEngine:
             events.append(event)
             if on_event is not None:
                 on_event(event)
-            if all(wi.status in _TERMINAL_STATUSES for wi in runtime.project_store.list_work_items(mvp_id)):
+            if all(wi.status in _TERMINAL_STATUSES for wi in current_items()):
                 break
         else:
             reached_max_cycles = True
 
-        final_items = sorted(runtime.project_store.list_work_items(mvp_id), key=lambda w: w.work_item_id)
+        final_items = current_items()
         work_items = tuple(
             WorkItemSnapshot(work_item_id=wi.work_item_id, status=wi.status.value, blocked_reason=wi.blocked_reason)
             for wi in final_items

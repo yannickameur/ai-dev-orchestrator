@@ -787,6 +787,28 @@ class TestMergeHeadDriftHardening:
             service.merge("wi-1", repository_path=repo, eligibility=eligibility_for_h2)
         assert LocalGitWorkspace(repo).head_sha("main") == main_before  # untouched, no rebase/reset/force
 
+    def test_merge_uses_verified_sha_if_work_branch_moves_after_validation(self, tmp_path: Path, monkeypatch) -> None:
+        service, repo, reviewed = _prepared(tmp_path)
+        eligibility = service.compute_merge_eligibility(
+            "wi-1", repository_path=repo, work_item_status="integration_pending",
+            gate_passed=True, gate_git_sha=reviewed, review_approved=True, review_git_sha=reviewed,
+        )
+        work_branch = work_branch_name("wi-1")
+        _run_git(repo, "switch", "-c", "unreviewed")
+        unreviewed = _commit_file(repo, "untested.txt", "new code", "unreviewed commit")
+        _run_git(repo, "switch", work_branch)
+        switch = LocalGitWorkspace.switch
+
+        def switch_then_move_work_branch(workspace, branch):
+            switch(workspace, branch)
+            if branch == "main":
+                _run_git(repo, "update-ref", f"refs/heads/{work_branch}", unreviewed, reviewed)
+
+        monkeypatch.setattr(LocalGitWorkspace, "switch", switch_then_move_work_branch)
+        record = service.merge("wi-1", repository_path=repo, eligibility=eligibility)
+        assert record.merged_sha == LocalGitWorkspace(repo).head_sha("main") == reviewed
+        assert not (repo / "untested.txt").exists()
+
     def test_merging_the_exact_current_head_still_works(self, tmp_path: Path) -> None:
         # Nominal case unaffected: a fresh eligibility computed for the
         # branch's real current tip still merges normally.
