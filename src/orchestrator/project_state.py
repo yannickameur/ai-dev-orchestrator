@@ -110,6 +110,7 @@ class WorkItemStatus(str, Enum):
     NEEDS_REWORK = "needs_rework"
     WAITING = "waiting"
     RECOVERY_REQUIRED = "recovery_required"
+    INTEGRATION_PENDING = "integration_pending"  # QA passed and the required Git merge is pending.
     COMPLETED = "completed"
     FAILED = "failed"
     BLOCKED = "blocked"
@@ -134,6 +135,7 @@ _WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, frozenset[WorkItemStatus]] = {
     WorkItemStatus.RUNNING: frozenset(
         {
             WorkItemStatus.COMPLETED,
+            WorkItemStatus.INTEGRATION_PENDING,
             WorkItemStatus.FAILED,
             WorkItemStatus.REVIEWING,
             WorkItemStatus.RECOVERY_REQUIRED,
@@ -175,6 +177,7 @@ _WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, frozenset[WorkItemStatus]] = {
     WorkItemStatus.RECOVERY_REQUIRED: frozenset(
         {WorkItemStatus.RUNNING, WorkItemStatus.REVIEWING, WorkItemStatus.BLOCKED}
     ),
+    WorkItemStatus.INTEGRATION_PENDING: frozenset({WorkItemStatus.COMPLETED}),
     WorkItemStatus.COMPLETED: frozenset(),
     WorkItemStatus.FAILED: frozenset(),
     WorkItemStatus.BLOCKED: frozenset(),
@@ -687,6 +690,9 @@ class ProjectStateStore:
 
     def mark_work_item_completed(self, work_item_id: str) -> WorkItem:
         return self._transition_work_item(work_item_id, WorkItemStatus.COMPLETED)
+
+    def mark_work_item_integration_pending(self, work_item_id: str) -> WorkItem:
+        return self._transition_work_item(work_item_id, WorkItemStatus.INTEGRATION_PENDING)
 
     def mark_work_item_failed(self, work_item_id: str) -> WorkItem:
         return self._transition_work_item(work_item_id, WorkItemStatus.FAILED)

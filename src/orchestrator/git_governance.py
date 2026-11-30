@@ -336,7 +336,7 @@ class LocalGitWorkspace:
         return result.returncode == 0
 
     def merge_ff_only(self, source_branch: str) -> str:
-        """Merges ``source_branch`` into the currently checked-out branch,
+        """Merges a branch or commit into the currently checked-out branch,
         fast-forward only. Never rebases, never forces, never resolves a
         conflict — a non-fast-forward situation raises ``MergeRefusedError``
         and leaves the repository exactly as it was (``git merge --ff-only``
@@ -617,13 +617,11 @@ class MergeRefusedError(GitGovernanceError):
 
 
 class PendingMergeBlockedError(GitGovernanceError):
-    """A COMPLETED WorkItem's governed merge could not be performed (yet):
-    the WorkItem stays COMPLETED with its merge pending, and the next run
-    resumes it — never by replaying DEV/QA. ``__cause__`` keeps the
-    underlying technical error."""
+    """A required merge could not be performed. The next run retries
+    delivery with persisted evidence. ``__cause__`` keeps the technical error."""
 
     def __init__(self, work_item_id: str, reason: str) -> None:
-        super().__init__(f"work item {work_item_id!r} is completed but its merge is pending: {reason}")
+        super().__init__(f"work item {work_item_id!r}: required merge is pending: {reason}")
         self.work_item_id = work_item_id
         self.reason = reason
 
@@ -712,12 +710,16 @@ class GitWorkItemStore:
     which head was reviewed/tested, why a merge was authorized, and what
     incident (if any) occurred."""
 
-    def __init__(self, db_path: str | Path, *, clock: Clock | None = None) -> None:
+    def __init__(self, db_path: str | Path, *, clock: Clock | None = None, read_only: bool = False) -> None:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._conn = sqlite3.connect(str(db_path))
+        if read_only:
+            self._conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+        else:
+            self._conn = sqlite3.connect(str(db_path))
         self._conn.row_factory = sqlite3.Row
-        with self._conn:
-            self._conn.executescript(_CREATE_TABLES_SQL)
+        if not read_only:
+            with self._conn:
+                self._conn.executescript(_CREATE_TABLES_SQL)
 
     def close(self) -> None:
         self._conn.close()
@@ -775,17 +777,15 @@ class GitWorkItemStore:
         return self._update(work_item_id, event=("merge_ready", "eligibility PASS"))
 
     def mark_merged(self, work_item_id: str, *, merged_sha: str, merged_at: datetime | None = None) -> GitWorkItemRecord:
-        self._transition(work_item_id, GitWorkItemStatus.MERGED)
         return self._update(
-            work_item_id, merged_sha=merged_sha, merged_at=merged_at or self._now(),
+            work_item_id, status=GitWorkItemStatus.MERGED, merged_sha=merged_sha, merged_at=merged_at or self._now(),
             event=("merged", f"merged_sha={merged_sha!r}"),
         )
 
     def mark_conflict(self, work_item_id: str, *, reason: str) -> GitWorkItemRecord:
         _require_non_empty_str(reason, field_name="reason")
-        self._transition(work_item_id, GitWorkItemStatus.CONFLICT)
         return self._update(
-            work_item_id, conflict_reason=reason, event=("merge_conflict", reason),
+            work_item_id, status=GitWorkItemStatus.CONFLICT, conflict_reason=reason, event=("merge_conflict", reason),
         )
 
     def mark_failed(self, work_item_id: str, *, reason: str) -> GitWorkItemRecord:
@@ -833,17 +833,20 @@ class GitWorkItemStore:
             )
 
     def _update(
-        self, work_item_id: str, *, event: tuple[str, str], **fields,
+        self, work_item_id: str, *, event: tuple[str, str], status: GitWorkItemStatus | None = None, **fields,
     ) -> GitWorkItemRecord:
         current = self.get(work_item_id)
-        updated = replace(current, updated_at=self._now(), **fields)
+        if (status is not None and status is not current.status
+                and status not in _GIT_WORK_ITEM_TRANSITIONS[current.status]):
+            raise InvalidGitWorkItemTransitionError(work_item_id, current.status, status)
+        updated = replace(current, status=status or current.status, updated_at=self._now(), **fields)
         with self._conn:
             self._conn.execute(
-                "UPDATE git_work_items SET updated_at = ?, current_head_sha = ?, merged_at = ?, "
+                "UPDATE git_work_items SET status = COALESCE(?, status), updated_at = ?, current_head_sha = ?, merged_at = ?, "
                 "merged_sha = ?, pull_request_number = ?, pull_request_url = ?, conflict_reason = ? "
                 "WHERE work_item_id = ?",
                 (
-                    updated.updated_at.isoformat(), updated.current_head_sha,
+                    status.value if status is not None else None, updated.updated_at.isoformat(), updated.current_head_sha,
                     None if updated.merged_at is None else updated.merged_at.isoformat(),
                     updated.merged_sha, updated.pull_request_number, updated.pull_request_url,
                     updated.conflict_reason, work_item_id,
@@ -1239,11 +1242,12 @@ class GitGovernanceService:
             )
 
         if record.status in (GitWorkItemStatus.CONFLICT, GitWorkItemStatus.FAILED, GitWorkItemStatus.ABANDONED):
-            return _not_mergeable(f"blocking git incident: {record.status.value}")
+            detail = f" ({record.conflict_reason})" if record.conflict_reason else ""
+            return _not_mergeable(f"blocking git incident: {record.status.value}{detail}")
         if record.status is GitWorkItemStatus.MERGED:
             return _not_mergeable("already merged")
-        if work_item_status != "completed":
-            return _not_mergeable(f"work item is not completed (status={work_item_status!r})")
+        if work_item_status not in ("completed", "integration_pending"):
+            return _not_mergeable(f"work item is not ready for integration (status={work_item_status!r})")
         if record.current_head_sha is None:
             return _not_mergeable("no head captured for the work branch yet")
 
@@ -1309,28 +1313,9 @@ class GitGovernanceService:
         the work item is already ``MERGED``, returns the existing record
         unchanged rather than attempting a second merge.
 
-        TOCTOU/head-drift hardening (Slice 21.5): ``merge_ff_only`` merges
-        by *branch name* — it always picks up the work branch's live tip,
-        not a pinned SHA. Between ``compute_merge_eligibility`` proving a
-        specific ``eligibility.head_sha`` (H2, with gate+review evidence
-        bound to it) and this call, the work branch could have advanced
-        further (H3 — e.g. a stray rework execution), and H3 would still
-        be fast-forwardable from base. Without this check, ``merge()``
-        would silently fold in H3 on the strength of evidence that only
-        ever covered H2. So the work branch's *actual* current tip is
-        re-read here and required to be H2 *or* a noise-only advance past
-        it (Slice 24 fix, ``noise_path_prefixes``, same content-verified
-        ``_same_up_to_noise`` used by ``reconcile``/``compute_merge_
-        eligibility`` — e.g. Ralph's own housekeeping commit during the
-        review execution itself, landing after eligibility was computed
-        but before this call) — any OTHER mismatch still fails closed as
-        ``GitHeadDriftError``, never a silent re-merge, no rebase/reset/
-        force. A base branch that has meanwhile diverged incompatibly is
-        still caught by ``merge_ff_only`` itself (git's own ff-only check
-        re-validates ancestry at merge time) via the existing
-        ``MergeRefusedError``/``mark_conflict`` path below. The evidence
-        itself is never reattributed: only H2's own content — plus inert
-        noise — is what actually gets merged.
+        Verify the current work tip against the evidence (allowing only
+        content-verified noise changes), then merge that immutable SHA.
+        Git rechecks fast-forward ancestry at merge time.
         """
         record = self._store.get(work_item_id)
         if record.status is GitWorkItemStatus.MERGED:
@@ -1375,7 +1360,7 @@ class GitGovernanceService:
 
         ws.switch(record.base_branch)
         try:
-            merged_sha = ws.merge_ff_only(record.work_branch)
+            merged_sha = ws.merge_ff_only(actual_tip)
         except MergeRefusedError as exc:
             self._store.mark_conflict(work_item_id, reason=str(exc))
             raise
