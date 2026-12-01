@@ -50,6 +50,9 @@ async def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
     return await asyncio.wrap_future(result)
 
 
+OLLAMA_BACKEND = "codex"
+
+
 def normalize_model_name(name: str) -> str:
     # A registry port is not a tag.
     return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"

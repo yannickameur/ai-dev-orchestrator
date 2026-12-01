@@ -23,7 +23,7 @@ NOW = datetime(2026, 10, 31, tzinfo=timezone.utc)
 
 def _worker(model: str) -> Worker:
     return Worker(
-        worker_id="local", display_name="Local", provider="ollama", backend="ollama",
+        worker_id="local", display_name="Local", provider="ollama", backend="codex",
         capabilities=frozenset({"development"}),
         profiles=(ExecutionProfile(profile_id="standard", quality_tier=QualityTier.STANDARD, model=model),),
     )
@@ -300,6 +300,18 @@ def test_local_preference_falls_back_to_cloud_when_local_unavailable(local_state
         assert (dev_a.worker_id, dev_b.worker_id) == ("cloud_anthropic", "cloud_openai")
 
     asyncio.run(scenario())
+
+
+def test_local_preference_rejects_non_codex_backend_for_installed_model() -> None:
+    async def get(url: str, timeout: float):
+        return 200, b'{"models":[{"name":"installed:latest"}]}'
+
+    invalid_local = replace(_worker("installed:latest"), backend="claude_code", priority=1000)
+    cloud = _selection_workers()[-1]
+    selector = WorkerSelector(
+        [invalid_local, cloud], _selection_manager(get), WorkerSelectionPolicy(preferred_provider="ollama"),
+    )
+    assert asyncio.run(selector.select(WorkerSelectionRequest(required_capabilities={"development"}))) is cloud
 
 
 def test_local_preference_with_one_qwen_uses_cloud_reviewer() -> None:

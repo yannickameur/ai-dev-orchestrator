@@ -100,6 +100,7 @@ from orchestrator.posix_subprocess import (
     SubprocessProgressTimeoutError, run_in_new_process_group,
 )
 from orchestrator.qa_protection import hash_file
+from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND
 from orchestrator.worker_selector import Worker
 
 Clock = Callable[[], datetime]
@@ -925,6 +926,8 @@ def _write_runtime_config(
     runtime_dir: Path, request: ExecutionRequest, permission_mode: ExecutionPermissionMode | None,
 ) -> tuple[Path, Path | None, Path]:
     backend = request.worker.backend
+    if request.worker.provider == "ollama" and backend != OLLAMA_BACKEND:
+        raise RalphLaunchError("Ollama workers require the Codex backend")
     backend_type = _ralph_backend_type(backend)
     backend_args = _build_backend_args(
         backend, request.model, request.reasoning_effort, permission_mode,
@@ -1021,6 +1024,8 @@ def _worker_subprocess_env(worker: Worker) -> dict[str, str]:
     env = _worker_git_identity_env(worker)
     local_home = os.environ.get("AIDO_OLLAMA_CODEX_HOME")
     if local_home and worker.provider == "ollama" and worker.backend == "codex":
+        if not Path(local_home).is_absolute():
+            raise RalphLaunchError("AIDO_OLLAMA_CODEX_HOME must be an absolute path")
         env["CODEX_HOME"] = local_home
     return env
 

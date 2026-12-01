@@ -391,9 +391,8 @@ class ProjectStatusReader:
     ``QuotaManager``/``ProviderAdapter``/``WorkerSelector``/
     ``RalphExecutionEngine``/``InternalQAEngine``/``GitGovernanceService``
     — none of those are needed to read already-persisted state). Opens
-    only the three stores status actually shows: project/MVP/WorkItems,
-    execution history, waits — never ``HandoffStore``/``ValidationStore``/
-    ``QARunStore``/``GitWorkItemStore``.
+    only the stores needed for WorkItems, execution history, waits, and
+    Git delivery evidence.
 
     Every store is opened via a real SQLite read-only URI connection
     (``read_only=True``) — never creates a missing database file (SQLite
@@ -405,6 +404,7 @@ class ProjectStatusReader:
     project_store: ProjectStateStore
     execution_store: ExecutionStore
     wait_store: WaitStore
+    git_store: GitWorkItemStore | None = None
 
     @classmethod
     def open(cls, config: ProjectConfig) -> "ProjectStatusReader | None":
@@ -431,7 +431,11 @@ class ProjectStatusReader:
         wait_db = state_dir / STORE_FILENAMES["waits"]
         wait_store = WaitStore(wait_db, read_only=True) if wait_db.is_file() else None
 
-        return cls(project_store=project_store, execution_store=execution_store, wait_store=wait_store)
+        git_db = state_dir / STORE_FILENAMES["git_governance"]
+        git_store = GitWorkItemStore(git_db, read_only=True) if git_db.is_file() else None
+        return cls(
+            project_store=project_store, execution_store=execution_store, wait_store=wait_store, git_store=git_store,
+        )
 
     def close(self) -> None:
         self.project_store.close()
@@ -439,6 +443,8 @@ class ProjectStatusReader:
             self.execution_store.close()
         if self.wait_store is not None:
             self.wait_store.close()
+        if self.git_store is not None:
+            self.git_store.close()
 
     def list_executions_for_work_item(self, work_item_id: str) -> list:
         return self.execution_store.list_for_task(work_item_id) if self.execution_store is not None else []

@@ -63,7 +63,7 @@ from typing import Iterable, Sequence
 
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
 from orchestrator.providers.contracts import QuotaWindow
-from orchestrator.providers.ollama_adapter import normalize_model_name
+from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND, normalize_model_name
 
 
 def _require_non_empty_str(value: object, *, field_name: str) -> None:
@@ -473,7 +473,7 @@ class WorkerSelector:
             if not diagnostic.available:
                 continue
             if worker.provider == "ollama":
-                worker = self._installed_profiles(worker, request, diagnostic.installed_models)
+                worker = self.with_installed_profiles(worker, request, diagnostic.installed_models)
                 if worker is None:
                     continue
             eligible.append(worker)
@@ -481,7 +481,7 @@ class WorkerSelector:
         eligible_providers = {worker.provider for worker in eligible}
         diagnostics = tuple(
             replace(diagnostic, available=False, reason=(
-                "model_inventory_unknown" if diagnostic.installed_models is None else "model_not_installed"
+                "model_inventory_unknown" if diagnostic.installed_models is None else "no_eligible_ollama_profile"
             ))
             if diagnostic.available and diagnostic.provider not in eligible_providers
             else diagnostic
@@ -513,10 +513,10 @@ class WorkerSelector:
         return self._pick_best(eligible, quota_pressure_by_provider)
 
     @staticmethod
-    def _installed_profiles(
+    def with_installed_profiles(
         worker: Worker, request: WorkerSelectionRequest, installed: frozenset[str] | None,
     ) -> Worker | None:
-        if not installed:
+        if worker.backend != OLLAMA_BACKEND or not installed:
             return None
         profiles = tuple(profile for profile in worker.profiles if normalize_model_name(profile.model) in installed)
         capable = [

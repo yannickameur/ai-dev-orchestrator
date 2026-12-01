@@ -533,6 +533,25 @@ class TestExecutionTimes:
 
 
 class TestProbeWorkers:
+    @pytest.mark.parametrize(("installed", "expected"), [
+        (frozenset({"sonnet:latest"}), ("alice",)),
+        (frozenset({"other:latest"}), ()),
+    ])
+    def test_ollama_reports_installed_worker_profiles(self, tmp_path: Path, installed, expected) -> None:
+        from dataclasses import replace
+
+        class OllamaAdapter(_FakeAdapter):
+            async def probe(self):
+                return replace(await super().probe(), installed_models=installed)
+
+        registry = REGISTRY_TWO_WORKERS.replace("provider: anthropic", "provider: ollama")
+        registry = registry.replace("backend: claude_code", "backend: codex", 1)
+        config_path = _write_config(tmp_path, registry=registry)
+        engine = OrchestratorEngine.open(str(config_path), provider_adapters={"ollama": OllamaAdapter()})
+        snapshot, = engine.probe_workers()
+        assert snapshot.available
+        assert snapshot.workers_with_installed_profiles == expected
+
     def test_independent_probes_overlap_and_preserve_partial_failure(self, tmp_path: Path) -> None:
         started = set()
         both_started = None
@@ -694,8 +713,10 @@ class TestRun:
         assert result.all_terminal is True
         assert len(second_runner.calls) == 0
 
-    def test_refused_merge_is_readable_then_resumed_by_the_next_run(self, tmp_path: Path, monkeypatch) -> None:
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_refused_merge_is_readable_then_resumed_by_the_next_run(self, tmp_path: Path, monkeypatch, legacy) -> None:
         from orchestrator.git_governance import DirtyWorkingTreeError, GitGovernanceService
+        from orchestrator.project_state import ProjectStateStore
 
         real_merge = GitGovernanceService.merge
 
@@ -703,6 +724,10 @@ class TestRun:
             raise DirtyWorkingTreeError(["__pycache__/x.pyc"])
 
         monkeypatch.setattr(GitGovernanceService, "merge", refuse)
+        if legacy:
+            monkeypatch.setattr(
+                ProjectStateStore, "mark_work_item_integration_pending", ProjectStateStore.mark_work_item_completed,
+            )
         config_path = _write_config(tmp_path)
         runner = _ScriptedRalphRunner(
             [
@@ -717,6 +742,10 @@ class TestRun:
         with pytest.raises(EngineError, match=r"merge is pending.*__pycache__/x\.pyc.*run again") as excinfo:
             engine.run()
         assert isinstance(excinfo.value.__cause__.__cause__, DirtyWorkingTreeError)
+        assert engine.status().work_items[0].status == "integration_pending"
+        pending = engine.run(max_cycles=0)
+        assert not pending.all_terminal
+        assert pending.work_items[0].status == "integration_pending"
 
         monkeypatch.setattr(GitGovernanceService, "merge", real_merge)
         second_runner = _ScriptedRalphRunner([])
@@ -729,7 +758,94 @@ class TestRun:
         assert [e.kind for e in seen] == ["git.merge_ready", "git.merge_completed", "work_item.completed"]
         assert seen[1].payload == {"tag": "feature/wi-1/done"}
         assert result.all_terminal is True
+        assert result.work_items[0].status == "completed"
         assert len(second_runner.calls) == 0
+
+    def test_base_diverged_before_eligibility_never_completes_work_item(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path)
+        repo = tmp_path / "proj"
+        base = subprocess.check_output(["git", "rev-parse", "main"], cwd=repo, text=True).strip()
+        diverged = subprocess.check_output([
+            "git", "-c", "user.name=E2E", "-c", "user.email=e2e@example.invalid", "commit-tree",
+            "main^{tree}", "-p", base, "-m", "Concurrent base update",
+        ], cwd=repo, text=True).strip()
+        runner = _ScriptedRalphRunner([
+            {"topic": "work.completed", "mutate": _commit_action("feature.py", "x = 1\n", "DEV A")},
+            {"topic": "work.completed"},
+        ])
+        engine = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": _FakeAdapter()}, subprocess_runner=runner,
+        )
+        seen = []
+
+        def on_event(event):
+            seen.append(event.kind)
+            if event.kind == "qa.pass":
+                subprocess.run(["git", "update-ref", "refs/heads/main", diverged, base], cwd=repo, check=True)
+
+        with pytest.raises(EngineError, match="base branch has diverged"):
+            engine.run(max_cycles=1, on_event=on_event)
+
+        (item,) = engine.status().work_items
+        assert item.status == "integration_pending"
+        assert "base branch advanced incompatibly" in item.blocked_reason
+        assert seen[-1] == "git.merge_blocked"
+        assert not {"work_item.completed", "git.merge_completed"} & set(seen)
+        assert len(runner.calls) == 2
+        assert subprocess.check_output(["git", "rev-parse", "main"], cwd=repo, text=True).strip() == diverged
+        assert not subprocess.check_output(["git", "tag", "--list"], cwd=repo, text=True)
+
+        with pytest.raises(EngineError, match="base branch advanced incompatibly"):
+            engine.run()
+        assert len(runner.calls) == 2
+
+    @pytest.mark.parametrize("checkpoint", ["qa_saved", "git_fast_forwarded", "merge_tagged"])
+    def test_resume_interrupted_delivery(self, tmp_path: Path, monkeypatch, checkpoint) -> None:
+        from orchestrator.git_governance import GitWorkItemStore
+        from orchestrator.project_runtime import STORE_FILENAMES
+        from orchestrator.project_state import ProjectStateStore
+
+        runner = _ScriptedRalphRunner([
+            {"topic": "work.completed", "mutate": _commit_action("feature.py", "x = 1\n", "DEV A")},
+            {"topic": "work.completed"},
+        ])
+        engine = OrchestratorEngine.open(
+            str(_write_config(tmp_path)), provider_adapters={"anthropic": _FakeAdapter()}, subprocess_runner=runner,
+        )
+        def stop(*args):
+            raise KeyboardInterrupt
+
+        update_git = GitWorkItemStore._update
+
+        def stop_before_merge_record(store, work_item_id, *, event, **fields):
+            if event[0] == "merged":
+                raise KeyboardInterrupt
+            return update_git(store, work_item_id, event=event, **fields)
+
+        with monkeypatch.context() as interrupted:
+            if checkpoint == "qa_saved":
+                interrupted.setattr(ProjectStateStore, "mark_work_item_integration_pending", stop)
+            elif checkpoint == "git_fast_forwarded":
+                interrupted.setattr(GitWorkItemStore, "_update", stop_before_merge_record)
+            else:
+                interrupted.setattr(ProjectStateStore, "mark_work_item_completed", stop)
+            with pytest.raises(KeyboardInterrupt):
+                engine.run()
+
+        public_status = engine.status().work_items[0].status
+        assert public_status == ("running" if checkpoint == "qa_saved" else "integration_pending")
+        if checkpoint == "git_fast_forwarded":
+            store = GitWorkItemStore(tmp_path / "state" / STORE_FILENAMES["git_governance"], read_only=True)
+            try:
+                assert store.get("wi-1").status.value == "merge_ready"
+            finally:
+                store.close()
+        seen = []
+        result = engine.run(on_event=seen.append)
+        assert result.work_items[0].status == "completed"
+        assert [event.kind for event in seen][-2:] == ["git.merge_completed", "work_item.completed"]
+        assert all(event.kind.startswith(("git.", "work_item.completed")) for event in seen)
+        assert len(runner.calls) == 2
 
     def test_run_reports_waiting_when_no_provider_available(self, tmp_path: Path) -> None:
         config_path = _write_config(tmp_path)
@@ -1247,9 +1363,11 @@ class TestExecutionOutputAndDiagnostics:
             {"topic": "loop.terminate", "payload": _MAX_ITERATIONS_TERMINATE, "exit_code": 2,
              "stdout": _claude_ndjson("backend said something").encode(), "stderr": b"line 1\nraw stderr\n"},
         ])
-        result = engine.run(max_cycles=1)
+        seen = []
+        result = engine.run(max_cycles=1, on_event=lambda event: seen.append(event.kind))
 
         assert result.work_items[0].status == "recovery_required"
+        assert "work_item.completed" not in seen and "git.merge_completed" not in seen
         (diag,) = result.diagnostics
         assert diag.phase == "dev_a"
         assert diag.business_verdict == "absent"
