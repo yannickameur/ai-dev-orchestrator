@@ -71,12 +71,13 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from orchestrator.complexity_estimation import (
     ComplexityEstimationRequest,
     ExecutionRecommendation,
     ExecutionRecommendationService,
+    assess_work_item,
 )
 from orchestrator.worker_selector import (
     ExecutionProfile,
@@ -88,6 +89,23 @@ from orchestrator.worker_selector import (
 
 Clock = Callable[[], datetime]
 IdFactory = Callable[[], str]
+
+
+if TYPE_CHECKING:
+    from orchestrator.project_state import WorkItem
+
+
+def prepare_work_item_selection(
+    work_item: WorkItem, *, author_worker_id: str | None = None,
+    excluded_worker_ids: frozenset[str] = frozenset(), is_rework: bool = False,
+) -> WorkerSelectionRequest:
+    """Attach the local assessment while preserving the deployed selection policy."""
+    return WorkerSelectionRequest(
+        required_capabilities=work_item.required_capabilities,
+        author_worker_id=author_worker_id,
+        excluded_worker_ids=excluded_worker_ids,
+        complexity_assessment=assess_work_item(work_item, is_rework=is_rework),
+    )
 
 
 def _default_id_factory() -> str:

@@ -1003,6 +1003,10 @@ class TestWorkItemDevBQuotaWait:
         second = asyncio.run(manager.run_next_work_item("mvp-1"))
 
         assert second.work_item.status is WorkItemStatus.COMPLETED
+        assert [request.author_worker_id for request in selector.requests] == [None, "alice", "alice"]
+        assessment = selector.requests[0].complexity_assessment
+        assert assessment is not None
+        assert all(request.complexity_assessment == assessment for request in selector.requests)
         dev_requests = [r for r in engine.requests if r.role == "developer"]
         assert dev_requests[0].worker.worker_id == "alice"
         assert dev_requests[1].worker.worker_id == "victor"

@@ -146,7 +146,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from orchestrator.adaptive_execution import AdaptiveExecutionSelector
+from orchestrator.adaptive_execution import AdaptiveExecutionSelector, prepare_work_item_selection
 from orchestrator.complexity_estimation import ComplexityEstimationRequest
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
 from orchestrator.execution_store import ExecutionRecord, ExecutionStatus, ExecutionStore
@@ -203,7 +203,6 @@ from orchestrator.worker_selector import (
     ProviderSelectionDiagnostic,
     UnknownWorkerError,
     Worker,
-    WorkerSelectionRequest,
     WorkerSelector,
 )
 
@@ -624,9 +623,7 @@ class MVPManager:
             )
             return selection.worker, selection.decision.model, selection.decision.reasoning_effort
         worker = await self._worker_selector.select(
-            WorkerSelectionRequest(
-                required_capabilities=work_item.required_capabilities, excluded_worker_ids=excluded,
-            )
+            prepare_work_item_selection(work_item, excluded_worker_ids=excluded, is_rework=is_rework)
         )
         return worker, None, None
 
@@ -964,9 +961,7 @@ class MVPManager:
 
         try:
             dev_b_worker = await self._worker_selector.select(
-                WorkerSelectionRequest(
-                    required_capabilities=work_item.required_capabilities, author_worker_id=dev_worker.worker_id,
-                )
+                prepare_work_item_selection(work_item, author_worker_id=dev_worker.worker_id)
             )
         except NoEligibleWorkerError as exc:
             if self._wait_coordinator is not None:
@@ -1060,9 +1055,7 @@ class MVPManager:
 
         try:
             dev_b_worker = await self._worker_selector.select(
-                WorkerSelectionRequest(
-                    required_capabilities=work_item.required_capabilities, author_worker_id=handoff.worker_id,
-                )
+                prepare_work_item_selection(work_item, author_worker_id=handoff.worker_id)
             )
         except NoEligibleWorkerError as exc:
             return self._requeue_or_give_up(
@@ -1787,10 +1780,7 @@ class MVPManager:
         """DEV A already succeeded: only DEV B runs again, as a new
         execution by a worker independent from DEV A (never DEV A replayed)."""
         project = self._project_state_store.get_project(mvp.project_id)
-        request = WorkerSelectionRequest(
-            required_capabilities=work_item.required_capabilities,
-            author_worker_id=dev_a_handoff.worker_id,
-        )
+        request = prepare_work_item_selection(work_item, author_worker_id=dev_a_handoff.worker_id)
         try:
             dev_b_worker = await self._worker_selector.select(
                 replace(request, excluded_worker_ids=prefer_not) if prefer_not else request
