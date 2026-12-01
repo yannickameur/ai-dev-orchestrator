@@ -534,7 +534,7 @@ class TestExecutionTimes:
 
 class TestProbeWorkers:
     @pytest.mark.parametrize(("installed", "expected"), [
-        (frozenset({"sonnet:latest"}), ("alice", "bob")),
+        (frozenset({"sonnet:latest"}), ("alice",)),
         (frozenset({"other:latest"}), ()),
     ])
     def test_ollama_reports_installed_worker_profiles(self, tmp_path: Path, installed, expected) -> None:
@@ -545,7 +545,7 @@ class TestProbeWorkers:
                 return replace(await super().probe(), installed_models=installed)
 
         registry = REGISTRY_TWO_WORKERS.replace("provider: anthropic", "provider: ollama")
-        registry = registry.replace("backend: claude_code", "backend: codex")
+        registry = registry.replace("backend: claude_code", "backend: codex", 1)
         config_path = _write_config(tmp_path, registry=registry)
         engine = OrchestratorEngine.open(str(config_path), provider_adapters={"ollama": OllamaAdapter()})
         snapshot, = engine.probe_workers()

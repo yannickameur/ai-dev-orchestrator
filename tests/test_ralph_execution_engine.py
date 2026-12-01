@@ -305,6 +305,17 @@ class TestWorkerSnapshotAndTranslation:
         assert result.record.model == "qwen3.5:9b"
         assert result.record.status is ExecutionStatus.SUCCEEDED
 
+    def test_ollama_rejects_non_codex_backend_before_launch(self, tmp_path: Path) -> None:
+        async def runner(args, cwd, timeout):
+            pytest.fail("incompatible Ollama worker reached the subprocess runner")
+
+        request = _request(tmp_path, worker=_alice(provider="ollama"))
+        store = _store(tmp_path)
+        engine = RalphExecutionEngine(store, subprocess_runner=runner)
+        with pytest.raises(RalphLaunchError, match="Ollama workers require the Codex backend"):
+            asyncio.run(engine.execute(request))
+        assert store.get(request.execution_id).status is ExecutionStatus.FAILED
+
     def test_openai_codex_route_has_no_ollama_overrides(self, tmp_path: Path) -> None:
         captured = {}
 
@@ -1028,6 +1039,12 @@ class TestWorkerGitIdentity:
         }
         assert _worker_subprocess_env(_victor()) == _worker_git_identity_env(_victor())
         assert _worker_subprocess_env(_alice()) == _worker_git_identity_env(_alice())
+
+    def test_local_codex_home_must_be_absolute(self, monkeypatch) -> None:
+        monkeypatch.setenv("AIDO_OLLAMA_CODEX_HOME", ".codex")
+        with pytest.raises(RalphLaunchError, match="must be an absolute path"):
+            _worker_subprocess_env(_victor(provider="ollama"))
+        assert _worker_subprocess_env(_victor()) == _worker_git_identity_env(_victor())
 
     def test_email_is_deterministic_and_technical(self) -> None:
         env = _worker_git_identity_env(_alice())

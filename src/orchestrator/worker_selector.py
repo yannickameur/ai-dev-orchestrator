@@ -481,7 +481,7 @@ class WorkerSelector:
         eligible_providers = {worker.provider for worker in eligible}
         diagnostics = tuple(
             replace(diagnostic, available=False, reason=(
-                "model_inventory_unknown" if diagnostic.installed_models is None else "model_not_installed"
+                "model_inventory_unknown" if diagnostic.installed_models is None else "no_eligible_ollama_profile"
             ))
             if diagnostic.available and diagnostic.provider not in eligible_providers
             else diagnostic
@@ -516,7 +516,7 @@ class WorkerSelector:
     def with_installed_profiles(
         worker: Worker, request: WorkerSelectionRequest, installed: frozenset[str] | None,
     ) -> Worker | None:
-        if not installed:
+        if worker.backend != "codex" or not installed:
             return None
         profiles = tuple(profile for profile in worker.profiles if normalize_model_name(profile.model) in installed)
         capable = [
