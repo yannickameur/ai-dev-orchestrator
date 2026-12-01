@@ -137,11 +137,11 @@ class ComplexityAssessment:
 _CRITICAL = re.compile(
     r"\b(security|sécurité|auth(?:entication|orization|entification)?|permissions?|unauthori[sz]ed|access control|contrôle d’accès|"
     r"secrets?|credentials?|privileges?|privilèges?|vulnerabilit\w*|vulnérabilit\w*|"
-    r"delete production|suppression de données|migrations?|concurren\w*|rollback|data loss|perte de données|gouvernance|governance)\b"
+    r"delet\w*|purge\w*|wipe\w*|drop|supprim\w*|suppression|migrations?|concurren\w*|rollback|data loss|perte de données|gouvernance|governance)\b"
 )
 _LOGIC = re.compile(
     r"\b(algorithms?|algorithmes?|validation|parsing|parser|parseur|"
-    r"regression|régression|retries|retry|reprise|workflow|refactor\w*|intégration|integration|fallback)\b"
+    r"implement\w*|implément\w*|build|regression|régression|retries|retry|reprise|workflow|refactor\w*|intégration|integration|fallback)\b"
 )
 _NARROW = re.compile(
     r"\b(typo|orthographe|libellé|labels?|wording|documentation|readme)\b"

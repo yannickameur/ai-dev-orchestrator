@@ -64,6 +64,7 @@ UTC_NOW = datetime(2026, 9, 13, 14, 0, tzinfo=timezone.utc)
         ("Améliorer le produit", (), ComplexityLevel.UNKNOWN, QualityTier.CRITICAL),
         ("Update README", ("Perform operational tasks",), ComplexityLevel.UNKNOWN, QualityTier.CRITICAL),
         ("Update README", ("Delete production user records",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
+        ("Update label", ("Delete every user record marked with the obsolete label",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
         ("Fix label", ("Prevent unauthorized users from viewing invoices",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
         ("Fix label", ("Show label \udcff",), ComplexityLevel.UNKNOWN, QualityTier.CRITICAL),
     ],
