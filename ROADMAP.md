@@ -226,13 +226,14 @@ La supervision de la PR #78 reste dans son cycle distinct.
 ### WI-ROUTING-02 — Admission par profil qualifié
 
 Le sélecteur vérifie le rôle, le digest installé, les capacités et outils,
-le niveau, le contexte et le budget déclaré par l’hôte d’inférence. Les
+le niveau, le contexte et le budget mesuré sur l’hôte d’inférence. Les
 profils admis sont départagés par coût relatif, niveau requis, priorité et
 identité. Le repli cloud et la séparation DEV A / DEV B restent applicables.
 La QA déterministe liée au SHA reste le contrôle de livraison.
 
-L’activation d’un profil dépend de sa preuve et d’un superviseur d’admission
-sur l’hôte d’inférence. Qwen 3.5 4B reste qualifié pour la tâche LOCAL_DEV
+L’activation locale exige un lancement supervisé. Ollama, son runner, Ralph
+et Codex s’exécutent dans le même cgroup éphémère, avec plafond dur, délai
+maximal et nettoyage du groupe. Les endpoints distants restent en repli. Qwen 3.5 4B reste qualifié pour la tâche LOCAL_DEV
 courte éprouvée. La preuve Gemma s’applique au digest et à la configuration
 CPU isolée testés. Le digest actif de Gemma reste candidat sur GPU.
 Les autres responsabilités locales attendent leur recette.

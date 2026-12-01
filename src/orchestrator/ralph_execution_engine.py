@@ -92,6 +92,7 @@ from typing import Awaitable, Callable, Iterator, Mapping, Sequence
 from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
+from orchestrator.local_inference import LocalAdmissionError, LocalCleanupError, LocalInferenceSupervisor
 from orchestrator.posix_subprocess import HeartbeatObserver, OutputObserver, SubprocessInactivityError, run_in_new_process_group
 from orchestrator.qa_protection import hash_file
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND
@@ -401,6 +402,7 @@ class ExecutionRequest:
     model: str
     reasoning_effort: str | None = None
     initial_event_payload: str | None = None
+    local_responsibility: str | None = None
     #: Optional per-execution progressive output observer ``(stream, text)``
     #: (P21-02); combined with the engine-wide one, always failure-isolated.
     output_observer: OutputObserver | None = field(default=None, compare=False, repr=False)
@@ -1190,6 +1192,7 @@ class RalphExecutionEngine:
         subprocess_runner: SubprocessRunner | None = None,
         permission_mode: ExecutionPermissionMode | None = None,
         output_observer: OutputObserver | None = None,
+        local_supervisor: LocalInferenceSupervisor | None = None,
     ) -> None:
         # Optional progressive observation (P21-01): `(stream, text)`
         # per output line while the worker runs. Absent = old behavior.
@@ -1199,6 +1202,7 @@ class RalphExecutionEngine:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._run_subprocess = subprocess_runner or _default_subprocess_runner
         self._permission_mode = permission_mode
+        self._local_supervisor = local_supervisor
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
         """Runs one Worker via Ralph. ``request.worker``'s Git identity
@@ -1271,11 +1275,31 @@ class RalphExecutionEngine:
                         # process and can honor `env=` — a custom/fake
                         # `subprocess_runner` stays a plain 3-arg runner
                         # unless an output observer is explicitly set.
-                        exit_code, stdout, stderr = await _default_subprocess_runner(
-                            args, request.workspace, request.timeout_seconds,
-                            env=_worker_subprocess_env(request.worker),
-                            on_output=observer, on_heartbeat=heartbeat,
-                        )
+                        env = _worker_git_identity_env(request.worker)
+                        if request.worker.provider == "ollama":
+                            admission = request.worker.local_admission
+                            supervisor = self._local_supervisor
+                            if (
+                                supervisor is None or admission is None or admission.supervisor is not supervisor
+                                or admission.profile != request.worker.profile()
+                                or admission.work_item_id != request.task_id
+                                or admission.responsibility != request.local_responsibility
+                                or request.role != "developer"
+                                or request.model != admission.profile.model
+                                or request.reasoning_effort != admission.profile.reasoning_effort
+                                or self._permission_mode is not ExecutionPermissionMode.STANDARD
+                            ):
+                                raise LocalAdmissionError("local execution requires a matching supervised selection")
+                            exit_code, stdout, stderr = await supervisor.run(
+                                admission, args, request.workspace, request.timeout_seconds, env,
+                                _default_subprocess_runner, runtime_dir,
+                                on_output=observer, on_heartbeat=heartbeat,
+                            )
+                        else:
+                            exit_code, stdout, stderr = await _default_subprocess_runner(
+                                args, request.workspace, request.timeout_seconds, env=env,
+                                on_output=observer, on_heartbeat=heartbeat,
+                            )
                     elif (observer is not None and _accepts_on_output(self._run_subprocess)) or (
                         heartbeat is not None and _accepts_kwarg(self._run_subprocess, "on_heartbeat")
                     ):
@@ -1291,6 +1315,17 @@ class RalphExecutionEngine:
                         exit_code, stdout, stderr = await self._run_subprocess(
                             args, request.workspace, request.timeout_seconds
                         )
+                except LocalAdmissionError as exc:
+                    updated = self._execution_store.mark_interrupted(
+                        request.execution_id, ralph_loop_id=None, finished_at=self._clock()
+                    )
+                    return ExecutionResult(
+                        record=updated, interruption_reason="local_admission",
+                        stderr=str(exc), last_output=str(exc), last_output_stream="stderr",
+                    )
+                except LocalCleanupError as exc:
+                    self._execution_store.mark_failed(request.execution_id, finished_at=self._clock())
+                    raise RalphLaunchError(str(exc)) from exc
                 except RalphTimeoutError as exc:
                     if public_filter is not None:
                         public_filter.finish()

@@ -1973,6 +1973,21 @@ class TestWorkerCommitIdentityEndToEnd:
     network, fully offline, proving both the regression (section 4) and
     the fix through the actual code path new production runs use."""
 
+    def test_direct_local_launch_without_selection_never_spawns(self, tmp_path: Path) -> None:
+        _init_git_workspace(tmp_path)
+        script = _write_fake_ralph(tmp_path)
+        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path)
+        engine = RalphExecutionEngine(
+            _store(tmp_path), ralph_binary=str(script), permission_mode=ExecutionPermissionMode.STANDARD,
+        )
+
+        worker = _victor(provider="ollama", model="local:latest", reasoning_effort=None)
+        result = asyncio.run(engine.execute(_request(tmp_path, worker=worker)))
+        assert result.record.status is ExecutionStatus.INTERRUPTED
+        assert result.interruption_reason == "local_admission"
+        assert not result.events
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path) == before
+
     def test_nested_commit_with_stripped_env_still_gets_worker_identity(self, tmp_path: Path) -> None:
         _init_git_workspace(tmp_path)
         script = _write_fake_ralph(tmp_path)

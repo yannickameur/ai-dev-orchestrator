@@ -62,6 +62,7 @@ from datetime import datetime, timezone
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
+from orchestrator.local_inference import LocalAdmission, LocalInferenceSupervisor
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
 from orchestrator.providers.contracts import InferenceCapacity, QuotaWindow
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND, normalize_model_name
@@ -233,6 +234,7 @@ class Worker:
     profiles: tuple[ExecutionProfile, ...] = ()
     default_profile_id: str | None = None
     estimator_profile_id: str | None = None
+    local_admission: LocalAdmission | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.worker_id, field_name="Worker.worker_id")
@@ -395,6 +397,7 @@ class WorkerSelectionRequest:
     require_installed_estimator_profile: bool = False
     complexity_assessment: ComplexityAssessment | None = None
     responsibility: WorkerResponsibility | None = None
+    work_item_id: str | None = None
 
     @property
     def local_responsibility(self) -> WorkerResponsibility | None:
@@ -524,6 +527,7 @@ class WorkerSelector:
         quota_manager: QuotaManager,
         policy: WorkerSelectionPolicy | None = None,
         *, clock: Callable[[], datetime] | None = None,
+        local_supervisor: LocalInferenceSupervisor | None = None,
     ) -> None:
         self._workers = list(workers)
         self._by_id: dict[str, Worker] = {}
@@ -534,6 +538,7 @@ class WorkerSelector:
         self._quota_manager = quota_manager
         self._policy = policy or WorkerSelectionPolicy()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._local_supervisor = local_supervisor
 
     async def select(self, request: WorkerSelectionRequest) -> Worker:
         author = self._resolve_author(request.author_worker_id)
@@ -565,7 +570,7 @@ class WorkerSelector:
         diagnostics = tuple(
             replace(diagnostic, available=False, reason=(
                 "model_inventory_unknown" if diagnostic.installed_models is None
-                else "local_capacity_unknown" if assessed and diagnostic.inference_capacity is None
+                else "local_supervisor_unavailable" if assessed and self._local_supervisor is None
                 else "no_qualified_ollama_profile" if assessed else "no_eligible_ollama_profile"
             ))
             if diagnostic.available and diagnostic.provider not in eligible_providers
@@ -626,16 +631,17 @@ class WorkerSelector:
             estimator_profile_id=worker.estimator_profile_id if worker.estimator_profile_id in profile_ids else None,
         )
 
-    @staticmethod
     def _with_qualified_profile(
-        worker: Worker, request: WorkerSelectionRequest, diagnostic: ProviderSelectionDiagnostic,
+        self, worker: Worker, request: WorkerSelectionRequest, diagnostic: ProviderSelectionDiagnostic,
     ) -> Worker | None:
-        capacity = diagnostic.inference_capacity
         assessment = request.complexity_assessment
-        if capacity is None or assessment is None or assessment.context_budget_tokens is None:
+        supervisor = self._local_supervisor
+        if supervisor is None or not request.work_item_id or assessment is None or assessment.context_budget_tokens is None:
             return None
         digests = dict(diagnostic.installed_digests)
         responsibility = request.local_responsibility
+        if responsibility is None:
+            return None
         minimum = max(assessment.minimum_quality_tier, request.minimum_quality_tier or QualityTier.SIMPLE)
 
         eligible = []
@@ -645,19 +651,19 @@ class WorkerSelector:
                 continue
             if (
                 digests.get(normalize_model_name(profile.model)) == qualification.digest
-                and capacity.runtime_id == qualification.runtime_id
                 and responsibility in qualification.responsibilities
                 and request.required_capabilities <= qualification.capabilities
                 and set(assessment.tools) <= qualification.tools
-                and assessment.context_budget_tokens <= capacity.context_window == qualification.context_window
-                and qualification.memory_bytes <= capacity.budget_bytes
-                and capacity.timeout_seconds <= qualification.timeout_seconds
+                and assessment.context_budget_tokens <= qualification.context_window
+                and supervisor.permits(profile)
             ):
                 eligible.append(profile)
         if not eligible:
             return None
         profile = min(eligible, key=lambda p: (p.cost_rank, p.quality_tier, p.profile_id))
-        return replace(worker, profiles=(profile,), default_profile_id=profile.profile_id, estimator_profile_id=None)
+        admission = LocalAdmission(supervisor, profile, request.work_item_id, responsibility.value)
+        return replace(worker, profiles=(profile,), default_profile_id=profile.profile_id, estimator_profile_id=None,
+                       local_admission=admission)
 
     def _preferred_candidates(
         self, candidates: Sequence[Worker], *, prefer_local: bool = False,

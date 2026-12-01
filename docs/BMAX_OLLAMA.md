@@ -202,52 +202,44 @@ du WorkItem continue d’exécuter ses commandes déterministes. L’estimateur
 ne fait aucune requête réseau. Le sélecteur vérifie la disponibilité
 auprès des adaptateurs après l’estimation.
 
-Configurer `AIDO_OLLAMA_TELEMETRY_URL` vers un superviseur de confiance
-de l’hôte d’inférence. Garder l’URL dans la configuration opérateur et
-protéger le transport. Le superviseur doit répondre à GET avec cet objet
-JSON, produit à la demande. Les horloges doivent être synchronisées.
-Les valeurs suivantes illustrent le format.
+### Supervision locale
 
-```json
-{
-  "ollama_url": "https://inference.example",
-  "runtime_id": "qualified-runtime-config",
-  "observed_at": "2026-12-01T12:00:00+00:00",
-  "isolated": true,
-  "admission_enforced": true,
-  "cleanup_enforced": true,
-  "available_bytes": 4294967296,
-  "cgroup_max_bytes": 3221225472,
-  "cgroup_current_bytes": 536870912,
-  "ancestor_headroom_bytes": null,
-  "context_window": 16384,
-  "timeout_seconds": 120
-}
-```
+`AIDO_LOCAL_INFERENCE_CONFIG` désigne un fichier JSON opérateur en chemin
+absolu. Son SHA256 est le `runtime_id` de la qualification. Il contient
+`model_store`, `ollama`, `codex` et `codex_home` en chemins absolus,
+`ollama_sha256`, `codex_sha256`, `codex_config_sha256`,
+`codex_instructions_sha256`, `ralph_sha256`, `context_window`, `gpu`
+(booléen) et `reserve_bytes` (marge hôte justifiée par une mesure).
+Le magasin doit livrer le manifeste exact dans `blobs/sha256-<digest>`
+avec ses blobs référencés. Préparer ce fichier hors du dépôt de travail et
+le maintenir sous contrôle opérateur. Les recettes restent en mode
+`standard` avec le foyer Codex allégé dédié. Une URL Ollama distante ou
+une configuration absente entraîne le repli.
 
-`ollama_url` désigne exactement la base native de l’endpoint utilisé
-par Codex, sans suffixe `/v1`. Le `runtime_id` doit changer avec la
-configuration qui affecte le coût ou la preuve, notamment accélérateur,
-batch, parallélisme, cache ou contexte. `available_bytes` représente
-la mémoire réellement utilisable sur cet hôte, après une marge uniquement
-si celle-ci est justifiée et mesurée. `ancestor_headroom_bytes` vaut
-`null` lorsqu’aucune limite ancêtre ne s’applique. Le moteur prend le
-minimum des marges et ignore le swap. Chaque sélection de WorkItem
-rafraîchit l’inventaire et la mesure. La mesure doit dater de cinq secondes
-au plus. Un budget de contexte inconnu entraîne le repli.
+Le sélecteur vérifie la présence du digest sur l’endpoint d’inventaire et
+l’admissibilité locale. Il transmet en mémoire un droit de lancement lié
+au WorkItem, à la responsabilité, au superviseur et au profil exact.
+Le lancement réel de Ralph exige ce droit. Les anciennes commandes de
+diagnostic peuvent lire l’inventaire, mais ne confèrent aucun droit de
+lancement.
 
-Les trois booléens engagent l’opérateur du superviseur. Ce dernier doit
-contrôler l’admission juste avant chaque chargement, lier l’exécution
-au digest et à la configuration mesurés, imposer un plafond cgroup dur,
-borner la durée et nettoyer tout le cgroup. Pour un endpoint éloigné, il
-doit appliquer ces contrôles sur l’hôte qui exécute Ollama. Un pic PSI
-isolé est une mesure de diagnostic. Le moteur limite aussi la durée du
-processus Ralph au plafond qualifié. Les observations et le contrôle
-d’admission sont deux opérations distinctes.
+Le superviseur reprend la recette Jarvis `systemd-run --user`. Chaque
+exécution crée un service éphémère avec plafond mémoire, swap désactivé
+pour le groupe, arrêt du groupe complet, délai maximal et réseau privé.
+Le bootstrap revérifie la marge dans le cgroup réel, vérifie les blobs
+et démarre un démon Ollama privé avec un seul modèle, un seul slot et
+les caches de la recette désactivés. Il vérifie le digest et le contexte
+effectif après chargement, ainsi que l’offload complet en mode GPU.
+Ralph, Codex, Ollama et son runner héritent du même cgroup. Les services
+Ollama permanents servent au plus à la lecture de leur inventaire.
 
-Cette PR fournit la consommation de télémétrie et les règles de sélection.
-Le raccordement du harnais Jarvis à un superviseur d’admission reste à
-qualifier avant toute activation. Les services Ollama permanents en
-l’état ne fournissent pas cette garantie. Les profils livrés restent
-sans qualification activée. Une mesure CPU ne doit jamais servir à
-admettre le profil GPU de Gemma.
+La marge est le minimum entre `MemAvailable` corrigé de la réserve
+opérateur et la mémoire restante sous les limites cgroup applicables.
+Aucun swap ne l’augmente. Pendant Ralph, un arrêt anticipé exige à la fois
+une disponibilité sous la réserve mesurée, des stalls et des écritures
+swap soutenues. Le rapport sépare le pic cgroup de la baisse de mémoire
+disponible sur l’hôte et de l’allocation GPU rapportée par Ollama.
+Le plafond cgroup porte sur les charges comptabilisées par Linux.
+Les services permanents, les paramètres GPU globaux et les profils
+non qualifiés restent hors activation. Une mesure CPU ne doit jamais
+servir à admettre le profil GPU de Gemma.

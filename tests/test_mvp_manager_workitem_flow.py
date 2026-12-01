@@ -435,8 +435,13 @@ class TestWorkItemNominalFlow:
             },
             QuotaPolicy(state_ttl=timedelta(hours=1)), clock=lambda: UTC_NOW,
         )
+        class FixtureSupervisor:
+            def permits(self, profile):
+                return len(observed) == 1 or review_has_memory
+
         stack["manager"]._worker_selector = WorkerSelector(
             workers, quota, WorkerSelectionPolicy(preferred_provider="ollama"), clock=lambda: UTC_NOW,
+            local_supervisor=FixtureSupervisor(),
         )
 
         result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))

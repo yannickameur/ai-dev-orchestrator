@@ -10,7 +10,7 @@ from orchestrator.adaptive_execution import prepare_work_item_selection
 from orchestrator.project_state import WorkItem
 from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.providers.contracts import ProviderAvailability, ProviderState
-from orchestrator.providers.ollama_adapter import OllamaAdapter
+from orchestrator.providers.ollama_adapter import OllamaAdapter, _inference_capacity
 from orchestrator.quota_manager import QuotaManager, QuotaPolicy
 from orchestrator.worker_registry import WorkerRegistry
 
@@ -24,7 +24,7 @@ class Cloud(ProviderAdapter):
         return ProviderState("openai", ProviderAvailability(True, NOW), NOW)
 
 
-def _setup(tmp_path, *, indexes=("heavy", "light"), qualify=True, selection_time=NOW):
+def _setup(tmp_path, *, indexes=("heavy", "light"), qualify=True, selection_time=NOW, supervised=True):
     profiles = []
     for name in indexes:
         profile = dict(model=f"{name}:v1", quality_tier="COMPLEX", cost_rank=1 if name == "light" else 10)
@@ -65,7 +65,21 @@ def _setup(tmp_path, *, indexes=("heavy", "light"), qualify=True, selection_time
         "ollama": OllamaAdapter(base_url=URL, telemetry_url=URL + "/capacity", http_get=get, clock=lambda: NOW),
         "openai": Cloud(),
     }, QuotaPolicy(timedelta(minutes=2)), clock=lambda: NOW)
-    selector = WorkerSelector(registry.enabled_workers(), quota, registry.selection_policy, clock=lambda: selection_time)
+    class FixtureSupervisor:
+        def permits(self, profile):
+            capacity = _inference_capacity(json.dumps(sample).encode(), endpoint=URL, now=selection_time)
+            qual = profile.local_qualification
+            return (
+                capacity is not None and capacity.runtime_id == qual.runtime_id
+                and capacity.context_window == qual.context_window
+                and capacity.budget_bytes >= qual.memory_bytes
+                and capacity.timeout_seconds <= qual.timeout_seconds
+            )
+
+    selector = WorkerSelector(
+        registry.enabled_workers(), quota, registry.selection_policy, clock=lambda: selection_time,
+        local_supervisor=FixtureSupervisor() if supervised else None,
+    )
     return selector, inventory, sample
 
 
@@ -137,5 +151,11 @@ def test_ties_resolve_by_identity(tmp_path):
 
 def test_capacity_can_expire_while_waiting_for_other_probes(tmp_path):
     selector, _, _ = _setup(tmp_path, selection_time=NOW + timedelta(seconds=6))
+    task = WorkItem("wi", "mvp", "Fix label", acceptance_criteria=("Show label",))
+    assert asyncio.run(selector.select(prepare_work_item_selection(task))).worker_id == "cloud"
+
+
+def test_telemetry_alone_never_authorizes_local_execution(tmp_path):
+    selector, _, _ = _setup(tmp_path, supervised=False)
     task = WorkItem("wi", "mvp", "Fix label", acceptance_criteria=("Show label",))
     assert asyncio.run(selector.select(prepare_work_item_selection(task))).worker_id == "cloud"

@@ -770,6 +770,9 @@ class MVPManager:
             failure_topics=frozenset({FAILURE_TOPIC}), timeout_seconds=timeout_seconds,
             model=model, reasoning_effort=reasoning_effort,
             output_observer=observe_output, heartbeat_observer=observe_heartbeat,
+            local_responsibility="REVIEW" if phase == "dev_b" else (
+                worker.local_admission.responsibility if worker.local_admission else None
+            ),
         )
         if on_event is not None:
             on_event(EngineEvent(
