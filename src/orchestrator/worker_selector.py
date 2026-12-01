@@ -58,9 +58,9 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import IntEnum, StrEnum
-from typing import TYPE_CHECKING, Iterable, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
 from orchestrator.providers.contracts import InferenceCapacity, QuotaWindow
@@ -106,6 +106,17 @@ class WorkerResponsibility(StrEnum):
     ANALYST = "ANALYST"
     ARCHITECT = "ARCHITECT"
     UX_UI = "UX/UI"
+
+
+
+_RESPONSIBILITY_BY_CAPABILITY = {
+    **{role.value.casefold(): role for role in WorkerResponsibility},
+    "qa_testing": WorkerResponsibility.QA,
+    "release_planning": WorkerResponsibility.ANALYST,
+    "roadmap_synthesis": WorkerResponsibility.ANALYST,
+    "architecture": WorkerResponsibility.ARCHITECT,
+    "ux_ui": WorkerResponsibility.UX_UI,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,8 +400,10 @@ class WorkerSelectionRequest:
     def local_responsibility(self) -> WorkerResponsibility | None:
         if self.author_worker_id is not None:
             return WorkerResponsibility.REVIEW
-        capabilities = {capability.casefold() for capability in self.required_capabilities}
-        roles = {role for role in WorkerResponsibility if role.value.casefold() in capabilities}
+        roles = {
+            role for capability in self.required_capabilities
+            if (role := _RESPONSIBILITY_BY_CAPABILITY.get(capability.casefold())) is not None
+        }
         if self.responsibility is not None:
             return self.responsibility if roles <= {self.responsibility} else None
         return next(iter(roles), WorkerResponsibility.DEV) if len(roles) <= 1 else None
@@ -510,6 +523,7 @@ class WorkerSelector:
         workers: Sequence[Worker],
         quota_manager: QuotaManager,
         policy: WorkerSelectionPolicy | None = None,
+        *, clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._workers = list(workers)
         self._by_id: dict[str, Worker] = {}
@@ -519,6 +533,7 @@ class WorkerSelector:
             self._by_id[worker.worker_id] = worker
         self._quota_manager = quota_manager
         self._policy = policy or WorkerSelectionPolicy()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     async def select(self, request: WorkerSelectionRequest) -> Worker:
         author = self._resolve_author(request.author_worker_id)
@@ -526,6 +541,12 @@ class WorkerSelector:
         candidates = self._filter_by_capabilities_and_governance(request, author)
         assessed = request.complexity_assessment is not None or request.responsibility is not None
         diagnostics = await self._diagnose_candidate_providers(candidates, refresh_local=assessed)
+        now = self._clock()
+        diagnostics = tuple(
+            replace(d, inference_capacity=None)
+            if d.inference_capacity is not None and not d.inference_capacity.is_fresh(now) else d
+            for d in diagnostics
+        )
         by_provider = {d.provider: d for d in diagnostics}
         eligible = []
         for worker in candidates:

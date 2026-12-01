@@ -157,7 +157,7 @@ class OllamaAdapter(ProviderAdapter):
         )
         available = installed is not None and self._required_models <= installed.keys()
         observed_at = self._clock()
-        if capacity is not None and (observed_at - capacity.observed_at).total_seconds() > 5:
+        if capacity is not None and not capacity.is_fresh(observed_at):
             capacity = None
         return ProviderState(
             provider="ollama",

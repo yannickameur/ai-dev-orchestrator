@@ -24,23 +24,23 @@ class Cloud(ProviderAdapter):
         return ProviderState("openai", ProviderAvailability(True, NOW), NOW)
 
 
-def _setup(tmp_path, *, indexes=("heavy", "light"), qualify=True):
+def _setup(tmp_path, *, indexes=("heavy", "light"), qualify=True, selection_time=NOW):
     profiles = []
     for name in indexes:
         profile = dict(model=f"{name}:v1", quality_tier="COMPLEX", cost_rank=1 if name == "light" else 10)
         if qualify:
             profile["local_qualification"] = dict(
                 evidence="offline fixture evidence", digest=DIGEST, runtime_id="fixture-config",
-                responsibilities=["DEV"], tools=["tests"], capabilities=["development", "qa"],
+                responsibilities=["DEV"], tools=["tests"], capabilities=["development", "qa", "qa_testing", "release_planning"],
                 context_window=32768, memory_bytes=1024, timeout_seconds=120,
             )
         profiles.append(dict(
             worker_id=name, display_name=name, provider="ollama", backend="codex",
-            capabilities=["development", "qa"], priority=100, profiles={"main": profile},
+            capabilities=["development", "qa", "qa_testing", "release_planning"], priority=100, profiles={"main": profile},
         ))
     profiles.append(dict(
         worker_id="cloud", display_name="Cloud", provider="openai", backend="codex",
-        capabilities=["development", "qa"], priority=200,
+        capabilities=["development", "qa", "qa_testing", "release_planning"], priority=200,
         profiles={"main": dict(model="cloud", quality_tier="STANDARD")},
     ))
     path = tmp_path / "workers.yaml"
@@ -65,7 +65,8 @@ def _setup(tmp_path, *, indexes=("heavy", "light"), qualify=True):
         "ollama": OllamaAdapter(base_url=URL, telemetry_url=URL + "/capacity", http_get=get, clock=lambda: NOW),
         "openai": Cloud(),
     }, QuotaPolicy(timedelta(minutes=2)), clock=lambda: NOW)
-    return WorkerSelector(registry.enabled_workers(), quota, registry.selection_policy), inventory, sample
+    selector = WorkerSelector(registry.enabled_workers(), quota, registry.selection_policy, clock=lambda: selection_time)
+    return selector, inventory, sample
 
 
 @pytest.mark.parametrize(("title", "criteria", "expected"), [
@@ -82,7 +83,7 @@ def test_selects_by_evidence_and_cost(tmp_path, title, criteria, expected):
 @pytest.mark.parametrize("failure", [
     "model_removed", "unqualified", "changed_digest", "duplicate_digest", "host_memory",
     "cgroup", "ancestor", "context", "runtime", "wrong_host", "stale", "no_cleanup",
-    "no_admission", "timeout", "wrong_role", "unsupported_tool",
+    "no_admission", "timeout", "wrong_role", "qa_testing", "release_planning", "ambiguous_role", "unsupported_tool",
 ])
 def test_refuses_local_and_keeps_cloud_fallback(tmp_path, failure):
     selector, inventory, sample = _setup(tmp_path, qualify=failure != "unqualified")
@@ -105,7 +106,11 @@ def test_refuses_local_and_keeps_cloud_fallback(tmp_path, failure):
         "no_admission": dict(admission_enforced=False),
         "timeout": dict(timeout_seconds=121),
     }.get(failure, {}))
-    capabilities = {"qa"} if failure == "wrong_role" else {"development"}
+    capabilities = {
+        "wrong_role": {"qa"}, "qa_testing": {"qa_testing"},
+        "release_planning": {"release_planning"},
+        "ambiguous_role": {"qa_testing", "release_planning"},
+    }.get(failure, {"development"})
     criterion = "Show label in browser" if failure == "unsupported_tool" else "Show label"
     task = WorkItem("wi", "mvp", "Fix label", required_capabilities=capabilities, acceptance_criteria=(criterion,))
     assert asyncio.run(selector.select(prepare_work_item_selection(task))).worker_id == "cloud"
@@ -128,3 +133,9 @@ def test_ties_resolve_by_identity(tmp_path):
     selector, _, _ = _setup(tmp_path, indexes=("zeta", "alpha"))
     task = WorkItem("wi", "mvp", "Fix label", acceptance_criteria=("Show label",))
     assert asyncio.run(selector.select(prepare_work_item_selection(task))).worker_id == "alpha"
+
+
+def test_capacity_can_expire_while_waiting_for_other_probes(tmp_path):
+    selector, _, _ = _setup(tmp_path, selection_time=NOW + timedelta(seconds=6))
+    task = WorkItem("wi", "mvp", "Fix label", acceptance_criteria=("Show label",))
+    assert asyncio.run(selector.select(prepare_work_item_selection(task))).worker_id == "cloud"

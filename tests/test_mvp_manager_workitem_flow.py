@@ -436,7 +436,7 @@ class TestWorkItemNominalFlow:
             QuotaPolicy(state_ttl=timedelta(hours=1)), clock=lambda: UTC_NOW,
         )
         stack["manager"]._worker_selector = WorkerSelector(
-            workers, quota, WorkerSelectionPolicy(preferred_provider="ollama"),
+            workers, quota, WorkerSelectionPolicy(preferred_provider="ollama"), clock=lambda: UTC_NOW,
         )
 
         result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))

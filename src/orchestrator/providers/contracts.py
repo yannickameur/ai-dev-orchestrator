@@ -164,6 +164,9 @@ class InferenceCapacity:
     ancestor_headroom_bytes: int | None
     timeout_seconds: int
 
+    def is_fresh(self, now: datetime) -> bool:
+        return 0 <= (now - self.observed_at).total_seconds() <= 5
+
     @property
     def budget_bytes(self) -> int:
         budget = min(self.available_bytes, max(0, self.cgroup_max_bytes - self.cgroup_current_bytes))
