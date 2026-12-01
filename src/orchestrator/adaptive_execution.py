@@ -408,6 +408,7 @@ class AdaptiveExecutionSelector:
                 minimum_quality_tier=minimum_quality_tier,
                 complexity_assessment=assessment,
                 work_item_id=estimation_request.work_item_id,
+                cloud_only=assessment is None,
             )
         )
         profile, rationale = resolve_profile(

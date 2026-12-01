@@ -159,3 +159,10 @@ def test_telemetry_alone_never_authorizes_local_execution(tmp_path):
     selector, _, _ = _setup(tmp_path, supervised=False)
     task = WorkItem("wi", "mvp", "Fix label", acceptance_criteria=("Show label",))
     assert asyncio.run(selector.select(prepare_work_item_selection(task))).worker_id == "cloud"
+
+
+def test_historical_request_selects_cloud_instead_of_unsupervised_local(tmp_path):
+    from orchestrator.worker_selector import WorkerSelectionRequest
+
+    selector, _, _ = _setup(tmp_path)
+    assert asyncio.run(selector.select(WorkerSelectionRequest(cloud_only=True))).worker_id == "cloud"

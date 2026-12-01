@@ -158,6 +158,8 @@ class LocalInferenceSupervisor:
         if (qualification is None or qualification.runtime_id != self.runtime_id
                 or qualification.context_window != self.context_window):
             raise LocalAdmissionError("runtime does not match qualification")
+        if shutil.which("systemd-run") is None:
+            raise LocalAdmissionError("systemd-run is unavailable")
         group = self._slice()
         budget = _budget(group, self.reserve_bytes)
         if budget < qualification.memory_bytes:
@@ -168,7 +170,7 @@ class LocalInferenceSupervisor:
         try:
             self._check(profile)
             return True
-        except (LocalAdmissionError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        except (LocalAdmissionError, OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
             return False
 
     async def run(self, admission: LocalAdmission, args, workspace: Path, timeout: float, env, run, runtime: Path, **observers):
@@ -183,14 +185,16 @@ class LocalInferenceSupervisor:
             if not instructions.is_absolute():
                 raise LocalAdmissionError("Codex instructions must be pinned by absolute path")
             ralph = Path(shutil.which(args[0]) or args[0]).resolve(strict=True)
-            for path, digest in (
-                (ralph, self.ralph_sha256), (self.ollama, self.ollama_sha256),
-                (self.codex, self.codex_sha256), (config, self.codex_config_sha256),
-                (instructions, self.codex_instructions_sha256),
-            ):
+            ollama = self.ollama.resolve(strict=True)
+            codex = self.codex.resolve(strict=True)
+            pins = {
+                ralph: self.ralph_sha256, ollama: self.ollama_sha256, codex: self.codex_sha256,
+                config: self.codex_config_sha256, instructions: self.codex_instructions_sha256,
+            }
+            for path, digest in pins.items():
                 if _sha(path) != digest:
                     raise LocalAdmissionError("qualified binary or Codex configuration changed")
-        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError) as exc:
             raise LocalAdmissionError("inference preflight failed") from exc
 
         unit = f"aido-local-{uuid4().hex}.service"
@@ -205,13 +209,14 @@ class LocalInferenceSupervisor:
         # Pin the executable Codex located by Ralph independently of the caller's PATH.
         bin_dir = runtime / "bin"
         bin_dir.mkdir()
-        (bin_dir / "codex").symlink_to(self.codex)
+        (bin_dir / "codex").symlink_to(codex)
         (bin_dir / "ralph").symlink_to(ralph)
         cap = qualification.memory_bytes
         deadline = min(timeout, qualification.timeout_seconds)
         spec = runtime / "local-launch.json"
         spec.write_text(json.dumps(dict(
-            args=[str(ralph), *args[1:]], cwd=str(workspace), ollama=str(self.ollama),
+            args=[str(ralph), *args[1:]], cwd=str(workspace), ollama=str(ollama),
+            pins={str(path): digest for path, digest in pins.items()},
             store=str(store), model=profile.model, digest=qualification.digest,
             context=self.context_window, gpu=self.gpu, cap=cap, reserve=self.reserve_bytes,
             runtime_id=self.runtime_id, preflight_budget=budget, manifest=str(path), env={
@@ -226,7 +231,7 @@ class LocalInferenceSupervisor:
             "-p", f"RuntimeMaxSec={math.ceil(deadline)}", "-p", "PrivateNetwork=yes",
             "-p", "NoNewPrivileges=yes", "-p", "ReadOnlyPaths=/sys/fs/cgroup",
             "-p", f"InaccessiblePaths=/run/user/{os.getuid()}/bus",
-            "-p", f"ReadOnlyPaths={store} {self.model_store} {config} {instructions}",
+            "-p", "ReadOnlyPaths=" + " ".join(map(str, (store, self.model_store, *pins))),
             sys.executable, str(Path(__file__).resolve()), str(spec),
         ]
         try:
@@ -261,6 +266,8 @@ def _bootstrap(spec: Path) -> int:
             or (group / "memory.oom.group").read_text().strip() != "1"
             or _budget(group.parent, data["reserve"]) < cap):
         raise LocalAdmissionError("hard cap or available memory changed before launch")
+    if any(_sha(Path(path)) != digest for path, digest in data["pins"].items()):
+        raise LocalAdmissionError("qualified binary or configuration changed inside the unit")
     manifest = Path(data["manifest"])
     if _sha(manifest) != data["digest"]:
         raise LocalAdmissionError("isolated manifest digest changed")

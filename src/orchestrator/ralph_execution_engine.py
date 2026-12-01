@@ -1290,11 +1290,14 @@ class RalphExecutionEngine:
                                 or self._permission_mode is not ExecutionPermissionMode.STANDARD
                             ):
                                 raise LocalAdmissionError("local execution requires a matching supervised selection")
-                            exit_code, stdout, stderr = await supervisor.run(
-                                admission, args, request.workspace, request.timeout_seconds, env,
-                                _default_subprocess_runner, runtime_dir,
-                                on_output=observer, on_heartbeat=heartbeat,
-                            )
+                            try:
+                                exit_code, stdout, stderr = await supervisor.run(
+                                    admission, args, request.workspace, request.timeout_seconds, env,
+                                    _default_subprocess_runner, runtime_dir,
+                                    on_output=observer, on_heartbeat=heartbeat,
+                                )
+                            except OSError as exc:
+                                raise LocalAdmissionError("inference supervisor could not start") from exc
                         else:
                             exit_code, stdout, stderr = await _default_subprocess_runner(
                                 args, request.workspace, request.timeout_seconds, env=env,

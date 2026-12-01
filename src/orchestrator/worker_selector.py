@@ -398,6 +398,7 @@ class WorkerSelectionRequest:
     complexity_assessment: ComplexityAssessment | None = None
     responsibility: WorkerResponsibility | None = None
     work_item_id: str | None = None
+    cloud_only: bool = False
 
     @property
     def local_responsibility(self) -> WorkerResponsibility | None:
@@ -697,6 +698,7 @@ class WorkerSelector:
             worker
             for worker in self._workers
             if worker.worker_id not in excluded
+            and (not request.cloud_only or worker.provider != "ollama")
             and worker.enabled
             and request.required_capabilities <= worker.capabilities
             and (
