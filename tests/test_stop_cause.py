@@ -44,8 +44,10 @@ def test_classification(result, expected) -> None:
     assert classify_stop(result) is expected
 
 
-def test_only_an_explicit_failure_is_not_recoverable() -> None:
-    assert {c for c in StopCause if not c.recoverable} == {StopCause.EXPLICIT_FAILURE}
+def test_only_business_failure_and_unverified_cleanup_are_terminal() -> None:
+    assert {cause for cause in StopCause if not cause.recoverable} == {
+        StopCause.EXPLICIT_FAILURE, StopCause.LOCAL_CLEANUP_UNVERIFIED,
+    }
 
 
 def test_inactivity_is_distinct_and_recoverable() -> None:
