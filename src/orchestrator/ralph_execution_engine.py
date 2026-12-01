@@ -94,6 +94,7 @@ from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
 from orchestrator.posix_subprocess import HeartbeatObserver, OutputObserver, SubprocessInactivityError, run_in_new_process_group
 from orchestrator.qa_protection import hash_file
+from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND
 from orchestrator.worker_selector import Worker
 
 Clock = Callable[[], datetime]
@@ -819,7 +820,7 @@ def _write_runtime_config(
     runtime_dir: Path, request: ExecutionRequest, permission_mode: ExecutionPermissionMode | None,
 ) -> tuple[Path, Path | None, Path]:
     backend = request.worker.backend
-    if request.worker.provider == "ollama" and backend != "codex":
+    if request.worker.provider == "ollama" and backend != OLLAMA_BACKEND:
         raise RalphLaunchError("Ollama workers require the Codex backend")
     backend_type = _ralph_backend_type(backend)
     backend_args = _build_backend_args(

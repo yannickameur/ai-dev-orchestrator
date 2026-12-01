@@ -63,7 +63,7 @@ from typing import Iterable, Sequence
 
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
 from orchestrator.providers.contracts import QuotaWindow
-from orchestrator.providers.ollama_adapter import normalize_model_name
+from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND, normalize_model_name
 
 
 def _require_non_empty_str(value: object, *, field_name: str) -> None:
@@ -516,7 +516,7 @@ class WorkerSelector:
     def with_installed_profiles(
         worker: Worker, request: WorkerSelectionRequest, installed: frozenset[str] | None,
     ) -> Worker | None:
-        if worker.backend != "codex" or not installed:
+        if worker.backend != OLLAMA_BACKEND or not installed:
             return None
         profiles = tuple(profile for profile in worker.profiles if normalize_model_name(profile.model) in installed)
         capable = [
