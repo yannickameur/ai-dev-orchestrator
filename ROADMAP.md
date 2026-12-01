@@ -223,7 +223,7 @@ et un budget inconnu. La sélection standard conserve le routage déployé.
 L’utilisation de ces données pour l’admission des workers relève de WI-ROUTING-02.
 La supervision de la PR #78 reste dans son cycle distinct.
 
-### WI-ROUTING-02 — Admission par profil qualifié
+### WI-ROUTING-02 — Admission par profil qualifié (intégrée sur `f4e39df`)
 
 Le sélecteur vérifie le rôle, le digest installé, les capacités et outils,
 le niveau, le contexte et le budget mesuré sur l’hôte d’inférence. Les
@@ -237,6 +237,17 @@ maximal et nettoyage du groupe. Les endpoints distants restent en repli. Qwen 3.
 courte éprouvée. La preuve Gemma s’applique au digest et à la configuration
 CPU isolée testés. Le digest actif de Gemma reste candidat sur GPU.
 Les autres responsabilités locales attendent leur recette.
+
+- [PR #82](https://github.com/yannickameur/ai-dev-orchestrator/pull/82) : DEV B
+  a approuvé `10ce68e9ab980918d4c62b49bf51859a8d457dd6`. L’arbre intégré
+  correspond exactement à l’arbre approuvé.
+- [CI du SHA revu](https://github.com/yannickameur/ai-dev-orchestrator/actions/runs/46743727090)
+  et [CI après fusion](https://github.com/yannickameur/ai-dev-orchestrator/actions/runs/46744549437).
+  QA Python 3.14 : 1 623 tests moteur et 25 tests frontend ciblés.
+- Recette Qwen supervisée : commit `a9373ea`, verdict Ralph accepté,
+  contexte effectif de 16 384 tokens et plafond cgroup de 10 Gio.
+  Le timeout avec descendant détaché et le repli cloud ont été vérifiés.
+  L’installation stable reste en service. La PR #78 reste dans son cycle distinct.
 
 ### P14 — Observabilité de consommation (`APPROUVÉ`, version simplifiée livrée)
 
