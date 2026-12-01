@@ -61,6 +61,7 @@ from orchestrator.execution_store import ExecutionStore
 from orchestrator.git_governance import GitGovernancePolicy, GitGovernanceService, GitWorkItemStore
 from orchestrator.handoff import HandoffStore
 from orchestrator.internal_qa_engine import InternalQAEngine
+from orchestrator.local_inference import LocalInferenceSupervisor
 from orchestrator.mvp_manager import MVPManager
 from orchestrator.project_config import ProjectConfig
 from orchestrator.project_state import (
@@ -176,7 +177,10 @@ def resolve_provider_adapters(
                     profile.model for worker in workers if worker.provider == "ollama"
                     for profile in worker.profiles
                 )
-                adapters[provider] = factory(base_url=base_url, required_models=required_models)
+                adapters[provider] = factory(
+                    base_url=base_url, required_models=required_models,
+                    telemetry_url=os.environ.get("AIDO_OLLAMA_TELEMETRY_URL"),
+                )
             else:
                 adapters[provider] = factory()
         except ProviderConfigError as exc:
@@ -245,13 +249,19 @@ class ProjectRuntime:
             )
 
             quota_manager = QuotaManager(adapters, QuotaPolicy(state_ttl=timedelta(minutes=2)), clock=clock)
-            worker_selector = WorkerSelector(enabled_workers, quota_manager, registry.selection_policy)
+            supervisor = (
+                LocalInferenceSupervisor.from_environment()
+                if config.execution.permission_mode.value == "standard" else None
+            )
+            worker_selector = WorkerSelector(
+                enabled_workers, quota_manager, registry.selection_policy, clock=clock, local_supervisor=supervisor,
+            )
             # P12: the project's execution permission policy always reaches
             # RalphExecutionEngine explicitly — never omitted for this path,
             # never inherited from host-global CLI configuration.
             execution_engine = RalphExecutionEngine(
                 execution_store, clock=clock, permission_mode=config.execution.permission_mode,
-                subprocess_runner=subprocess_runner,
+                subprocess_runner=subprocess_runner, local_supervisor=supervisor,
             )
             gate_runner = QualityGateRunner(validation_store, clock=clock)
             qa_engine = InternalQAEngine(validation_store=validation_store, gate_runner=gate_runner, clock=clock)

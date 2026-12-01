@@ -758,13 +758,21 @@ class MVPManager:
                 delivery["last_error"] = type(exc).__name__[:_MAX_DELIVERY_ERROR_CHARS]
                 logger.warning("%s delivery failed; ignored", kind, exc_info=True)
 
+        timeout_seconds = self._timeout_seconds
+        qualification = profile.local_qualification if worker.provider == "ollama" else None
+        if qualification is not None:
+            timeout_seconds = min(timeout_seconds, qualification.timeout_seconds)
+
         request = ExecutionRequest(
             execution_id=execution_id, task_id=work_item.work_item_id, worker=worker,
             role=DEFAULT_WORK_ITEM_ROLE, workspace=project.workspace, instructions=instructions,
             initial_event_topic=INITIAL_EVENT_TOPIC, success_topics=frozenset({SUCCESS_TOPIC}),
-            failure_topics=frozenset({FAILURE_TOPIC}), timeout_seconds=self._timeout_seconds,
+            failure_topics=frozenset({FAILURE_TOPIC}), timeout_seconds=timeout_seconds,
             model=model, reasoning_effort=reasoning_effort,
             output_observer=observe_output, heartbeat_observer=observe_heartbeat,
+            local_responsibility="REVIEW" if phase == "dev_b" else (
+                worker.local_admission.responsibility if worker.local_admission else None
+            ),
         )
         if on_event is not None:
             on_event(EngineEvent(
@@ -804,7 +812,7 @@ class MVPManager:
                 ))
                 on_event(EngineEvent(kind="run.interrupted", **common))
             raise
-        if self._git_governance_service is not None:
+        if self._git_governance_service is not None and not result.cleanup_unverified:
             self._git_governance_service.capture_head(
                 work_item.work_item_id, repository_path=project.workspace,
             )

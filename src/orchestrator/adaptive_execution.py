@@ -106,6 +106,7 @@ def prepare_work_item_selection(
         author_worker_id=author_worker_id,
         excluded_worker_ids=excluded_worker_ids,
         complexity_assessment=assess_work_item(work_item, is_rework=is_rework),
+        work_item_id=work_item.work_item_id,
     )
 
 
@@ -406,6 +407,8 @@ class AdaptiveExecutionSelector:
                 author_worker_id=author_worker_id,
                 minimum_quality_tier=minimum_quality_tier,
                 complexity_assessment=assessment,
+                work_item_id=estimation_request.work_item_id,
+                cloud_only=assessment is None,
             )
         )
         profile, rationale = resolve_profile(

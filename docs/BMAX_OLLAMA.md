@@ -174,3 +174,72 @@ remain in local persisted state; they are not counted as acceptance PASS.
 BMAX's operator override disables the two Mistral workers after both stalled
 on noninteractive approval requests in standard mode. Other cloud workers
 remain configured; removing that user override restores packaged defaults.
+
+## Admission de WorkItems par profil qualifié
+
+Le registre global peut porter une qualification sur chaque profil Ollama.
+Tous les champs ci-dessous sont requis. Les valeurs d’exemple sont des
+placeholders pour une recette hors ligne.
+
+```yaml
+local_qualification:
+  evidence: reference-to-reviewed-recipe
+  digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  runtime_id: qualified-runtime-config
+  responsibilities: [DEV]
+  capabilities: [development]
+  tools: [tests, git]
+  context_window: 16384
+  memory_bytes: 1073741824
+  timeout_seconds: 120
+```
+
+Associer `quality_tier` à la difficulté effectivement éprouvée dans ce
+rôle. Les responsabilités reconnues sont DEV, REVIEW, QA, ANALYST, ARCHITECT
+et UX/UI. DEV B exige REVIEW et une identité différente de DEV A. Les
+capacités et outils forment deux exigences distinctes. La QA obligatoire
+du WorkItem continue d’exécuter ses commandes déterministes. L’estimateur
+ne fait aucune requête réseau. Le sélecteur vérifie la disponibilité
+auprès des adaptateurs après l’estimation.
+
+### Supervision locale
+
+`AIDO_LOCAL_INFERENCE_CONFIG` désigne un fichier JSON opérateur en chemin
+absolu. Son SHA256 est le `runtime_id` de la qualification. Il contient
+`model_store`, `ollama`, `codex` et `codex_home` en chemins absolus,
+`ollama_sha256`, `codex_sha256`, `codex_config_sha256`,
+`codex_instructions_sha256`, `ralph_sha256`, `context_window`, `gpu`
+(booléen) et `reserve_bytes` (marge hôte justifiée par une mesure).
+Le magasin doit livrer le manifeste exact dans `blobs/sha256-<digest>`
+avec ses blobs référencés. Préparer ce fichier hors du dépôt de travail et
+le maintenir sous contrôle opérateur. Les recettes restent en mode
+`standard` avec le foyer Codex allégé dédié. Une URL Ollama distante ou
+une configuration absente entraîne le repli.
+
+Le sélecteur vérifie la présence du digest sur l’endpoint d’inventaire et
+l’admissibilité locale. Il transmet en mémoire un droit de lancement lié
+au WorkItem, à la responsabilité, au superviseur et au profil exact.
+Le lancement réel de Ralph exige ce droit. Les anciennes commandes de
+diagnostic peuvent lire l’inventaire, mais ne confèrent aucun droit de
+lancement.
+
+Le superviseur reprend la recette Jarvis `systemd-run --user`. Chaque
+exécution crée un service éphémère avec plafond mémoire, swap désactivé
+pour le groupe, arrêt du groupe complet, délai maximal et réseau privé.
+Le bootstrap revérifie la marge dans le cgroup réel, vérifie les blobs
+et démarre un démon Ollama privé avec un seul modèle, un seul slot et
+les caches de la recette désactivés. Il vérifie le digest et le contexte
+effectif après chargement, ainsi que l’offload complet en mode GPU.
+Ralph, Codex, Ollama et son runner héritent du même cgroup. Les services
+Ollama permanents servent au plus à la lecture de leur inventaire.
+
+La marge est le minimum entre `MemAvailable` corrigé de la réserve
+opérateur et la mémoire restante sous les limites cgroup applicables.
+Aucun swap ne l’augmente. Pendant Ralph, un arrêt anticipé exige à la fois
+une disponibilité sous la réserve mesurée, des stalls et des écritures
+swap soutenues. Le rapport sépare le pic cgroup de la baisse de mémoire
+disponible sur l’hôte et de l’allocation GPU rapportée par Ollama.
+Le plafond cgroup porte sur les charges comptabilisées par Linux.
+Les services permanents, les paramètres GPU globaux et les profils
+non qualifiés restent hors activation. Une mesure CPU ne doit jamais
+servir à admettre le profil GPU de Gemma.

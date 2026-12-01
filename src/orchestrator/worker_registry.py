@@ -40,7 +40,10 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
-from orchestrator.worker_selector import ExecutionProfile, QualityTier, UnknownWorkerError, Worker, WorkerSelectionPolicy
+from orchestrator.worker_selector import (
+    ExecutionProfile, LocalQualification, QualityTier, UnknownWorkerError, Worker,
+    WorkerResponsibility, WorkerSelectionPolicy,
+)
 
 _FORBIDDEN_KEY_SUBSTRINGS = ("api_key", "apikey", "token", "secret", "password", "passwd", "credential")
 
@@ -132,9 +135,22 @@ def _parse_profile(profile_id: Any, data: Any, *, worker_id: str) -> ExecutionPr
     if not isinstance(cost_rank, int) or isinstance(cost_rank, bool) or cost_rank < 0:
         raise InvalidWorkerConfigError(f"{context}: cost_rank must be a non-negative int, got {cost_rank!r}")
     try:
+        qualification = data.get("local_qualification")
+        if qualification is not None:
+            if not isinstance(qualification, Mapping):
+                raise ValueError("local_qualification must be a mapping")
+            qualification = dict(qualification)
+            for name in ("responsibilities", "tools", "capabilities"):
+                items = qualification.get(name)
+                if not isinstance(items, list) or not all(isinstance(item, str) and item.strip() for item in items):
+                    raise ValueError(f"local_qualification.{name} must be a list of strings")
+            qualification["responsibilities"] = frozenset(map(WorkerResponsibility, qualification["responsibilities"]))
+            qualification["tools"] = frozenset(qualification["tools"])
+            qualification["capabilities"] = frozenset(qualification["capabilities"])
+            qualification = LocalQualification(**qualification)
         return ExecutionProfile(
             profile_id=profile_id, quality_tier=quality_tier, model=model,
-            reasoning_effort=reasoning_effort, cost_rank=cost_rank,
+            reasoning_effort=reasoning_effort, cost_rank=cost_rank, local_qualification=qualification,
         )
     except (ValueError, TypeError) as exc:
         raise InvalidWorkerConfigError(f"{context}: {exc}") from exc

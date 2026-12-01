@@ -758,6 +758,6 @@ class ExecutionRecommendationService:
         return await self._worker_selector.select(
             WorkerSelectionRequest(
                 required_capabilities=frozenset({self._estimator_capability}),
-                require_installed_estimator_profile=True,
+                require_installed_estimator_profile=True, cloud_only=True,
             )
         )

@@ -56,13 +56,15 @@ Selection order:
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field, replace
-from datetime import datetime
-from enum import IntEnum
-from typing import TYPE_CHECKING, Iterable, Sequence
+from datetime import datetime, timezone
+from enum import IntEnum, StrEnum
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
+from orchestrator.local_inference import LocalAdmission, LocalInferenceSupervisor
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
-from orchestrator.providers.contracts import QuotaWindow
+from orchestrator.providers.contracts import InferenceCapacity, QuotaWindow
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND, normalize_model_name
 
 
@@ -98,6 +100,55 @@ class QualityTier(IntEnum):
     CRITICAL = 4
 
 
+class WorkerResponsibility(StrEnum):
+    DEV = "DEV"
+    REVIEW = "REVIEW"
+    QA = "QA"
+    ANALYST = "ANALYST"
+    ARCHITECT = "ARCHITECT"
+    UX_UI = "UX/UI"
+
+
+
+_RESPONSIBILITY_BY_CAPABILITY = {
+    **{role.value.casefold(): role for role in WorkerResponsibility},
+    "qa_testing": WorkerResponsibility.QA,
+    "release_planning": WorkerResponsibility.ANALYST,
+    "roadmap_synthesis": WorkerResponsibility.ANALYST,
+    "architecture": WorkerResponsibility.ARCHITECT,
+    "ux_ui": WorkerResponsibility.UX_UI,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class LocalQualification:
+    """Operator-approved evidence for one model digest and runtime configuration."""
+
+    evidence: str
+    digest: str
+    runtime_id: str
+    responsibilities: frozenset[WorkerResponsibility]
+    tools: frozenset[str]
+    capabilities: frozenset[str]
+    context_window: int
+    memory_bytes: int
+    timeout_seconds: int
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.evidence, field_name="qualification.evidence")
+        _require_non_empty_str(self.runtime_id, field_name="qualification.runtime_id")
+        if not isinstance(self.digest, str) or not re.fullmatch(r"[a-f0-9]{64}", self.digest):
+            raise ValueError("qualification.digest must be a lowercase SHA256 digest")
+        if not self.responsibilities or not all(isinstance(role, WorkerResponsibility) for role in self.responsibilities):
+            raise ValueError("qualification.responsibilities must contain supported roles")
+        for name in ("tools", "capabilities"):
+            object.__setattr__(self, name, _as_frozenset_of_str(getattr(self, name), field_name=f"qualification.{name}"))
+        for name in ("context_window", "memory_bytes", "timeout_seconds"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"qualification.{name} must be a positive integer")
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionProfile:
     """One concrete configuration a ``Worker`` may be run with.
@@ -121,6 +172,7 @@ class ExecutionProfile:
     model: str
     reasoning_effort: str | None = None
     cost_rank: int = 0
+    local_qualification: LocalQualification | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.profile_id, field_name="ExecutionProfile.profile_id")
@@ -182,6 +234,7 @@ class Worker:
     profiles: tuple[ExecutionProfile, ...] = ()
     default_profile_id: str | None = None
     estimator_profile_id: str | None = None
+    local_admission: LocalAdmission | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.worker_id, field_name="Worker.worker_id")
@@ -343,6 +396,22 @@ class WorkerSelectionRequest:
     minimum_quality_tier: QualityTier | None = None
     require_installed_estimator_profile: bool = False
     complexity_assessment: ComplexityAssessment | None = None
+    responsibility: WorkerResponsibility | None = None
+    work_item_id: str | None = None
+    cloud_only: bool = False
+
+    @property
+    def local_responsibility(self) -> WorkerResponsibility | None:
+        if self.author_worker_id is not None:
+            return WorkerResponsibility.REVIEW
+        roles = {
+            role for capability in self.required_capabilities
+            if (role := _RESPONSIBILITY_BY_CAPABILITY.get(capability.casefold())) is not None
+        }
+        if self.responsibility is not None:
+            return self.responsibility if roles <= {self.responsibility} else None
+        return next(iter(roles), WorkerResponsibility.DEV) if len(roles) <= 1 else None
+
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -382,6 +451,8 @@ class ProviderSelectionDiagnostic:
     reset_at: tuple[datetime, ...] = ()
     quota_pressure: float | None = None
     installed_models: frozenset[str] | None = None
+    installed_digests: tuple[tuple[str, str], ...] = ()
+    inference_capacity: InferenceCapacity | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "reset_at", tuple(sorted(self.reset_at)))
@@ -456,6 +527,8 @@ class WorkerSelector:
         workers: Sequence[Worker],
         quota_manager: QuotaManager,
         policy: WorkerSelectionPolicy | None = None,
+        *, clock: Callable[[], datetime] | None = None,
+        local_supervisor: LocalInferenceSupervisor | None = None,
     ) -> None:
         self._workers = list(workers)
         self._by_id: dict[str, Worker] = {}
@@ -465,12 +538,21 @@ class WorkerSelector:
             self._by_id[worker.worker_id] = worker
         self._quota_manager = quota_manager
         self._policy = policy or WorkerSelectionPolicy()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._local_supervisor = local_supervisor
 
     async def select(self, request: WorkerSelectionRequest) -> Worker:
         author = self._resolve_author(request.author_worker_id)
 
         candidates = self._filter_by_capabilities_and_governance(request, author)
-        diagnostics = await self._diagnose_candidate_providers(candidates)
+        assessed = request.complexity_assessment is not None or request.responsibility is not None
+        diagnostics = await self._diagnose_candidate_providers(candidates, refresh_local=assessed)
+        now = self._clock()
+        diagnostics = tuple(
+            replace(d, inference_capacity=None)
+            if d.inference_capacity is not None and not d.inference_capacity.is_fresh(now) else d
+            for d in diagnostics
+        )
         by_provider = {d.provider: d for d in diagnostics}
         eligible = []
         for worker in candidates:
@@ -479,6 +561,8 @@ class WorkerSelector:
                 continue
             if worker.provider == "ollama":
                 worker = self.with_installed_profiles(worker, request, diagnostic.installed_models)
+                if worker is not None and assessed:
+                    worker = self._with_qualified_profile(worker, request, diagnostic)
                 if worker is None:
                     continue
             eligible.append(worker)
@@ -486,7 +570,9 @@ class WorkerSelector:
         eligible_providers = {worker.provider for worker in eligible}
         diagnostics = tuple(
             replace(diagnostic, available=False, reason=(
-                "model_inventory_unknown" if diagnostic.installed_models is None else "no_eligible_ollama_profile"
+                "model_inventory_unknown" if diagnostic.installed_models is None
+                else "local_supervisor_unavailable" if assessed and self._local_supervisor is None
+                else "no_qualified_ollama_profile" if assessed else "no_eligible_ollama_profile"
             ))
             if diagnostic.available and diagnostic.provider not in eligible_providers
             else diagnostic
@@ -499,23 +585,23 @@ class WorkerSelector:
         quota_pressure_by_provider = {d.provider: d.quota_pressure for d in diagnostics}
 
         if author is None:
-            return self._pick_with_provider_preference(eligible, quota_pressure_by_provider)
+            return self._pick_with_provider_preference(eligible, quota_pressure_by_provider, prefer_local=assessed)
 
         cross_provider = [w for w in eligible if w.provider != author.provider]
 
         if self._policy.require_distinct_provider_for_review:
             if not cross_provider:
                 raise ReviewIndependenceError(author, diagnostics=diagnostics)
-            return self._pick_with_provider_preference(cross_provider, quota_pressure_by_provider)
+            return self._pick_with_provider_preference(cross_provider, quota_pressure_by_provider, prefer_local=assessed)
 
         preferred = self._preferred_candidates(eligible)
         if preferred:
-            return self._pick_best(preferred, quota_pressure_by_provider)
+            return self._pick_best(preferred, quota_pressure_by_provider, rank_local=assessed)
 
         if self._policy.prefer_distinct_provider_for_review and cross_provider:
-            return self._pick_best(cross_provider, quota_pressure_by_provider)
+            return self._pick_with_provider_preference(cross_provider, quota_pressure_by_provider, prefer_local=assessed)
 
-        return self._pick_best(eligible, quota_pressure_by_provider)
+        return self._pick_with_provider_preference(eligible, quota_pressure_by_provider, prefer_local=assessed)
 
     @staticmethod
     def with_installed_profiles(
@@ -546,14 +632,52 @@ class WorkerSelector:
             estimator_profile_id=worker.estimator_profile_id if worker.estimator_profile_id in profile_ids else None,
         )
 
-    def _preferred_candidates(self, candidates: Sequence[Worker]) -> list[Worker]:
-        provider = self._policy.preferred_provider
+    def _with_qualified_profile(
+        self, worker: Worker, request: WorkerSelectionRequest, diagnostic: ProviderSelectionDiagnostic,
+    ) -> Worker | None:
+        assessment = request.complexity_assessment
+        supervisor = self._local_supervisor
+        if supervisor is None or not request.work_item_id or assessment is None or assessment.context_budget_tokens is None:
+            return None
+        digests = dict(diagnostic.installed_digests)
+        responsibility = request.local_responsibility
+        if responsibility is None:
+            return None
+        minimum = max(assessment.minimum_quality_tier, request.minimum_quality_tier or QualityTier.SIMPLE)
+
+        eligible = []
+        for profile in worker.profiles:
+            qualification = profile.local_qualification
+            if qualification is None or profile.quality_tier < minimum:
+                continue
+            if (
+                digests.get(normalize_model_name(profile.model)) == qualification.digest
+                and responsibility in qualification.responsibilities
+                and request.required_capabilities <= qualification.capabilities
+                and set(assessment.tools) <= qualification.tools
+                and assessment.context_budget_tokens <= qualification.context_window
+                and supervisor.permits(profile)
+            ):
+                eligible.append(profile)
+        if not eligible:
+            return None
+        profile = min(eligible, key=lambda p: (p.cost_rank, p.quality_tier, p.profile_id))
+        admission = LocalAdmission(supervisor, profile, request.work_item_id, responsibility.value)
+        return replace(worker, profiles=(profile,), default_profile_id=profile.profile_id, estimator_profile_id=None,
+                       local_admission=admission)
+
+    def _preferred_candidates(
+        self, candidates: Sequence[Worker], *, prefer_local: bool = False,
+    ) -> list[Worker]:
+        provider = self._policy.preferred_provider or ("ollama" if prefer_local else None)
         return [worker for worker in candidates if worker.provider == provider] if provider else []
 
     def _pick_with_provider_preference(
-        self, candidates: Sequence[Worker], quota_pressure_by_provider: dict[str, float | None]
+        self, candidates: Sequence[Worker], quota_pressure_by_provider: dict[str, float | None],
+        *, prefer_local: bool = False,
     ) -> Worker:
-        return self._pick_best(self._preferred_candidates(candidates) or candidates, quota_pressure_by_provider)
+        pool = self._preferred_candidates(candidates, prefer_local=prefer_local) or candidates
+        return self._pick_best(pool, quota_pressure_by_provider, rank_local=prefer_local)
 
     def _resolve_author(self, author_worker_id: str | None) -> Worker | None:
         if author_worker_id is None:
@@ -574,6 +698,7 @@ class WorkerSelector:
             worker
             for worker in self._workers
             if worker.worker_id not in excluded
+            and (not request.cloud_only or worker.provider != "ollama")
             and worker.enabled
             and request.required_capabilities <= worker.capabilities
             and (
@@ -583,13 +708,14 @@ class WorkerSelector:
         ]
 
     async def _diagnose_candidate_providers(
-        self, candidates: Sequence[Worker]
+        self, candidates: Sequence[Worker], *, refresh_local: bool = False,
     ) -> tuple[ProviderSelectionDiagnostic, ...]:
         providers = sorted({worker.provider for worker in candidates})
         if not providers:
             return ()
         results = await asyncio.gather(
-            *(self._quota_manager.get(provider) for provider in providers),
+            *(self._quota_manager.refresh(provider) if refresh_local and provider == "ollama"
+              else self._quota_manager.get(provider) for provider in providers),
             return_exceptions=True,
         )
         diagnostics: list[ProviderSelectionDiagnostic] = []
@@ -620,6 +746,8 @@ class WorkerSelector:
                             _known_quota_pressure(result.quota_windows) if available else None
                         ),
                         installed_models=result.installed_models,
+                        installed_digests=result.installed_digests,
+                        inference_capacity=result.inference_capacity,
                     )
                 )
         return tuple(diagnostics)
@@ -628,7 +756,10 @@ class WorkerSelector:
         self,
         candidates: Sequence[Worker],
         quota_pressure_by_provider: dict[str, float | None],
+        *, rank_local: bool = False,
     ) -> Worker:
+        if rank_local and all(worker.provider == "ollama" for worker in candidates):
+            return min(candidates, key=lambda w: (w.profile().cost_rank, w.profile().quality_tier, -w.priority, w.worker_id))
         # Values within 10 percentage points of the least-used known
         # provider form one tolerance band. Unknown providers join that
         # band as neutral (never as an invented 0.0); priority/id resolve
