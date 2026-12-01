@@ -230,10 +230,14 @@ class LocalInferenceSupervisor:
             sys.executable, str(Path(__file__).resolve()), str(spec),
         ]
         try:
-            result = await run(argv, workspace, deadline, **observers)
-            if not (runtime / "supervision-complete").is_file():
-                raise LocalAdmissionError("guarded inference ended without a supervision receipt")
-            return result
+            unit_status, stdout, stderr = await run(argv, workspace, deadline, **observers)
+            if unit_status != 0:
+                raise LocalAdmissionError("guarded inference failed supervision")
+            try:
+                ralph_status = int((runtime / "supervision-complete").read_text())
+            except (OSError, ValueError) as exc:
+                raise LocalAdmissionError("guarded inference ended without a supervision receipt") from exc
+            return ralph_status, stdout, stderr
         finally:
             try:
                 _control("stop", unit)
@@ -312,6 +316,8 @@ def _bootstrap(spec: Path) -> int:
                 raise LocalAdmissionError("isolated Ollama is unavailable")
             if len(models) != 1 or models[0]["name"] != data["model"] or models[0]["digest"] != data["digest"]:
                 raise LocalAdmissionError("isolated Ollama reported the wrong model or digest")
+            if _budget(group.parent, data["reserve"]) < cap:
+                raise LocalAdmissionError("insufficient memory immediately before model load")
             api("/api/generate", dict(model=data["model"], prompt="", keep_alive=-1), timeout=60)
             loaded = checked_model()
             ralph = subprocess.Popen(data["args"], env=env, cwd=data["cwd"])
@@ -327,8 +333,9 @@ def _bootstrap(spec: Path) -> int:
                     pressure_since = None
                 time.sleep(0.25)
             checked_model()
-            (spec.parent / "supervision-complete").touch()
-            return ralph.returncode
+            with (spec.parent / "supervision-complete").open("x") as receipt:
+                receipt.write(str(ralph.returncode))
+            return 0
         finally:
             report = dict(
                 runtime_id=data["runtime_id"], digest=data["digest"], cap_bytes=cap,
