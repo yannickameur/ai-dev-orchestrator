@@ -339,11 +339,13 @@ def _manager(
 def _new_stack(
     tmp_path: Path, *, workers: list[Worker], dev_actions=None, qa_script=None, qa_policy=None,
     wait_store=None, unavailable_provider: str | None = None, git_policy: GitGovernancePolicy | None = None,
-    qa_engine=None, execution_store=None,
+    qa_engine=None, execution_store=None, work_item_options=None,
 ):
     repo = _git_repo(tmp_path)
     project_store, handoff_store = _stores(tmp_path, repo)
-    project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A")
+    project_store.create_work_item(
+        work_item_id="wi-1", mvp_id="mvp-1", **(work_item_options or {"title": "A"}),
+    )
     git_service, git_store = _git_service(tmp_path, policy=git_policy)
     qa_run_store = QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW)
     engine = WorkItemFlowFakeEngine(dev_actions=dev_actions)
@@ -368,12 +370,15 @@ def _new_stack(
 
 
 class TestWorkItemNominalFlow:
-    def test_local_preference_runs_distinct_dev_executions_with_cloud_available(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("review_has_memory", [True, False])
+    def test_local_preference_runs_distinct_dev_executions_with_cloud_available(
+        self, tmp_path: Path, review_has_memory: bool,
+    ) -> None:
         from orchestrator.providers.adapter import ProviderAdapter
         from orchestrator.providers.contracts import ProviderAvailability, ProviderState
         from orchestrator.providers.ollama_adapter import OllamaAdapter
         from orchestrator.quota_manager import QuotaManager, QuotaPolicy
-        from orchestrator.worker_selector import WorkerSelectionPolicy, WorkerSelector
+        from orchestrator.worker_selector import LocalQualification, WorkerResponsibility, WorkerSelectionPolicy, WorkerSelector
 
         class AvailableAdapter(ProviderAdapter):
             def __init__(self, provider: str) -> None:
@@ -395,17 +400,36 @@ class TestWorkItemNominalFlow:
         missing = _worker("missing_local", provider="ollama", backend="codex", priority=20)
         workers.append(replace(missing, profiles=(replace(missing.profile(), model="absent:35b"),)))
 
+        digest = "a" * 64
+        for index, role in enumerate((WorkerResponsibility.DEV, WorkerResponsibility.REVIEW)):
+            worker = workers[index]
+            qualification = LocalQualification("test", digest, "fixture", frozenset({role}), frozenset(),
+                                               frozenset(), 8192, 1024, 90)
+            workers[index] = replace(worker, profiles=(replace(worker.profile(), local_qualification=qualification),))
+        observed = []
+
         async def get(url: str, timeout: float) -> tuple[int, bytes]:
-            models = [{"name": workers[0].profile().model}] if url.endswith("/api/tags") else []
+            if url.endswith("/telemetry"):
+                observed.append(url)
+                sample = dict(
+                    ollama_url="http://localhost:11434", runtime_id="fixture", observed_at=UTC_NOW.isoformat(),
+                    admission_enforced=True, isolated=True, cleanup_enforced=True,
+                    context_window=8192, available_bytes=4096 if len(observed) == 1 or review_has_memory else 512,
+                    cgroup_max_bytes=4096,
+                    cgroup_current_bytes=0, ancestor_headroom_bytes=None, timeout_seconds=90,
+                )
+                return 200, json.dumps(sample).encode()
+            models = [{"name": workers[0].profile().model, "digest": digest}] if url.endswith("/api/tags") else []
             return 200, json.dumps({"models": models}).encode()
 
         stack = _new_stack(
             tmp_path, workers=workers,
             dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None],
+            work_item_options={"title": "Fix label", "acceptance_criteria": ("Show label",)},
         )
         quota = QuotaManager(
             {
-                "ollama": OllamaAdapter(http_get=get, clock=lambda: UTC_NOW),
+                "ollama": OllamaAdapter(http_get=get, clock=lambda: UTC_NOW, telemetry_url="http://localhost/telemetry"),
                 "anthropic": AvailableAdapter("anthropic"),
                 "openai": AvailableAdapter("openai"),
             },
@@ -418,8 +442,14 @@ class TestWorkItemNominalFlow:
         result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
         requests = stack["engine"].requests
         assert result.work_item.status is WorkItemStatus.COMPLETED
-        assert [request.worker.worker_id for request in requests] == ["qwen_developer", "qwen_reviewer"]
+        assert [request.worker.worker_id for request in requests] == [
+            "qwen_developer", "qwen_reviewer" if review_has_memory else "alice",
+        ]
         assert requests[0].execution_id != requests[1].execution_id
+        assert len(observed) == 2
+        assert requests[0].timeout_seconds == 90
+        if review_has_memory:
+            assert requests[1].timeout_seconds == 90
         assert len(stack["qa_engine"].requests) == 1
         delivery = stack["git_store"].get("wi-1")
         assert delivery.status is GitWorkItemStatus.MERGED

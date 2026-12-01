@@ -174,3 +174,80 @@ remain in local persisted state; they are not counted as acceptance PASS.
 BMAX's operator override disables the two Mistral workers after both stalled
 on noninteractive approval requests in standard mode. Other cloud workers
 remain configured; removing that user override restores packaged defaults.
+
+## Admission de WorkItems par profil qualifié
+
+Le registre global peut porter une qualification sur chaque profil Ollama.
+Tous les champs ci-dessous sont requis. Les valeurs d’exemple sont des
+placeholders pour une recette hors ligne.
+
+```yaml
+local_qualification:
+  evidence: reference-to-reviewed-recipe
+  digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  runtime_id: qualified-runtime-config
+  responsibilities: [DEV]
+  capabilities: [development]
+  tools: [tests, git]
+  context_window: 16384
+  memory_bytes: 1073741824
+  timeout_seconds: 120
+```
+
+Associer `quality_tier` à la difficulté effectivement éprouvée dans ce
+rôle. Les responsabilités reconnues sont DEV, REVIEW, QA, ANALYST, ARCHITECT
+et UX/UI. DEV B exige REVIEW et une identité différente de DEV A. Les
+capacités et outils forment deux exigences distinctes. La QA obligatoire
+du WorkItem continue d’exécuter ses commandes déterministes. L’estimateur
+ne fait aucune requête réseau. Le sélecteur vérifie la disponibilité
+auprès des adaptateurs après l’estimation.
+
+Configurer `AIDO_OLLAMA_TELEMETRY_URL` vers un superviseur de confiance
+de l’hôte d’inférence. Garder l’URL dans la configuration opérateur et
+protéger le transport. Le superviseur doit répondre à GET avec cet objet
+JSON, produit à la demande. Les horloges doivent être synchronisées.
+Les valeurs suivantes illustrent le format.
+
+```json
+{
+  "ollama_url": "https://inference.example",
+  "runtime_id": "qualified-runtime-config",
+  "observed_at": "2026-12-01T12:00:00+00:00",
+  "isolated": true,
+  "admission_enforced": true,
+  "cleanup_enforced": true,
+  "available_bytes": 4294967296,
+  "cgroup_max_bytes": 3221225472,
+  "cgroup_current_bytes": 536870912,
+  "ancestor_headroom_bytes": null,
+  "context_window": 16384,
+  "timeout_seconds": 120
+}
+```
+
+`ollama_url` désigne exactement la base native de l’endpoint utilisé
+par Codex, sans suffixe `/v1`. Le `runtime_id` doit changer avec la
+configuration qui affecte le coût ou la preuve, notamment accélérateur,
+batch, parallélisme, cache ou contexte. `available_bytes` représente
+la mémoire réellement utilisable sur cet hôte, après une marge uniquement
+si celle-ci est justifiée et mesurée. `ancestor_headroom_bytes` vaut
+`null` lorsqu’aucune limite ancêtre ne s’applique. Le moteur prend le
+minimum des marges et ignore le swap. Chaque sélection de WorkItem
+rafraîchit l’inventaire et la mesure. La mesure doit dater de cinq secondes
+au plus. Un budget de contexte inconnu entraîne le repli.
+
+Les trois booléens engagent l’opérateur du superviseur. Ce dernier doit
+contrôler l’admission juste avant chaque chargement, lier l’exécution
+au digest et à la configuration mesurés, imposer un plafond cgroup dur,
+borner la durée et nettoyer tout le cgroup. Pour un endpoint éloigné, il
+doit appliquer ces contrôles sur l’hôte qui exécute Ollama. Un pic PSI
+isolé est une mesure de diagnostic. Le moteur limite aussi la durée du
+processus Ralph au plafond qualifié. Les observations et le contrôle
+d’admission sont deux opérations distinctes.
+
+Cette PR fournit la consommation de télémétrie et les règles de sélection.
+Le raccordement du harnais Jarvis à un superviseur d’admission reste à
+qualifier avant toute activation. Les services Ollama permanents en
+l’état ne fournissent pas cette garantie. Les profils livrés restent
+sans qualification activée. Une mesure CPU ne doit jamais servir à
+admettre le profil GPU de Gemma.

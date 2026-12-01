@@ -152,6 +152,27 @@ class ResetCredit:
 
 
 @dataclass(frozen=True, slots=True)
+class InferenceCapacity:
+    """Fresh observation from the admission supervisor on the inference host."""
+
+    runtime_id: str
+    observed_at: datetime
+    context_window: int
+    available_bytes: int
+    cgroup_max_bytes: int
+    cgroup_current_bytes: int
+    ancestor_headroom_bytes: int | None
+    timeout_seconds: int
+
+    @property
+    def budget_bytes(self) -> int:
+        budget = min(self.available_bytes, max(0, self.cgroup_max_bytes - self.cgroup_current_bytes))
+        if self.ancestor_headroom_bytes is not None:
+            budget = min(budget, self.ancestor_headroom_bytes)
+        return budget
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderState:
     """A single, timestamped snapshot of a provider's observable state.
 
@@ -169,6 +190,8 @@ class ProviderState:
     # None means unknown or unreported. An empty set is an observed inventory.
     installed_models: frozenset[str] | None = None
     loaded_models: frozenset[str] | None = None
+    installed_digests: tuple[tuple[str, str], ...] = ()
+    inference_capacity: InferenceCapacity | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty(self.provider, field_name="ProviderState.provider")

@@ -207,7 +207,7 @@ synthétiques déterministes. Les statuts historiques WI-P21.1-04
 
 ## 8. Travaux futurs
 
-### WI-ROUTING-01 — Estimation locale de complexité
+### WI-ROUTING-01 — Estimation locale de complexité (intégrée sur `4b45019`)
 
 Le flux standard transmet au sélecteur une estimation calculée à partir du
 titre, des critères, des dépendances, des capacités et du contexte de reprise.
@@ -222,6 +222,20 @@ Le budget de contexte est indicatif. UNKNOWN porte un seuil conseillé CRITICAL
 et un budget inconnu. La sélection standard conserve le routage déployé.
 L’utilisation de ces données pour l’admission des workers relève de WI-ROUTING-02.
 La supervision de la PR #78 reste dans son cycle distinct.
+
+### WI-ROUTING-02 — Admission par profil qualifié
+
+Le sélecteur vérifie le rôle, le digest installé, les capacités et outils,
+le niveau, le contexte et le budget déclaré par l’hôte d’inférence. Les
+profils admis sont départagés par coût relatif, niveau requis, priorité et
+identité. Le repli cloud et la séparation DEV A / DEV B restent applicables.
+La QA déterministe liée au SHA reste le contrôle de livraison.
+
+L’activation d’un profil dépend de sa preuve et d’un superviseur d’admission
+sur l’hôte d’inférence. Qwen 3.5 4B reste qualifié pour la tâche LOCAL_DEV
+courte éprouvée. La preuve Gemma s’applique au digest et à la configuration
+CPU isolée testés. Le digest actif de Gemma reste candidat sur GPU.
+Les autres responsabilités locales attendent leur recette.
 
 ### P14 — Observabilité de consommation (`APPROUVÉ`, version simplifiée livrée)
 

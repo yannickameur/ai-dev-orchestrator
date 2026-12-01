@@ -176,7 +176,10 @@ def resolve_provider_adapters(
                     profile.model for worker in workers if worker.provider == "ollama"
                     for profile in worker.profiles
                 )
-                adapters[provider] = factory(base_url=base_url, required_models=required_models)
+                adapters[provider] = factory(
+                    base_url=base_url, required_models=required_models,
+                    telemetry_url=os.environ.get("AIDO_OLLAMA_TELEMETRY_URL"),
+                )
             else:
                 adapters[provider] = factory()
         except ProviderConfigError as exc:
