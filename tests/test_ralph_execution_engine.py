@@ -2419,3 +2419,87 @@ class TestRalph212Contract:
         assert all(event.iteration is None for event in result.events if event.topic in {"work.completed", "work.failed"})
         if stop_cause is not None:
             assert classify_stop(result) is stop_cause
+
+
+def test_git_progress_ignores_reads_staging_and_ralph_noise(tmp_path: Path) -> None:
+    from orchestrator.ralph_execution_engine import _git_progress_state
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    file = tmp_path / "result.txt"
+    (tmp_path / ".gitattributes").write_text("*.txt text eol=crlf\n")
+    file.write_bytes(b"baseline\r\n")
+    git("add", ".gitattributes", "result.txt")
+    git("commit", "-qm", "baseline")
+    baseline = _git_progress_state(tmp_path)
+    assert baseline is not None
+
+    (tmp_path / ".ralph").mkdir()
+    (tmp_path / ".ralph" / "events.jsonl").write_text("iteration")
+    file.read_text()
+    assert _git_progress_state(tmp_path) == baseline
+    git("add", ".ralph/events.jsonl")
+    git("commit", "-qm", "runtime only")
+    assert _git_progress_state(tmp_path) == baseline
+    git("update-index", "--chmod=+x", "result.txt")
+    assert _git_progress_state(tmp_path) == baseline
+    git("reset", "-q", "HEAD", "--", "result.txt")
+
+    file.write_text("changed")
+    changed = _git_progress_state(tmp_path)
+    assert changed is not None and changed != baseline
+    git("add", "result.txt")
+    assert _git_progress_state(tmp_path) == changed
+
+    git("commit", "-qm", "meaningful")
+    committed = _git_progress_state(tmp_path)
+    assert committed is not None and committed not in (baseline, changed)
+    git("commit", "--allow-empty", "-qm", "no change")
+    assert _git_progress_state(tmp_path) == committed
+
+
+@pytest.mark.parametrize(("code", "reason"), [
+    ("context_length_exceeded", "context"),
+    ("out_of_memory", "memory"),
+    ("server_error", "provider"),
+])
+def test_backend_error_is_diagnostic_and_cannot_replace_business_events(tmp_path: Path, code: str, reason: str) -> None:
+    from orchestrator.stop_cause import classify_stop
+
+    stderr = json.dumps({"type": "turn.failed", "error": {"code": code}}).encode()
+    for idx, lines in enumerate(([], [_event_line("work.completed")])):
+        workspace = tmp_path / str(idx)
+        workspace.mkdir()
+        engine = RalphExecutionEngine(
+            ExecutionStore(":memory:"),
+            subprocess_runner=_make_fake_runner(events_lines=lines, stderr=stderr),
+        )
+        result = asyncio.run(engine.execute(_request(workspace, success_topics=frozenset({"work.completed"}))))
+        if lines:
+            assert result.record.status is ExecutionStatus.SUCCEEDED
+            assert result.backend_failure is None
+        else:
+            assert result.backend_failure == reason
+            assert classify_stop(result).value == f"{reason}_error"
+
+
+def test_sliding_deadline_renews_only_for_novel_git_states(tmp_path: Path, monkeypatch) -> None:
+    from orchestrator import ralph_execution_engine as module
+
+    before = (b"tree", ())
+    changed = (b"tree", ((b"file", "new content"),))
+    states = iter((before, before, changed, before, changed))
+    monkeypatch.setattr(module, "_git_progress_state", lambda _: next(states))
+
+    async def fake_run(*args, **kwargs):
+        assert kwargs["inactivity_timeout"] is None
+        probe = kwargs["progress_probe"]
+        assert [await probe() for _ in range(4)] == [False, True, False, False]
+        return 0, b"", b""
+
+    monkeypatch.setattr(module, "run_in_new_process_group", fake_run)
+    assert asyncio.run(_default_subprocess_runner(["ralph"], tmp_path, 120, progress_timeout=60)) == (0, b"", b"")

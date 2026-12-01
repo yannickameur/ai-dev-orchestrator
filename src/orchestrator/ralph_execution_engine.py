@@ -75,11 +75,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,7 +95,10 @@ from typing import Awaitable, Callable, Iterator, Mapping, Sequence
 from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
-from orchestrator.posix_subprocess import HeartbeatObserver, OutputObserver, SubprocessInactivityError, run_in_new_process_group
+from orchestrator.posix_subprocess import (
+    HeartbeatObserver, OutputObserver, SubprocessInactivityError,
+    SubprocessProgressTimeoutError, run_in_new_process_group,
+)
 from orchestrator.qa_protection import hash_file
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND
 from orchestrator.worker_selector import Worker
@@ -206,6 +212,10 @@ class RalphTimeoutError(RalphExecutionEngineError):
 
 class RalphInactivityError(RalphTimeoutError):
     """The worker stopped producing subprocess output."""
+
+
+class RalphStagnationError(RalphTimeoutError):
+    """No new verified progress was observed before the sliding deadline."""
 
 
 class RalphEventParseError(RalphExecutionEngineError):
@@ -408,7 +418,16 @@ class ExecutionRequest:
     #: "still running"; failure-isolated like the output observer.
     heartbeat_observer: HeartbeatObserver | None = field(default=None, compare=False, repr=False)
 
+    progress_timeout_seconds: float | None = None
+
     def __post_init__(self) -> None:
+        if self.progress_timeout_seconds is not None and (
+            isinstance(self.progress_timeout_seconds, bool)
+            or not isinstance(self.progress_timeout_seconds, (int, float))
+            or not math.isfinite(self.progress_timeout_seconds)
+            or self.progress_timeout_seconds <= 0
+        ):
+            raise ValueError("progress_timeout_seconds must be finite and positive")
         if self.heartbeat_observer is not None and not callable(self.heartbeat_observer):
             raise TypeError("ExecutionRequest.heartbeat_observer must be callable")
         if self.output_observer is not None and not callable(self.output_observer):
@@ -509,6 +528,7 @@ class ExecutionResult:
     #: run) or ``conflicting_terminal_events``; ``None`` when attributable.
     event_anomaly: str | None = None
     interruption_reason: str | None = None
+    backend_failure: str | None = None
 
 
 def parse_ralph_events(lines: Sequence[str]) -> list[RalphEvent]:
@@ -592,6 +612,92 @@ def _git_head_sha(workspace: Path) -> str | None:
         return None
     sha = result.stdout.strip()
     return sha or None
+
+
+def _git_progress_state(workspace: Path) -> tuple[bytes, tuple[tuple[bytes, str | None], ...]] | None:
+    """Recognize changed content and commit trees. Staging or an empty commit adds no evidence."""
+    def git(*args: str) -> bytes:
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+            cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=1,
+        ).stdout
+
+    try:
+        head = git("rev-parse", "HEAD").strip().decode("ascii")
+        tree = hashlib.sha256()
+        for entry in git("ls-tree", "-z", head).split(b"\0"):
+            if entry and entry.partition(b"\t")[2] != b".ralph":
+                tree.update(entry + b"\0")
+        paths_to_check = ("--", ".", ":(exclude).ralph")
+        edited = git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", head,
+                     *paths_to_check)
+        untracked = git("ls-files", "--others", "--exclude-standard", "-z", *paths_to_check)
+        # shortcut: bound polling I/O; large or numerous edits become evidence when committed.
+        paths = sorted(set((edited + untracked).split(b"\0")) - {b""})[:128]
+        baseline = {}
+        if paths:
+            tracked = git("--literal-pathspecs", "ls-tree", "-r", "-z", head, "--", *map(os.fsdecode, paths))
+            for entry in tracked.split(b"\0"):
+                if entry:
+                    info, _, path = entry.partition(b"\t")
+                    mode, _, object_id = info.split()
+                    baseline[path] = (mode, object_id)
+        files = []
+        root = workspace.resolve()
+        for path_bytes in paths:
+            path = root / os.fsdecode(path_bytes)
+            if not path.parent.resolve().is_relative_to(root):
+                continue
+            try:
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    data = os.fsencode(os.readlink(path))
+                    mode = b"120000"
+                elif stat.S_ISREG(info.st_mode) and info.st_size <= 64 * 1024:
+                    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                            continue
+                        data = stream.read(64 * 1024 + 1)
+                    if len(data) > 64 * 1024:
+                        continue
+                    mode = b"100755" if info.st_mode & stat.S_IXUSR else b"100644"
+                else:
+                    continue
+            except FileNotFoundError:
+                if path_bytes in baseline:
+                    files.append((path_bytes, None))
+                continue
+            blob = f"blob {len(data)}\0".encode() + data
+            digest = hashlib.new("sha1" if len(head) == 40 else "sha256", blob).hexdigest()
+            if baseline.get(path_bytes) != (mode, digest.encode()):
+                files.append((path_bytes, f"{mode.decode()}:{digest}"))
+        if head.encode() != git("rev-parse", "HEAD").strip():
+            return None  # A commit raced this observation.
+        return tree.digest(), tuple(sorted(files))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _backend_failure(line: str) -> str | None:
+    """Use typed backend errors where exposed. Console prose is never evidence."""
+    if not line.lstrip().startswith("{"):
+        return None
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or event.get("type") not in ("error", "turn.failed"):
+        return None
+    error = event.get("error")
+    if not isinstance(error, dict) or not isinstance(code := error.get("code"), str):
+        return None
+    if code in {"context_length_exceeded", "context_window_exceeded"}:
+        return "context"
+    if code in {"out_of_memory", "insufficient_memory"}:
+        return "memory"
+    if code in {"provider_error", "server_error", "insufficient_quota", "rate_limit_exceeded"}:
+        return "provider"
+    return None
 
 
 def _list_untracked_files_with_hashes(workspace: Path) -> dict[str, str]:
@@ -1137,6 +1243,7 @@ _RALPH_INACTIVITY_TIMEOUT_SECONDS = 360.0  # BMAX quiet DEV A took 276.9s; margi
 async def _default_subprocess_runner(
     args: Sequence[str], cwd: Path, timeout: float, *, env: Mapping[str, str] | None = None,
     on_output: OutputObserver | None = None, on_heartbeat: HeartbeatObserver | None = None,
+    progress_timeout: float | None = None,
 ) -> tuple[int, bytes, bytes]:
     """``env`` is keyword-only with a ``None`` default so this remains a
     drop-in ``SubprocessRunner`` (3 positional args) for any caller
@@ -1162,14 +1269,33 @@ async def _default_subprocess_runner(
     ``PYTHONDONTWRITEBYTECODE=1`` (same as the governed QA runner): a
     worker running Python must not leave ``__pycache__/`` behind for
     Ralph's auto-commit to version."""
+    progress_probe = None
+    if progress_timeout is not None:
+        initial = await asyncio.to_thread(_git_progress_state, cwd)
+        seen = {initial} if initial is not None else set()
+
+        async def check_progress() -> bool:
+            current = await asyncio.to_thread(_git_progress_state, cwd)
+            if current is None or current in seen:
+                return False
+            verified = bool(seen)
+            seen.add(current)
+            return verified
+
+        progress_probe = check_progress
+
     try:
         return await run_in_new_process_group(
             args, cwd, timeout, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})},
             on_output=on_output, on_heartbeat=on_heartbeat,
             inactivity_timeout=(
-                _RALPH_INACTIVITY_TIMEOUT_SECONDS if timeout > _RALPH_INACTIVITY_TIMEOUT_SECONDS else None
+                _RALPH_INACTIVITY_TIMEOUT_SECONDS
+                if progress_timeout is None and timeout > _RALPH_INACTIVITY_TIMEOUT_SECONDS else None
             ),
+            progress_timeout=progress_timeout, progress_probe=progress_probe,
         )
+    except SubprocessProgressTimeoutError as exc:
+        raise RalphStagnationError(f"no verified progress for {progress_timeout}s") from exc
     except SubprocessInactivityError as exc:
         raise RalphInactivityError(
             f"ralph produced no output for {_RALPH_INACTIVITY_TIMEOUT_SECONDS:g}s"
@@ -1275,6 +1401,7 @@ class RalphExecutionEngine:
                             args, request.workspace, request.timeout_seconds,
                             env=_worker_subprocess_env(request.worker),
                             on_output=observer, on_heartbeat=heartbeat,
+                            progress_timeout=request.progress_timeout_seconds,
                         )
                     elif (observer is not None and _accepts_on_output(self._run_subprocess)) or (
                         heartbeat is not None and _accepts_kwarg(self._run_subprocess, "on_heartbeat")
@@ -1301,10 +1428,12 @@ class RalphExecutionEngine:
                     untracked_changes = _diff_untracked_files(
                         untracked_before, _list_untracked_files_with_hashes(request.workspace)
                     )
-                    return ExecutionResult(
-                        record=updated, untracked_changes=untracked_changes,
-                        interruption_reason="inactivity" if isinstance(exc, RalphInactivityError) else "timeout",
-                    )
+                    reason = "timeout"
+                    if isinstance(exc, RalphInactivityError):
+                        reason = "inactivity"
+                    elif isinstance(exc, RalphStagnationError):
+                        reason = "stagnation"
+                    return ExecutionResult(record=updated, untracked_changes=untracked_changes, interruption_reason=reason)
                 except asyncio.CancelledError:
                     # P18-03: an external cancellation (real Ctrl+C, via
                     # asyncio.run()'s own cancellation pass) — the
@@ -1396,6 +1525,14 @@ class RalphExecutionEngine:
         else:
             last_output = _tail(stderr) or _tail(stdout)
             last_output_stream = "stderr" if stderr.strip() else ("stdout" if stdout.strip() else None)
+        backend_failure = None
+        if verdict is None and event_anomaly is None:
+            # Ralph's quiet route can hide provider errors. Record typed stderr
+            # evidence when present, without overriding business events or Git audits.
+            backend_failure = next((
+                reason for line in _tail(stderr).splitlines()
+                if (reason := _backend_failure(line)) is not None
+            ), None)
         return ExecutionResult(
             record=updated,
             events=tuple(events),
@@ -1405,7 +1542,7 @@ class RalphExecutionEngine:
             untracked_changes=untracked_changes,
             last_output=last_output,
             last_output_stream=last_output_stream,
-            event_anomaly=event_anomaly,
+            event_anomaly=event_anomaly, backend_failure=backend_failure,
         )
 
     def _build_ralph_args(self, runtime_dir: Path, request: ExecutionRequest) -> list[str]:

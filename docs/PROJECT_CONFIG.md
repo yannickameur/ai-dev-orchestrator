@@ -281,6 +281,15 @@ different `worker_id` from the author. When no eligible preferred worker
 remains, selection falls back to the existing cloud pool. A hard
 `require_distinct_provider_for_review` policy still takes precedence.
 
+## Worker deadlines
+
+`execution.progress_timeout_seconds` defaults to 300 seconds without a new
+observed Git edit or commit tree. `execution.attempt_timeout_seconds` defaults
+to 1800 seconds and cannot exceed 1800. Both accept positive whole seconds.
+The progress deadline resets on new evidence during the attempt. Process
+output, heartbeats, repeated reads and previously seen Git states have no
+effect. The absolute deadline and Ralph's iteration limit still apply.
+
 ## Execution permission mode
 
 

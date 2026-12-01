@@ -13,10 +13,11 @@ Optional fields are `execution_id`, `phase`, `status`, `worker_id`,
 | `execution.output` | `stream` (`stdout` or `stderr`), `text` | Bounded public subprocess output. Activity only. |
 | `execution.output_truncated` | `reason`, `delivered_events`, `delivered_chars` | Live output display limit reached; subprocess draining continues. |
 | `execution.heartbeat` | `elapsed_seconds` | Subprocess is still running during output silence. Activity only. |
-| `execution.inactivity` | `reason: "no_subprocess_output"` | Ralph produced no stdout/stderr bytes for 360 seconds and its process session was terminated. |
+| `execution.inactivity` | `reason: "no_subprocess_output"` | A legacy direct Ralph invocation timed out on stdout/stderr silence. |
+| `execution.stagnation` | `reason: "no_verified_progress"` | The worker reached its sliding deadline without a new observed Git change. |
 
-`execution.inactivity` is followed by the phase's `*.interrupted` event.
-The run's `FailureDiagnostic.interruption_reason` is `"inactivity"` or
+Both inactivity events are followed by the phase's `*.interrupted` event.
+The run's `FailureDiagnostic.interruption_reason` is `"inactivity"`, `"stagnation"` or
 `"timeout"` when observed, and `None` for older or non-interrupted results.
 Its `last_output` is a bounded public excerpt; it is evidence of activity,
 not proof of completed work. `RunResult.events` retains its historical
@@ -25,11 +26,11 @@ coarse work item events and does not accumulate live activity events.
 Progress and delivery are separate. Attributed business events determine
 execution success; audited Git, distinct Developer and Reviewer phases, and
 deterministic QA on the audited SHA govern delivery. Output, heartbeat, and
-exit code do not establish those milestones. The 360 second inactivity
-limit leaves 83.1 seconds beyond the observed 276.9 second quiet BMAX
-iteration and applies to Ralph executions with an absolute deadline above 360
-seconds; shorter executions keep their absolute deadline. Heartbeats do
-not reset inactivity, and output does not extend the absolute deadline.
+exit code do not establish those milestones. The supervised WorkItem path
+compares Git content and commits during execution. Ralph 2.12 quiet mode
+does not consistently expose structured tool/test outcomes or provider
+errors. A backend error code found in stderr is diagnostic evidence and
+cannot replace the attributed business verdict.
 
 ## Ralph 2.12.0 CLI contract
 

@@ -389,3 +389,37 @@ class TestHeartbeat:
                 on_heartbeat=beats.append, heartbeat_interval=0.2,
             ))
         assert beats
+
+
+@pytest.mark.parametrize("script", ["sleep 5", "while true; do echo reading-same-file; sleep 0.03; done"])
+def test_no_progress_expires_even_with_heartbeat_or_output(tmp_path: Path, script: str) -> None:
+    from orchestrator.posix_subprocess import SubprocessProgressTimeoutError
+
+    async def no_change() -> bool:
+        return False
+
+    with pytest.raises(SubprocessProgressTimeoutError):
+        asyncio.run(run_in_new_process_group(
+            ["sh", "-c", script], tmp_path, 2,
+            progress_timeout=0.2, progress_probe=no_change,
+            on_heartbeat=lambda _: None, heartbeat_interval=0.03,
+        ))
+
+
+def test_verified_progress_allows_long_silent_generation_until_absolute_cap(tmp_path: Path) -> None:
+    from orchestrator.posix_subprocess import SubprocessProgressTimeoutError
+
+    async def new_progress() -> bool:
+        return True
+
+    code, _, _ = asyncio.run(run_in_new_process_group(
+        ["sh", "-c", "sleep 0.35"], tmp_path, 2,
+        progress_timeout=0.2, progress_probe=new_progress,
+    ))
+    assert code == 0
+    with pytest.raises(asyncio.TimeoutError) as exc:
+        asyncio.run(run_in_new_process_group(
+            ["sh", "-c", "sleep 5"], tmp_path, 0.35,
+            progress_timeout=0.2, progress_probe=new_progress,
+        ))
+    assert not isinstance(exc.value, SubprocessProgressTimeoutError)
