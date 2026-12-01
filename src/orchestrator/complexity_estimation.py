@@ -135,13 +135,13 @@ class ComplexityAssessment:
 
 
 _CRITICAL = re.compile(
-    r"\b(security|sécurité|auth(?:entication|orization|entification)?|permissions?|"
+    r"\b(security|sécurité|auth(?:entication|orization|entification)?|permissions?|unauthori[sz]ed|access control|contrôle d’accès|"
     r"secrets?|credentials?|privileges?|privilèges?|vulnerabilit\w*|vulnérabilit\w*|"
-    r"migrations?|concurren\w*|rollback|data loss|perte de données|gouvernance|governance)\b"
+    r"delete production|suppression de données|migrations?|concurren\w*|rollback|data loss|perte de données|gouvernance|governance)\b"
 )
 _LOGIC = re.compile(
     r"\b(algorithms?|algorithmes?|validation|parsing|parser|parseur|"
-    r"retries|retry|reprise|workflow|refactor\w*|intégration|integration|fallback)\b"
+    r"regression|régression|retries|retry|reprise|workflow|refactor\w*|intégration|integration|fallback)\b"
 )
 _NARROW = re.compile(
     r"\b(typo|orthographe|libellé|labels?|wording|documentation|readme)\b"
@@ -173,6 +173,13 @@ def assess_work_item(work_item: WorkItem, *, is_rework: bool = False) -> Complex
         )
 
     text = "\n".join(fields).casefold()
+    try:
+        text_bytes = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return ComplexityAssessment(
+            unknown, unknown, unknown, unknown, dependencies, capabilities, (), None,
+            ("The WorkItem contains invalid Unicode metadata.",),
+        )
     critical = bool(_CRITICAL.search(text))
     logical = bool(_LOGIC.search(text))
     narrow = bool(_NARROW.search(work_item.title.casefold())) and 1 <= len(criteria) <= 2
@@ -188,7 +195,7 @@ def assess_work_item(work_item: WorkItem, *, is_rework: bool = False) -> Complex
         level = ComplexityLevel.COMPLEX
     elif ComplexityLevel.MEDIUM in (scope, logic):
         level = ComplexityLevel.MEDIUM
-    elif narrow and len(text) <= 512:
+    elif narrow and len(text) <= 512 and all(_NARROW.search(criterion.casefold()) for criterion in criteria):
         level = ComplexityLevel.SIMPLE
     else:
         level = unknown
@@ -201,7 +208,7 @@ def assess_work_item(work_item: WorkItem, *, is_rework: bool = False) -> Complex
     return ComplexityAssessment(
         level, scope, logic, risk, dependencies, capabilities,
         tuple(tool for tool, signal in _TOOL_SIGNALS if signal.search(text)),
-        None if overhead is None else overhead + len(text.encode("utf-8")),
+        None if overhead is None else overhead + text_bytes,
         (
             f"Scope: {scope.value} ({len(criteria)} criteria, {dependencies} dependencies).",
             f"Logical difficulty: {logic.value}.",

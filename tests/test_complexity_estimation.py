@@ -62,6 +62,10 @@ UTC_NOW = datetime(2026, 9, 13, 14, 0, tzinfo=timezone.utc)
         ("Ajouter une validation", ("Ajouter un test",), ComplexityLevel.MEDIUM, QualityTier.STANDARD),
         ("Corriger le libellé de sécurité", ("Le nouveau libellé apparaît",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
         ("Améliorer le produit", (), ComplexityLevel.UNKNOWN, QualityTier.CRITICAL),
+        ("Update README", ("Perform operational tasks",), ComplexityLevel.UNKNOWN, QualityTier.CRITICAL),
+        ("Update README", ("Delete production user records",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
+        ("Fix label", ("Prevent unauthorized users from viewing invoices",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
+        ("Fix label", ("Show label \udcff",), ComplexityLevel.UNKNOWN, QualityTier.CRITICAL),
     ],
 )
 def test_local_assessment_is_deterministic_without_io(monkeypatch, title, criteria, expected, tier):
