@@ -12,18 +12,23 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import socket
+import subprocess
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+from orchestrator.adaptive_execution import prepare_work_item_selection
 from orchestrator.complexity_estimation import (
     DEFAULT_ESTIMATOR_CAPABILITY,
     ESTIMATOR_ROLE,
     PROFILE_RECOMMENDATION_FAILED_TOPIC,
     PROFILE_RECOMMENDED_TOPIC,
     ComplexityEstimationRequest,
+    ComplexityLevel,
+    assess_work_item,
     EstimatorProfileNotConfiguredError,
     ExecutionRecommendation,
     ExecutionRecommendationService,
@@ -36,7 +41,9 @@ from orchestrator.complexity_estimation import (
 from orchestrator import complexity_estimation as complexity_estimation_module
 from orchestrator.execution_store import ExecutionRecord, ExecutionStatus
 from orchestrator.handoff import HandoffRecord
-from orchestrator.ralph_execution_engine import ExecutionResult, RalphEvent, RalphLaunchError
+from orchestrator.project_state import WorkItem
+from orchestrator.quota_manager import QuotaManager
+from orchestrator.ralph_execution_engine import ExecutionResult, RalphEvent, RalphExecutionEngine, RalphLaunchError
 from orchestrator.worker_selector import (
     ExecutionProfile,
     NoEligibleWorkerError,
@@ -46,6 +53,59 @@ from orchestrator.worker_selector import (
 )
 
 UTC_NOW = datetime(2026, 9, 13, 14, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("title", "criteria", "expected", "tier"),
+    [
+        ("Corriger le libellé", ("Le nouveau libellé apparaît",), ComplexityLevel.SIMPLE, QualityTier.SIMPLE),
+        ("Ajouter une validation", ("Ajouter un test",), ComplexityLevel.MEDIUM, QualityTier.STANDARD),
+        ("Corriger le libellé de sécurité", ("Le nouveau libellé apparaît",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
+        ("Améliorer le produit", (), ComplexityLevel.UNKNOWN, QualityTier.CRITICAL),
+        ("Update README", ("Perform operational tasks",), ComplexityLevel.UNKNOWN, QualityTier.CRITICAL),
+        ("Update README", ("Delete production user records",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
+        ("Update label", ("Delete every user record marked with the obsolete label",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
+        ("Fix label", ("Prevent unauthorized users from viewing invoices",), ComplexityLevel.COMPLEX, QualityTier.COMPLEX),
+        ("Fix label", ("Show label \udcff",), ComplexityLevel.UNKNOWN, QualityTier.CRITICAL),
+    ],
+)
+def test_local_assessment_is_deterministic_without_io(monkeypatch, title, criteria, expected, tier):
+    def forbidden(*args, **kwargs):
+        pytest.fail("the WorkItem estimator attempted external I/O")
+
+    for owner, attribute in (
+        (Path, "open"), (Path, "iterdir"), (socket, "socket"), (subprocess, "Popen"),
+        (QuotaManager, "get"), (RalphExecutionEngine, "execute"), (ExecutionRecommendationService, "estimate"),
+    ):
+        monkeypatch.setattr(owner, attribute, forbidden)
+    work_item = WorkItem("wi", "mvp", title, acceptance_criteria=criteria)
+    request = prepare_work_item_selection(work_item, author_worker_id="dev-a")
+    assessment = request.complexity_assessment
+    assert assessment == assess_work_item(work_item)
+    assert assessment.level is expected and assessment.minimum_quality_tier is tier
+    assert (assessment.context_budget_tokens is None) == (expected is ComplexityLevel.UNKNOWN)
+    assert request.author_worker_id == "dev-a"
+    assert request.minimum_quality_tier is None
+    if expected is ComplexityLevel.COMPLEX:
+        assert assessment.scope is ComplexityLevel.SIMPLE and assessment.risk is ComplexityLevel.COMPLEX
+
+
+def test_local_assessment_preserves_needs_and_bounds_input():
+    item = WorkItem(
+        "wi", "mvp", "Validate options",
+        required_capabilities=frozenset({"development"}), dependencies=frozenset({"previous"}),
+        acceptance_criteria=("Run pytest and verify the Git diff",),
+    )
+    assessment = assess_work_item(item)
+    assert assessment.dependency_count == 1
+    assert assessment.required_capabilities == item.required_capabilities
+    assert assessment.tools == ("tests", "git")
+    assert assessment.context_budget_tokens > 8192
+    for criteria in (("x" * 8193,), ("x",) * 33):
+        oversize = assess_work_item(WorkItem("wi", "mvp", "README typo", acceptance_criteria=criteria))
+        assert oversize.level is ComplexityLevel.UNKNOWN
+        assert oversize.minimum_quality_tier is QualityTier.CRITICAL
+        assert oversize.context_budget_tokens is None
 
 
 def _counting_id_factory(prefix: str = "id"):

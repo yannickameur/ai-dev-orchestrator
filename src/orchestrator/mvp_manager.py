@@ -110,15 +110,11 @@ a developer — the fresh-candidate path in `run_next_work_item`, the
 quota-wait resume (`_try_resume_due_wait`), and the execution-recovery
 resume (`_try_resume_recovery_required`) — shares one helper,
 `_select_dev_worker`, so a *resumed* attempt is held to exactly the same
-rules as a fresh one. When configured, each call runs a complexity
-pre-flight (`orchestrator.complexity_estimation`) from *current* persisted
-facts (latest handoff, git SHA — re-read every time, never cached in a
-`WaitRecord`/recovery handoff) and resolves a concrete
-`Worker`/`ExecutionProfile` (`orchestrator.adaptive_execution`) instead of
-a plain `WorkerSelector.select(...)` + `Worker.profile()` default. No
-caller in this codebase currently wires this capability (WorkItem Flow's
-own default is a plain `WorkerSelector.select()`), but the mechanism
-itself is orthogonal to workflow choice and stays available. No silent
+rules as a fresh one. Both use the local WorkItem estimate. The optional
+selector uses its recommended minimum tier to resolve a concrete
+`Worker`/`ExecutionProfile` (`orchestrator.adaptive_execution`). The
+standard runtime passes the assessment to `WorkerSelector` and uses
+the selected worker's default profile. Adaptive selection permits no silent
 downgrade below a recommended quality tier, no fallback to a default
 profile on any pre-flight/selection failure (those exceptions propagate
 unchanged).
@@ -146,8 +142,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from orchestrator.adaptive_execution import AdaptiveExecutionSelector
-from orchestrator.complexity_estimation import ComplexityEstimationRequest
+from orchestrator.adaptive_execution import AdaptiveExecutionSelector, prepare_work_item_selection
+from orchestrator.complexity_estimation import ComplexityEstimationRequest, assess_work_item
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
 from orchestrator.execution_store import ExecutionRecord, ExecutionStatus, ExecutionStore
 from orchestrator.git_governance import (
@@ -203,7 +199,6 @@ from orchestrator.worker_selector import (
     ProviderSelectionDiagnostic,
     UnknownWorkerError,
     Worker,
-    WorkerSelectionRequest,
     WorkerSelector,
 )
 
@@ -599,11 +594,8 @@ class MVPManager:
         ``Worker.profile()`` default "because it's just a resume" (that
         would silently violate the no-downgrade invariant: see module
         docstring). When ``adaptive_execution_selector`` is configured,
-        this reruns the pre-flight from *current* persisted facts every
-        time — the Slice 16 fingerprint/cache naturally reuses the
-        existing recommendation when nothing relevant changed, and
-        naturally produces a fresh one when it did (new handoff/git SHA/
-        review findings) — never forced either way here.
+        the same local estimate supplies the minimum tier for profile
+        selection. WorkItem estimation launches no estimator execution.
 
         Returns ``(worker, model, reasoning_effort)``; ``model``/
         ``reasoning_effort`` are ``None`` when adaptive execution is not
@@ -621,12 +613,11 @@ class MVPManager:
                 estimation_request=estimation_request,
                 required_capabilities=work_item.required_capabilities,
                 excluded_worker_ids=excluded,
+                assessment=assess_work_item(work_item, is_rework=is_rework),
             )
             return selection.worker, selection.decision.model, selection.decision.reasoning_effort
         worker = await self._worker_selector.select(
-            WorkerSelectionRequest(
-                required_capabilities=work_item.required_capabilities, excluded_worker_ids=excluded,
-            )
+            prepare_work_item_selection(work_item, excluded_worker_ids=excluded, is_rework=is_rework)
         )
         return worker, None, None
 
@@ -637,12 +628,8 @@ class MVPManager:
 
         Includes the latest handoff/git SHA if one already exists (REWORK
         is driven by QA findings, attached to the next development
-        execution's own instructions — see ``_execute_work_item`` — never
-        a separate review-findings channel here). The Slice 16 fingerprint
-        decides on its own whether
-        an existing recommendation is still reusable — this method never
-        second-guesses that by forcing ``force_refresh``, whether called
-        fresh or from a resume path.
+        execution's own instructions. These identifiers and handoff facts
+        remain available to the adaptive selection contract.
         """
         latest_handoff = self._handoff_store.latest_for_work_item(work_item.work_item_id)
         git_sha = latest_handoff.git_sha_after if latest_handoff is not None else None
@@ -658,7 +645,7 @@ class MVPManager:
     # heavier GOVERNED_FULL pipeline this superseded) --------------------
     #
     # DEV A -> DEV B corrective review -> single QA phase -> merge -> tag.
-    # No complexity estimation, no isolated QA Test Authoring/promotion, no
+    # No separate estimator phase, no isolated QA Test Authoring/promotion, no
     # separate read-only Review, no separate Final QA phase.
 
     async def _run_development(
@@ -964,9 +951,7 @@ class MVPManager:
 
         try:
             dev_b_worker = await self._worker_selector.select(
-                WorkerSelectionRequest(
-                    required_capabilities=work_item.required_capabilities, author_worker_id=dev_worker.worker_id,
-                )
+                prepare_work_item_selection(work_item, author_worker_id=dev_worker.worker_id)
             )
         except NoEligibleWorkerError as exc:
             if self._wait_coordinator is not None:
@@ -1060,9 +1045,7 @@ class MVPManager:
 
         try:
             dev_b_worker = await self._worker_selector.select(
-                WorkerSelectionRequest(
-                    required_capabilities=work_item.required_capabilities, author_worker_id=handoff.worker_id,
-                )
+                prepare_work_item_selection(work_item, author_worker_id=handoff.worker_id)
             )
         except NoEligibleWorkerError as exc:
             return self._requeue_or_give_up(
@@ -1787,10 +1770,7 @@ class MVPManager:
         """DEV A already succeeded: only DEV B runs again, as a new
         execution by a worker independent from DEV A (never DEV A replayed)."""
         project = self._project_state_store.get_project(mvp.project_id)
-        request = WorkerSelectionRequest(
-            required_capabilities=work_item.required_capabilities,
-            author_worker_id=dev_a_handoff.worker_id,
-        )
+        request = prepare_work_item_selection(work_item, author_worker_id=dev_a_handoff.worker_id)
         try:
             dev_b_worker = await self._worker_selector.select(
                 replace(request, excluded_worker_ids=prefer_not) if prefer_not else request

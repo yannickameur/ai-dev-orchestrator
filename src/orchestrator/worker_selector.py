@@ -59,11 +59,15 @@ import asyncio
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import IntEnum
-from typing import Iterable, Sequence
+from typing import TYPE_CHECKING, Iterable, Sequence
 
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
 from orchestrator.providers.contracts import QuotaWindow
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND, normalize_model_name
+
+
+if TYPE_CHECKING:
+    from orchestrator.complexity_estimation import ComplexityAssessment
 
 
 def _require_non_empty_str(value: object, *, field_name: str) -> None:
@@ -338,6 +342,7 @@ class WorkerSelectionRequest:
     excluded_worker_ids: frozenset[str] = field(default_factory=frozenset)
     minimum_quality_tier: QualityTier | None = None
     require_installed_estimator_profile: bool = False
+    complexity_assessment: ComplexityAssessment | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(

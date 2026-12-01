@@ -207,6 +207,22 @@ synthétiques déterministes. Les statuts historiques WI-P21.1-04
 
 ## 8. Travaux futurs
 
+### WI-ROUTING-01 — Estimation locale de complexité
+
+Le flux standard transmet au sélecteur une estimation calculée à partir du
+titre, des critères, des dépendances, des capacités et du contexte de reprise.
+Les niveaux sont SIMPLE, MEDIUM, COMPLEX et UNKNOWN. Une indication de
+criticité peut surclasser un changement de faible étendue. L’analyse se limite
+à 32 critères, 32 capacités et 8 192 caractères. Elle utilise des règles
+explicites, sans lire le dépôt, appeler un fournisseur ou stocker une décision.
+
+Le flux adaptatif injecté utilise aussi cette estimation. Ses décisions
+existantes enregistrent une provenance locale et le seuil choisi.
+Le budget de contexte est indicatif. UNKNOWN porte un seuil conseillé CRITICAL
+et un budget inconnu. La sélection standard conserve le routage déployé.
+L’utilisation de ces données pour l’admission des workers relève de WI-ROUTING-02.
+La supervision de la PR #78 reste dans son cycle distinct.
+
 ### P14 — Observabilité de consommation (`APPROUVÉ`, version simplifiée livrée)
 
 Enregistrer par exécution, quand réellement disponible : projet/MVP/
