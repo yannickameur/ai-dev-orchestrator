@@ -16,8 +16,10 @@ workflow.
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -369,6 +371,7 @@ class TestWorkItemNominalFlow:
     def test_local_preference_runs_distinct_dev_executions_with_cloud_available(self, tmp_path: Path) -> None:
         from orchestrator.providers.adapter import ProviderAdapter
         from orchestrator.providers.contracts import ProviderAvailability, ProviderState
+        from orchestrator.providers.ollama_adapter import OllamaAdapter
         from orchestrator.quota_manager import QuotaManager, QuotaPolicy
         from orchestrator.worker_selector import WorkerSelectionPolicy, WorkerSelector
 
@@ -389,12 +392,23 @@ class TestWorkItemNominalFlow:
             _worker("alice", provider="anthropic", backend="claude_code", priority=100),
             _worker("victor", provider="openai", backend="codex", priority=90),
         ]
+        missing = _worker("missing_local", provider="ollama", backend="codex", priority=20)
+        workers.append(replace(missing, profiles=(replace(missing.profile(), model="absent:35b"),)))
+
+        async def get(url: str, timeout: float) -> tuple[int, bytes]:
+            models = [{"name": workers[0].profile().model}] if url.endswith("/api/tags") else []
+            return 200, json.dumps({"models": models}).encode()
+
         stack = _new_stack(
             tmp_path, workers=workers,
             dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None],
         )
         quota = QuotaManager(
-            {name: AvailableAdapter(name) for name in ("ollama", "anthropic", "openai")},
+            {
+                "ollama": OllamaAdapter(http_get=get, clock=lambda: UTC_NOW),
+                "anthropic": AvailableAdapter("anthropic"),
+                "openai": AvailableAdapter("openai"),
+            },
             QuotaPolicy(state_ttl=timedelta(hours=1)), clock=lambda: UTC_NOW,
         )
         stack["manager"]._worker_selector = WorkerSelector(
@@ -407,7 +421,9 @@ class TestWorkItemNominalFlow:
         assert [request.worker.worker_id for request in requests] == ["qwen_developer", "qwen_reviewer"]
         assert requests[0].execution_id != requests[1].execution_id
         assert len(stack["qa_engine"].requests) == 1
-        assert stack["git_store"].get("wi-1").status is GitWorkItemStatus.MERGED
+        delivery = stack["git_store"].get("wi-1")
+        assert delivery.status is GitWorkItemStatus.MERGED
+        assert delivery.merged_sha == stack["qa_engine"].requests[0].head_sha
 
     def test_external_qa_plan_without_keyword_support_still_runs(self, tmp_path: Path) -> None:
         class ExternalQA(DynamicQAEngine):
