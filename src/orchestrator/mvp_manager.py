@@ -110,15 +110,11 @@ a developer — the fresh-candidate path in `run_next_work_item`, the
 quota-wait resume (`_try_resume_due_wait`), and the execution-recovery
 resume (`_try_resume_recovery_required`) — shares one helper,
 `_select_dev_worker`, so a *resumed* attempt is held to exactly the same
-rules as a fresh one. When configured, each call runs a complexity
-pre-flight (`orchestrator.complexity_estimation`) from *current* persisted
-facts (latest handoff, git SHA — re-read every time, never cached in a
-`WaitRecord`/recovery handoff) and resolves a concrete
-`Worker`/`ExecutionProfile` (`orchestrator.adaptive_execution`) instead of
-a plain `WorkerSelector.select(...)` + `Worker.profile()` default. No
-caller in this codebase currently wires this capability (WorkItem Flow's
-own default is a plain `WorkerSelector.select()`), but the mechanism
-itself is orthogonal to workflow choice and stays available. No silent
+rules as a fresh one. Both use the local WorkItem estimate. The optional
+selector uses its recommended minimum tier to resolve a concrete
+`Worker`/`ExecutionProfile` (`orchestrator.adaptive_execution`). The
+standard runtime passes the assessment to `WorkerSelector` and uses
+the selected worker's default profile. Adaptive selection permits no silent
 downgrade below a recommended quality tier, no fallback to a default
 profile on any pre-flight/selection failure (those exceptions propagate
 unchanged).
