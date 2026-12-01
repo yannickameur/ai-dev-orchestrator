@@ -812,7 +812,7 @@ class MVPManager:
                 ))
                 on_event(EngineEvent(kind="run.interrupted", **common))
             raise
-        if self._git_governance_service is not None:
+        if self._git_governance_service is not None and not result.cleanup_unverified:
             self._git_governance_service.capture_head(
                 work_item.work_item_id, repository_path=project.workspace,
             )

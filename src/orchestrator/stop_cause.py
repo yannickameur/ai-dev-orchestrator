@@ -49,13 +49,16 @@ class StopCause(str, Enum):
     INCONSISTENT_EVENTS = "inconsistent_events"
     #: An attributed, valid ``work.failed``: a genuine business failure.
     EXPLICIT_FAILURE = "explicit_failure"
+    LOCAL_CLEANUP_UNVERIFIED = "local_cleanup_unverified"
 
     @property
     def recoverable(self) -> bool:
-        return self is not StopCause.EXPLICIT_FAILURE
+        return self not in (StopCause.EXPLICIT_FAILURE, StopCause.LOCAL_CLEANUP_UNVERIFIED)
 
 
 def classify_stop(result: ExecutionResult) -> StopCause:
+    if result.cleanup_unverified:
+        return StopCause.LOCAL_CLEANUP_UNVERIFIED
     if result.record.status is ExecutionStatus.INTERRUPTED:
         if result.interruption_reason == "inactivity":
             return StopCause.INACTIVITY

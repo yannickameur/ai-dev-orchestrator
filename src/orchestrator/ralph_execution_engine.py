@@ -511,6 +511,7 @@ class ExecutionResult:
     #: run) or ``conflicting_terminal_events``; ``None`` when attributable.
     event_anomaly: str | None = None
     interruption_reason: str | None = None
+    cleanup_unverified: bool = False
 
 
 def parse_ralph_events(lines: Sequence[str]) -> list[RalphEvent]:
@@ -1327,8 +1328,11 @@ class RalphExecutionEngine:
                         stderr=str(exc), last_output=str(exc), last_output_stream="stderr",
                     )
                 except LocalCleanupError as exc:
-                    self._execution_store.mark_failed(request.execution_id, finished_at=self._clock())
-                    raise RalphLaunchError(str(exc)) from exc
+                    updated = self._execution_store.mark_failed(request.execution_id, finished_at=self._clock())
+                    return ExecutionResult(
+                        record=updated, cleanup_unverified=True, stderr=str(exc),
+                        last_output=str(exc), last_output_stream="stderr",
+                    )
                 except RalphTimeoutError as exc:
                     if public_filter is not None:
                         public_filter.finish()

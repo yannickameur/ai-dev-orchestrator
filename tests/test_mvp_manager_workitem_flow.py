@@ -460,6 +460,26 @@ class TestWorkItemNominalFlow:
         assert delivery.status is GitWorkItemStatus.MERGED
         assert delivery.merged_sha == stack["qa_engine"].requests[0].head_sha
 
+    def test_unverified_local_cleanup_stops_workitem_without_review_or_qa(self, tmp_path: Path, monkeypatch) -> None:
+        stack = _new_stack(tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")])
+        scripted = stack["engine"].execute
+
+        async def cleanup_failed(request):
+            result = await scripted(request)
+            return replace(
+                result, record=replace(result.record, status=ExecutionStatus.FAILED),
+                events=(), cleanup_unverified=True, last_output="inference unit still contains processes",
+            )
+
+        monkeypatch.setattr(stack["engine"], "execute", cleanup_failed)
+        manager = stack["manager"]
+        result = asyncio.run(manager.run_next_work_item("mvp-1"))
+        assert result.work_item.status is WorkItemStatus.FAILED
+        assert asyncio.run(manager.run_next_work_item("mvp-1")) is None
+        assert len(stack["engine"].requests) == 1
+        assert not stack["qa_engine"].requests
+        assert stack["git_store"].get("wi-1").status is not GitWorkItemStatus.MERGED
+
     def test_external_qa_plan_without_keyword_support_still_runs(self, tmp_path: Path) -> None:
         class ExternalQA(DynamicQAEngine):
             def build_plan(self, request, *, phase):
