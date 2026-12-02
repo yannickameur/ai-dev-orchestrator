@@ -249,6 +249,13 @@ Les autres responsabilités locales attendent leur recette.
   Le timeout avec descendant détaché et le repli cloud ont été vérifiés.
   L’installation stable reste en service. La PR #78 reste dans son cycle distinct.
 
+### Next
+
+- Valider le déploiement sur Jarvis de la paire moteur v0.2.5 et AIDO Code v0.2.5.
+- Après validation, activer progressivement Qwen 3.5 4B pour LOCAL_DEV court,
+  avec DEV B cloud tant que REVIEW local n'est pas qualifié.
+- Garder Gemma 26B GPU candidat. La PR #78 reste dans son cycle distinct.
+
 ### P14 — Observabilité de consommation (`APPROUVÉ`, version simplifiée livrée)
 
 Enregistrer par exécution, quand réellement disponible : projet/MVP/
@@ -303,6 +310,13 @@ explicite de l'utilisateur.
 
 ## 9. Jalon actif et preuves
 
+- [Moteur v0.2.5](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.5)
+  publié sur `5f77880970898e7f282217b67839e0a5186a7528` pour WI-ROUTING-01/02.
+  [CI Python 3.14](https://github.com/yannickameur/ai-dev-orchestrator/actions/runs/46826653035), wheel et sdist vérifiées par SHA256 après téléchargement.
+  Recette CLI avec AIDO Code v0.2.5 sous Python 3.14.4.
+  La recette réelle Ralph/Codex/Qwen sur le même arbre a validé LOCAL_DEV
+  court supervisé (commit jetable `0d1873b4`). Le cycle réel avec DEV B
+  cloud et merge gouverné reste à qualifier.
 - P2 est livré dans [v0.2.2](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.2). Le [jalon P2 archivé](#archived-milestone-p2) conserve ses critères. La [recette BMAX](docs/P2_ACCEPTANCE.json) conserve les SHA et résultats de QA et de merge.
 - [La PR #73](https://github.com/yannickameur/ai-dev-orchestrator/pull/73) a livré le contrat Ralph 2.12 et la supervision calibrée à 360 secondes sur `fbdfa67`. Les [contrats d'exécution](docs/ENGINE_EVENTS.md) décrivent les preuves retenues.
 - WI-R212-02 reste historiquement bloqué après les modifications non commitées sur `614e70c`. Les PR [#69](https://github.com/yannickameur/ai-dev-orchestrator/pull/69) et [#71](https://github.com/yannickameur/ai-dev-orchestrator/pull/71) conservent les essais précédents, dont les trois arrêts à 120 secondes.
