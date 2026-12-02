@@ -249,11 +249,23 @@ Les autres responsabilités locales attendent leur recette.
   Le timeout avec descendant détaché et le repli cloud ont été vérifiés.
   L’installation stable reste en service. La PR #78 reste dans son cycle distinct.
 
+### Validation sur Jarvis
+
+- Paire active validée via les deux lanceurs : moteur v0.2.5, AIDO Code
+  v0.2.5, Python 3.14.4. Import, `pip check`, `validate`, `status`, sonde et
+  les deux modes `-p status` passent. La wheel publiée a été vérifiée par SHA256.
+- Pilote `WI-PILOT-01` PASS sur dépôt jetable : base `6ed213db33ede9dc9a4c55e1e70b76e260cd4747`,
+  classe SIMPLE, Qwen 3.5 4B supervisé en DEV A et Victor (OpenAI/Codex)
+  distinct en DEV B. QA déterministe PASS sur `fe28078b1ddead12c2640b1a8f8be8e76fcb0159`,
+  également SHA intégré et cible de `feature/WI-PILOT-01/done`. État COMPLETED.
+- Preuves opérateur Jarvis : `_recovery/aido-engine-v0.2.5.1I5h5Y/` (recette CLI,
+  journaux du pilote, QA liée au SHA et nettoyage du cgroup).
+
 ### Next
 
-- Valider le déploiement sur Jarvis de la paire moteur v0.2.5 et AIDO Code v0.2.5.
-- Après validation, activer progressivement Qwen 3.5 4B pour LOCAL_DEV court,
-  avec DEV B cloud tant que REVIEW local n'est pas qualifié.
+- Proposer un premier correctif de libellé ou de documentation dans AIDO Code,
+  sur branche isolée, avec une QA ciblée. Étendre progressivement Qwen 3.5 4B
+  au seul LOCAL_DEV court éprouvé, avec DEV B cloud.
 - Garder Gemma 26B GPU candidat. La PR #78 reste dans son cycle distinct.
 
 ### P14 — Observabilité de consommation (`APPROUVÉ`, version simplifiée livrée)
