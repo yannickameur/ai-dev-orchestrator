@@ -16,8 +16,10 @@ workflow.
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,7 +39,7 @@ from orchestrator.git_governance import (
 )
 from orchestrator.handoff import HandoffStore
 from orchestrator.internal_qa_engine import InternalQAEngine
-from orchestrator.mvp_manager import MVPManager
+from orchestrator.mvp_manager import MVPManager, MVPManagerError, _build_dev_instructions, _build_dev_b_instructions
 from orchestrator.project_state import MVPStatus, ProjectStateStore, WorkItemStatus
 from orchestrator.qa import (
     VALIDATION_ENVIRONMENT_CHANGED,
@@ -337,11 +339,13 @@ def _manager(
 def _new_stack(
     tmp_path: Path, *, workers: list[Worker], dev_actions=None, qa_script=None, qa_policy=None,
     wait_store=None, unavailable_provider: str | None = None, git_policy: GitGovernancePolicy | None = None,
-    qa_engine=None, execution_store=None,
+    qa_engine=None, execution_store=None, work_item_options=None,
 ):
     repo = _git_repo(tmp_path)
     project_store, handoff_store = _stores(tmp_path, repo)
-    project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A")
+    project_store.create_work_item(
+        work_item_id="wi-1", mvp_id="mvp-1", **(work_item_options or {"title": "A"}),
+    )
     git_service, git_store = _git_service(tmp_path, policy=git_policy)
     qa_run_store = QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW)
     engine = WorkItemFlowFakeEngine(dev_actions=dev_actions)
@@ -366,11 +370,96 @@ def _new_stack(
 
 
 class TestWorkItemNominalFlow:
-    def test_local_preference_runs_distinct_dev_executions_with_cloud_available(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("scope,extra", [("backend", ()), ("frontend", ("ux", "ui"))])
+    def test_scoped_guides_use_governed_base_for_each_role(self, tmp_path: Path, scope: str, extra: tuple[str, ...]) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            work_item_options={"title": "A", "instruction_scope": scope},
+            dev_actions=[_commit_action("resources/roles/dev/AGENTS.md", "changed after base\n", "change guide"), None],
+        )
+        repo = stack["repo"]
+        paths = ("AGENTS.md", "resources/roles/dev/AGENTS.md", "resources/roles/review/AGENTS.md") + tuple(
+            f"resources/roles/{role}/AGENTS.md" for role in extra
+        )
+        for path in paths:
+            file = repo / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(f"base guide {path}\n")
+        _run_git(repo, "add", "AGENTS.md", "resources")
+        _run_git(repo, "commit", "-m", "guides")
+
+        result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+
+        assert result.work_item.status is WorkItemStatus.COMPLETED
+        first, second = (request.instructions for request in stack["engine"].requests)
+        assert "base guide AGENTS.md" in first and "base guide AGENTS.md" in second
+        assert "base guide resources/roles/dev/AGENTS.md" in first
+        assert "base guide resources/roles/review/AGENTS.md" in second
+        assert "changed after base" not in second
+        for role in extra:
+            assert f"base guide resources/roles/{role}/AGENTS.md" in first
+            assert f"base guide resources/roles/{role}/AGENTS.md" in second
+
+    def test_missing_scoped_guide_stops_before_worker_launch(self, tmp_path: Path) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            work_item_options={"title": "A", "instruction_scope": "backend"},
+        )
+        with pytest.raises(MVPManagerError, match="AGENTS.md.*governed base"):
+            asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        assert not stack["engine"].requests
+        assert stack["project_store"].get_work_item("wi-1").status is WorkItemStatus.READY
+
+    def test_missing_review_guide_stops_before_dev_a(self, tmp_path: Path) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            work_item_options={"title": "A", "instruction_scope": "backend"},
+        )
+        repo = stack["repo"]
+        for path in ("AGENTS.md", "resources/roles/dev/AGENTS.md"):
+            file = repo / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("guide\n")
+        _run_git(repo, "add", "AGENTS.md", "resources")
+        _run_git(repo, "commit", "-m", "partial guides")
+        with pytest.raises(MVPManagerError, match="resources/roles/review/AGENTS.md"):
+            asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        assert not stack["engine"].requests
+        assert stack["project_store"].get_work_item("wi-1").status is WorkItemStatus.READY
+
+    def test_unreadable_scoped_guide_stops_before_worker_launch(self, tmp_path: Path) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            work_item_options={"title": "A", "instruction_scope": "backend"},
+        )
+        repo = stack["repo"]
+        (repo / "AGENTS.md").write_bytes(b"\xff")
+        _run_git(repo, "add", "AGENTS.md")
+        _run_git(repo, "commit", "-m", "bad guide")
+        with pytest.raises(MVPManagerError, match="AGENTS.md.*governed base"):
+            asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        assert not stack["engine"].requests
+
+    def test_unscoped_prompts_remain_exactly_historical(self, tmp_path: Path) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "feature"), None],
+        )
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        item = stack["project_store"].get_work_item("wi-1")
+        first, second = (request.instructions for request in stack["engine"].requests)
+        assert first == _build_dev_instructions(item, resume_context=None)
+        assert second == _build_dev_b_instructions(item, dev_a_worker_id="alice")
+
+    @pytest.mark.parametrize("review_has_memory", [True, False])
+    def test_local_preference_runs_distinct_dev_executions_with_cloud_available(
+        self, tmp_path: Path, review_has_memory: bool,
+    ) -> None:
         from orchestrator.providers.adapter import ProviderAdapter
         from orchestrator.providers.contracts import ProviderAvailability, ProviderState
+        from orchestrator.providers.ollama_adapter import OllamaAdapter
         from orchestrator.quota_manager import QuotaManager, QuotaPolicy
-        from orchestrator.worker_selector import WorkerSelectionPolicy, WorkerSelector
+        from orchestrator.worker_selector import LocalQualification, WorkerResponsibility, WorkerSelectionPolicy, WorkerSelector
 
         class AvailableAdapter(ProviderAdapter):
             def __init__(self, provider: str) -> None:
@@ -389,25 +478,88 @@ class TestWorkItemNominalFlow:
             _worker("alice", provider="anthropic", backend="claude_code", priority=100),
             _worker("victor", provider="openai", backend="codex", priority=90),
         ]
+        missing = _worker("missing_local", provider="ollama", backend="codex", priority=20)
+        workers.append(replace(missing, profiles=(replace(missing.profile(), model="absent:35b"),)))
+
+        digest = "a" * 64
+        for index, role in enumerate((WorkerResponsibility.DEV, WorkerResponsibility.REVIEW)):
+            worker = workers[index]
+            qualification = LocalQualification("test", digest, "fixture", frozenset({role}), frozenset(),
+                                               frozenset(), 8192, 1024, 90)
+            workers[index] = replace(worker, profiles=(replace(worker.profile(), local_qualification=qualification),))
+        observed = []
+
+        async def get(url: str, timeout: float) -> tuple[int, bytes]:
+            if url.endswith("/telemetry"):
+                observed.append(url)
+                sample = dict(
+                    ollama_url="http://localhost:11434", runtime_id="fixture", observed_at=UTC_NOW.isoformat(),
+                    admission_enforced=True, isolated=True, cleanup_enforced=True,
+                    context_window=8192, available_bytes=4096 if len(observed) == 1 or review_has_memory else 512,
+                    cgroup_max_bytes=4096,
+                    cgroup_current_bytes=0, ancestor_headroom_bytes=None, timeout_seconds=90,
+                )
+                return 200, json.dumps(sample).encode()
+            models = [{"name": workers[0].profile().model, "digest": digest}] if url.endswith("/api/tags") else []
+            return 200, json.dumps({"models": models}).encode()
+
         stack = _new_stack(
             tmp_path, workers=workers,
             dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None],
+            work_item_options={"title": "Fix label", "acceptance_criteria": ("Show label",)},
         )
         quota = QuotaManager(
-            {name: AvailableAdapter(name) for name in ("ollama", "anthropic", "openai")},
+            {
+                "ollama": OllamaAdapter(http_get=get, clock=lambda: UTC_NOW, telemetry_url="http://localhost/telemetry"),
+                "anthropic": AvailableAdapter("anthropic"),
+                "openai": AvailableAdapter("openai"),
+            },
             QuotaPolicy(state_ttl=timedelta(hours=1)), clock=lambda: UTC_NOW,
         )
+        class FixtureSupervisor:
+            def permits(self, profile):
+                return len(observed) == 1 or review_has_memory
+
         stack["manager"]._worker_selector = WorkerSelector(
-            workers, quota, WorkerSelectionPolicy(preferred_provider="ollama"),
+            workers, quota, WorkerSelectionPolicy(preferred_provider="ollama"), clock=lambda: UTC_NOW,
+            local_supervisor=FixtureSupervisor(),
         )
 
         result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
         requests = stack["engine"].requests
         assert result.work_item.status is WorkItemStatus.COMPLETED
-        assert [request.worker.worker_id for request in requests] == ["qwen_developer", "qwen_reviewer"]
+        assert [request.worker.worker_id for request in requests] == [
+            "qwen_developer", "qwen_reviewer" if review_has_memory else "alice",
+        ]
         assert requests[0].execution_id != requests[1].execution_id
+        assert len(observed) == 2
+        assert requests[0].timeout_seconds == 90
+        if review_has_memory:
+            assert requests[1].timeout_seconds == 90
         assert len(stack["qa_engine"].requests) == 1
-        assert stack["git_store"].get("wi-1").status is GitWorkItemStatus.MERGED
+        delivery = stack["git_store"].get("wi-1")
+        assert delivery.status is GitWorkItemStatus.MERGED
+        assert delivery.merged_sha == stack["qa_engine"].requests[0].head_sha
+
+    def test_unverified_local_cleanup_stops_workitem_without_review_or_qa(self, tmp_path: Path, monkeypatch) -> None:
+        stack = _new_stack(tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")])
+        scripted = stack["engine"].execute
+
+        async def cleanup_failed(request):
+            result = await scripted(request)
+            return replace(
+                result, record=replace(result.record, status=ExecutionStatus.FAILED),
+                events=(), cleanup_unverified=True, last_output="inference unit still contains processes",
+            )
+
+        monkeypatch.setattr(stack["engine"], "execute", cleanup_failed)
+        manager = stack["manager"]
+        result = asyncio.run(manager.run_next_work_item("mvp-1"))
+        assert result.work_item.status is WorkItemStatus.FAILED
+        assert asyncio.run(manager.run_next_work_item("mvp-1")) is None
+        assert len(stack["engine"].requests) == 1
+        assert not stack["qa_engine"].requests
+        assert stack["git_store"].get("wi-1").status is not GitWorkItemStatus.MERGED
 
     def test_external_qa_plan_without_keyword_support_still_runs(self, tmp_path: Path) -> None:
         class ExternalQA(DynamicQAEngine):
@@ -951,6 +1103,47 @@ class TestWorkItemQAIntegrityGuards:
 
 
 class TestWorkItemDevBQuotaWait:
+    def test_scoped_review_guide_failure_keeps_wait_resumable(self, tmp_path: Path, monkeypatch) -> None:
+        alice, victor = _worker("alice"), _worker("victor", provider="openai", backend="codex")
+        repo = _git_repo(tmp_path)
+        project_store, handoff_store = _stores(tmp_path, repo)
+        project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A", instruction_scope="backend")
+        for path in ("AGENTS.md", "resources/roles/dev/AGENTS.md", "resources/roles/review/AGENTS.md"):
+            guide = repo / path
+            guide.parent.mkdir(parents=True, exist_ok=True)
+            guide.write_text(f"base guide {path}\n")
+        _run_git(repo, "add", "AGENTS.md", "resources")
+        _run_git(repo, "commit", "-m", "guides")
+        git_service, _ = _git_service(tmp_path)
+        clock_box = {"now": UTC_NOW}
+        reset_at = UTC_NOW + timedelta(hours=2)
+        quota_error = NoEligibleWorkerError(
+            WorkerSelectionRequest(required_capabilities=frozenset({"developer"}), author_worker_id="alice"),
+            diagnostics=(ProviderSelectionDiagnostic(
+                provider="openai", available=False, reason="quota_exhausted", reset_at=(reset_at,),
+            ),),
+        )
+        engine = WorkItemFlowFakeEngine(dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None])
+        manager = MVPManager(
+            project_store, handoff_store, ScriptedWorkerSelector([alice, quota_error, victor]), engine,
+            git_governance_service=git_service, qa_engine=DynamicQAEngine(),
+            qa_policy=QAPolicy(required_invariant_ids=("workitem-qa-check",)),
+            qa_run_store=QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW),
+            wait_store=WaitStore(tmp_path / "wait.sqlite3", clock=lambda: clock_box["now"]),
+            clock=lambda: clock_box["now"], id_factory=_counting_id_factory(),
+        )
+        first = asyncio.run(manager.run_next_work_item("mvp-1"))
+        assert first.work_item.status is WorkItemStatus.WAITING
+        clock_box["now"] = reset_at + timedelta(minutes=1)
+        original_read = git_service.read_file_at
+        monkeypatch.setattr(git_service, "read_file_at", lambda *args, **kwargs: (
+            None if kwargs["path"] == "resources/roles/review/AGENTS.md" else original_read(*args, **kwargs)
+        ))
+        with pytest.raises(MVPManagerError, match="resources/roles/review/AGENTS.md"):
+            asyncio.run(manager.run_next_work_item("mvp-1"))
+        assert project_store.get_work_item("wi-1").status is WorkItemStatus.WAITING
+        assert len(engine.requests) == 1
+
     def test_no_eligible_dev_b_waits_then_resumes_on_reset(self, tmp_path: Path) -> None:
         alice, victor = _worker("alice"), _worker("victor", provider="openai", backend="codex")
         repo = _git_repo(tmp_path)
@@ -987,6 +1180,10 @@ class TestWorkItemDevBQuotaWait:
         second = asyncio.run(manager.run_next_work_item("mvp-1"))
 
         assert second.work_item.status is WorkItemStatus.COMPLETED
+        assert [request.author_worker_id for request in selector.requests] == [None, "alice", "alice"]
+        assessment = selector.requests[0].complexity_assessment
+        assert assessment is not None
+        assert all(request.complexity_assessment == assessment for request in selector.requests)
         dev_requests = [r for r in engine.requests if r.role == "developer"]
         assert dev_requests[0].worker.worker_id == "alice"
         assert dev_requests[1].worker.worker_id == "victor"
@@ -1347,6 +1544,7 @@ class TestOnEventFineGrainedEvents:
 
         stack = _new_stack(
             tmp_path, workers=[alice, victor],
+            work_item_options={"title": "A", "instruction_scope": "frontend"},
             dev_actions=[
                 _commit_action("feature.py", "x = 1\n", "DEV A"),
                 None,  # DEV B: no change
@@ -1354,6 +1552,13 @@ class TestOnEventFineGrainedEvents:
             ],
             qa_script=[_fail_for],  # first QA fails; the fake defaults to PASS afterwards
         )
+        for role in (None, "dev", "review", "ux", "ui"):
+            path = "AGENTS.md" if role is None else f"resources/roles/{role}/AGENTS.md"
+            guide = stack["repo"] / path
+            guide.parent.mkdir(parents=True, exist_ok=True)
+            guide.write_text(f"guide {role}\n")
+        _run_git(stack["repo"], "add", "AGENTS.md", "resources")
+        _run_git(stack["repo"], "commit", "-m", "guides")
         manager = stack["manager"]
 
         seen_first: list[EngineEvent] = []
@@ -1383,6 +1588,9 @@ class TestOnEventFineGrainedEvents:
         # Rework has no author exclusion (unlike DEV B) -> same selection
         # rule as DEV A, never guessed/hardcoded here.
         assert all(e.worker_id == "alice" for e in dev_fix_events)
+        fix_prompt = stack["engine"].requests[2].instructions
+        assert "guide dev" in fix_prompt and "guide ux" in fix_prompt and "guide ui" in fix_prompt
+        assert "guide review" not in fix_prompt
 
     def test_on_event_none_is_unaffected(self, tmp_path: Path) -> None:
         """Byte-for-byte pre-P18 behavior when on_event is omitted."""

@@ -344,11 +344,12 @@ class ProjectRuntime:
                     existing.title != wi_config.title
                     or existing.required_capabilities != frozenset(wi_config.required_capabilities)
                     or existing.dependencies != frozenset(wi_config.dependencies)
+                    or existing.instruction_scope != wi_config.instruction_scope
                 ):
                     raise ConfigRuntimeConflictError(
                         f"persisted WorkItem {wi_config.id!r} no longer matches "
                         "aido.yaml's definition of it (title/required_capabilities/"
-                        "dependencies changed) — refusing to silently redefine a "
+                        "dependencies/instruction_scope changed) — refusing to silently redefine a "
                         "persisted WorkItem. A future roadmap/application mechanism "
                         "may govern config evolution; for now, edit this WorkItem's "
                         "id instead, or resolve the conflict manually."
@@ -358,6 +359,7 @@ class ProjectRuntime:
                 work_item_id=wi_config.id, mvp_id=cfg.mvp.id, title=wi_config.title,
                 required_capabilities=wi_config.required_capabilities,
                 dependencies=wi_config.dependencies, acceptance_criteria=wi_config.acceptance_criteria,
+                instruction_scope=wi_config.instruction_scope,
             )
 
         self.project_store.refresh_readiness(cfg.mvp.id)
