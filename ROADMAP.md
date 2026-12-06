@@ -345,6 +345,48 @@ Status: APPROVED
 
 ### ID
 
+kiro-credit-pacing
+
+### Objective
+
+Use Kiro's verified remaining monthly credits and reset deadline in the existing AIDO routing policy. This milestone follows WI-KIRO-02 and precedes frontend and release qualification.
+
+### Acceptance criteria
+
+- Prefer predictable daily consumption and preserve a safe fallback when Kiro lacks enough verified credit, its daily allowance is exhausted, or plan information is unavailable. The full monthly quota stays authoritative.
+
+### WorkItems
+
+#### WI-KIRO-05 — Pace Kiro's monthly credits before reset
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Extend the existing normalized usage/routing contracts with a Kiro monthly-credit view, carrying a verified remaining balance and provider reset. Use a trusted account-bound snapshot of the native usage display if no stable read-only machine interface is available, with an observation time and an explicit expiry. Do not send /usage as a headless model prompt. If the account changes or the source cannot be verified, treat the pacing inputs as unknown. Using the existing injected clock, derive days left and the initial daily allowance as remaining credits divided by remaining calendar days, at least one while the current window is active. For 6 Dec 2026 to 1 Jan 2027 the day difference is 26. Document calendar boundary and handling of partial days. Subtract observed daily Kiro consumption and any existing admission reservation from the day's remaining allowance. Recalculate on a new day or provider window. Avoid resetting a day's spending based on stale or repeated observations.
+- Preserve the existing WorkerSelector and eligibility flow. Keep Qwen3 Coder Next as Kiro's default and reserve the 1.30-credit-multiplier Sonnet profile for complex items under the existing complexity classification and a verified budget. Other models remain subject to normal qualification, overriding and quota. A multiplier is a relative weighting, never a concrete credit quote, token price or EUR amount. Reuse observable cost estimates/history where available, and state explicitly when estimates or balances are unknown. Refuse or use an explicitly configured conservative credit bound where supported, with zero paid overage. Exhaustion stays unavailable until a genuine refresh shows a valid allocation, even if the date has passed.
+- Preserve the provider-observed `rate_multiplier` per model in the normalized catalogue, with the configured catalogue as metadata fallback. Expose days remaining, daily credit allowance/remaining or unknown, and the reason a candidate was deferred through the existing diagnostics. Keep Codex's five-hour/weekly windows and the other providers unchanged. Use offline time fixtures and test calendar boundaries, late refresh, zero, unknown, stale data, usage accumulation, complex gating, fallback and restart behavior. Do not query Kiro live, install anything, edit runtime state, run nested AIDO or push.
+
+### QA
+
+#### QA-KIRO-PACING — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+### Out of scope
+
+- A second selector or budget service, changing other providers' renewal logic, paid credits, paid fallback and production deployment by workers.
+
+## Archived milestone Kiro engine
+
+Status: APPROVED
+
+### ID
+
 kiro-engine
 
 ### Objective
