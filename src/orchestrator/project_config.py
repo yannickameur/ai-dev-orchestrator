@@ -86,7 +86,7 @@ _TOP_LEVEL_KEYS = frozenset({
 })
 _PROJECT_KEYS = frozenset({"id", "name", "workspace", "state_dir"})
 _WORKERS_KEYS = frozenset({"registry"})
-_EXECUTION_KEYS = frozenset({"permission_mode"})
+_EXECUTION_KEYS = frozenset({"permission_mode", "kiro_cli", "kiro_trust_all_tools"})
 _GIT_KEYS = frozenset({"base_branch"})
 _MVP_KEYS = frozenset({"id", "objective", "acceptance_criteria"})
 _WORK_ITEM_KEYS = frozenset({"id", "title", "required_capabilities", "dependencies", "acceptance_criteria"})
@@ -259,10 +259,13 @@ def _is_inside_git_work_tree(path: Path) -> bool:
 class ExecutionConfig:
     """Project-controlled worker execution permission policy (P12)."""
 
-    __slots__ = ("permission_mode",)
+    __slots__ = ("permission_mode", "kiro_cli", "kiro_trust_all_tools")
 
-    def __init__(self, *, permission_mode: ExecutionPermissionMode) -> None:
+    def __init__(self, *, permission_mode: ExecutionPermissionMode,
+                 kiro_cli: str = "kiro-cli", kiro_trust_all_tools: bool = False) -> None:
         self.permission_mode = permission_mode
+        self.kiro_cli = kiro_cli
+        self.kiro_trust_all_tools = kiro_trust_all_tools
 
 
 class GitConfig:
@@ -489,7 +492,16 @@ class ProjectConfig:
         permission_mode = _parse_permission_mode(
             execution_data.get("permission_mode"), context="execution.permission_mode"
         )
-        execution = ExecutionConfig(permission_mode=permission_mode)
+        kiro_cli = execution_data.get("kiro_cli", "kiro-cli")
+        if not isinstance(kiro_cli, str) or not kiro_cli.strip() or any(ord(char) < 32 for char in kiro_cli):
+            raise InvalidProjectConfigError("execution.kiro_cli must be a non-empty executable name or path")
+        kiro_trust = execution_data.get("kiro_trust_all_tools", False)
+        if not isinstance(kiro_trust, bool):
+            raise InvalidProjectConfigError("execution.kiro_trust_all_tools must be a bool")
+        execution = ExecutionConfig(
+            permission_mode=permission_mode, kiro_cli=kiro_cli,
+            kiro_trust_all_tools=kiro_trust,
+        )
 
         git_data = top.get("git", {})
         git_data = _require_mapping(git_data, context="git")

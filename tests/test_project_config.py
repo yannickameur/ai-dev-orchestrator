@@ -97,6 +97,8 @@ class TestValidConfigs:
         assert config.project.name == "Demo Project"
         assert config.project.workspace == (tmp_path / "proj").resolve()
         assert config.execution.permission_mode is ExecutionPermissionMode.STANDARD
+        assert config.execution.kiro_cli == "kiro-cli"
+        assert config.execution.kiro_trust_all_tools is False
         assert config.git.base_branch == "main"
         assert config.mvp.id == "mvp-1"
         assert len(config.work_items) == 1
@@ -226,6 +228,19 @@ class TestValidConfigs:
 
 
 class TestInvalidConfigs:
+    @pytest.mark.parametrize("field,value", [
+        ("kiro_cli", "''"), ("kiro_cli", "[]"),
+        ("kiro_cli", '"bad\\npath"'),
+        ("kiro_trust_all_tools", "'true'"), ("kiro_trust_all_tools", "1"),
+    ])
+    def test_invalid_kiro_settings_fail(self, tmp_path: Path, field: str, value: str) -> None:
+        path = _minimal_project(tmp_path)
+        path.write_text(path.read_text().replace(
+            "permission_mode: standard", f"permission_mode: standard\n      {field}: {value}",
+        ))
+        with pytest.raises(InvalidProjectConfigError, match=field):
+            ProjectConfig.load(path)
+
     def test_unsupported_schema_version_fails(self, tmp_path: Path) -> None:
         _init_git_repo(tmp_path / "proj")
         _write(tmp_path / "workers.yaml", VALID_REGISTRY)

@@ -127,6 +127,7 @@ _RALPH_BACKEND_TYPE: dict[str, str] = {
     "claude_code": "claude",
     "vibe": "custom",
     "gravity": "custom",
+    "kiro": "custom",
 }
 
 # Backends that must run via Ralph's solo/no-hats "custom" mechanism
@@ -136,10 +137,11 @@ _RALPH_BACKEND_TYPE: dict[str, str] = {
 # invocation — never a second execution engine, never business-event
 # logic of its own (Ralph's existing `.ralph/events-*.jsonl` reading is
 # unchanged and unaware of this distinction).
-_SOLO_MODE_BACKENDS: frozenset[str] = frozenset({"vibe", "gravity"})
+_SOLO_MODE_BACKENDS: frozenset[str] = frozenset({"vibe", "gravity", "kiro"})
 _BACKEND_COMMANDS: dict[str, Path] = {
     "vibe": Path(__file__).resolve().parent / "vibe_ralph_bridge.py",
     "gravity": Path(__file__).resolve().parent / "gravity_ralph_bridge.py",
+    "kiro": Path(__file__).resolve().parent / "kiro_ralph_bridge.py",
 }
 
 
@@ -376,6 +378,13 @@ def _build_backend_args(
             # backend runs through Ralph's solo "custom" mechanism as a
             # bridge script, never `agy` directly (see
             # `_SOLO_MODE_BACKENDS`).
+            args += ["--permission-mode", permission_mode.value]
+        return args
+    if backend == "kiro":
+        if reasoning_effort:
+            raise UnsupportedProfileOptionError(backend, "reasoning_effort", reasoning_effort)
+        args = ["--model", model]
+        if permission_mode is not None:
             args += ["--permission-mode", permission_mode.value]
         return args
     raise UnsupportedBackendError(backend)
@@ -821,6 +830,7 @@ def _render_hats_config(
 
 def _write_runtime_config(
     runtime_dir: Path, request: ExecutionRequest, permission_mode: ExecutionPermissionMode | None,
+    *, kiro_cli: str = "kiro-cli", kiro_trust_all_tools: bool = False,
 ) -> tuple[Path, Path | None, Path]:
     backend = request.worker.backend
     if request.worker.provider == "ollama" and backend != OLLAMA_BACKEND:
@@ -835,6 +845,10 @@ def _write_runtime_config(
         # Installed wheels need not preserve script execute bits. Use the
         # embedding application's Python, preserving its virtual environment.
         backend_args = [str(_BACKEND_COMMANDS[backend]), *backend_args]
+        if backend == "kiro":
+            backend_args = [backend_args[0], "--cli", kiro_cli, *backend_args[1:]]
+            if kiro_trust_all_tools and permission_mode is ExecutionPermissionMode.UNRESTRICTED:
+                backend_args.insert(1, "--trust-all-tools")
 
     prompt_path = runtime_dir / "PROMPT.md"
     prompt_path.write_text(request.instructions)
@@ -1194,6 +1208,8 @@ class RalphExecutionEngine:
         permission_mode: ExecutionPermissionMode | None = None,
         output_observer: OutputObserver | None = None,
         local_supervisor: LocalInferenceSupervisor | None = None,
+        kiro_cli: str = "kiro-cli",
+        kiro_trust_all_tools: bool = False,
     ) -> None:
         # Optional progressive observation (P21-01): `(stream, text)`
         # per output line while the worker runs. Absent = old behavior.
@@ -1204,6 +1220,12 @@ class RalphExecutionEngine:
         self._run_subprocess = subprocess_runner or _default_subprocess_runner
         self._permission_mode = permission_mode
         self._local_supervisor = local_supervisor
+        if (not isinstance(kiro_cli, str) or not kiro_cli.strip()
+                or any(ord(char) < 32 for char in kiro_cli)
+                or not isinstance(kiro_trust_all_tools, bool)):
+            raise ValueError("invalid Kiro CLI configuration")
+        self._kiro_cli = kiro_cli
+        self._kiro_trust_all_tools = kiro_trust_all_tools
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
         """Runs one Worker via Ralph. ``request.worker``'s Git identity
@@ -1415,6 +1437,10 @@ class RalphExecutionEngine:
             stale=stale_events,
         )
 
+        if request.worker.backend == "kiro" and (
+            exit_code != 0 or "kiro.acp: success" not in stdout.decode("utf-8", errors="replace").splitlines()
+        ):
+            verdict = False
         if verdict is True:
             updated = self._execution_store.mark_succeeded(
                 request.execution_id, exit_code=exit_code, git_sha_after=git_sha_after,
@@ -1452,7 +1478,8 @@ class RalphExecutionEngine:
 
     def _build_ralph_args(self, runtime_dir: Path, request: ExecutionRequest) -> list[str]:
         config_path, hats_path, prompt_path = _write_runtime_config(
-            runtime_dir, request, self._permission_mode
+            runtime_dir, request, self._permission_mode,
+            kiro_cli=self._kiro_cli, kiro_trust_all_tools=self._kiro_trust_all_tools,
         )
         args = [self._ralph_binary, "run", "-a", "-q", "-c", str(config_path)]
         if hats_path is not None:

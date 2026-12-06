@@ -36,6 +36,7 @@ from orchestrator.ralph_execution_engine import (
     RalphEventParseError,
     RalphExecutionEngine,
     RalphLaunchError,
+    RalphTimeoutError,
     ReservedEventTopicError,
     UnsupportedBackendError,
     UnsupportedPermissionModeError,
@@ -94,6 +95,13 @@ def _gravity(**overrides) -> Worker:
     )
     fields.update(overrides)
     return Worker.with_single_profile(**fields)
+
+
+def _kiro() -> Worker:
+    return Worker.with_single_profile(
+        worker_id="kiro_dev_01", display_name="Kiro", provider="kiro", backend="kiro",
+        model="qwen3-coder-next", capabilities=frozenset({"developer"}),
+    )
 
 
 def _request(tmp_path: Path, **overrides) -> ExecutionRequest:
@@ -2434,3 +2442,54 @@ class TestRalph212Contract:
         assert all(event.iteration is None for event in result.events if event.topic in {"work.completed", "work.failed"})
         if stop_cause is not None:
             assert classify_stop(result) is stop_cause
+@pytest.mark.parametrize("stdout,exit_code,expected", [
+    (b"kiro.acp: success\n", 0, ExecutionStatus.SUCCEEDED),
+    (b"", 0, ExecutionStatus.FAILED),
+    (b"prefix kiro.acp: success suffix\n", 0, ExecutionStatus.FAILED),
+    (b"kiro.acp: success\n", 1, ExecutionStatus.FAILED),
+])
+def test_kiro_requires_acp_and_business_event(tmp_path: Path, stdout: bytes,
+                                               exit_code: int, expected: ExecutionStatus) -> None:
+    runner = _make_fake_runner(events_lines=[_event_line("work.completed")],
+                               stdout=stdout, exit_code=exit_code)
+    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
+                                  clock=lambda: UTC_NOW)
+    result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
+    assert result.record.status is expected
+
+
+def test_kiro_runtime_config_gates_trust_and_uses_selected_model(tmp_path: Path) -> None:
+    seen = []
+
+    def inspect(args, cwd, timeout):
+        config = yaml.safe_load(Path(args[args.index("-c") + 1]).read_text())
+        seen.append(config["cli"]["args"])
+
+    for index, (mode, trust) in enumerate(((ExecutionPermissionMode.STANDARD, True),
+                                           (ExecutionPermissionMode.UNRESTRICTED, True))):
+        runner = _make_fake_runner(events_lines=[_event_line("work.completed")],
+                                   stdout=b"kiro.acp: success\n", on_call=inspect)
+        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
+                                      permission_mode=mode, kiro_cli="/opt/kiro-cli",
+                                      kiro_trust_all_tools=trust, clock=lambda: UTC_NOW)
+        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro(), model="override",
+                                            execution_id=f"exec-{index}")))
+    assert "--trust-all-tools" in seen[1] and "--trust-all-tools" not in seen[0]
+    assert all("/opt/kiro-cli" in args and "override" in args for args in seen)
+
+
+def test_kiro_timeout_and_cancellation_remain_interrupted(tmp_path: Path) -> None:
+    timeout_runner = _make_fake_runner(raise_exc=RalphTimeoutError("timeout"))
+    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=timeout_runner,
+                                  clock=lambda: UTC_NOW)
+    result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
+    assert result.record.status is ExecutionStatus.INTERRUPTED
+    assert result.interruption_reason == "timeout"
+
+    async def cancel_runner(args, cwd, timeout):
+        raise asyncio.CancelledError
+
+    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=cancel_runner,
+                                  clock=lambda: UTC_NOW)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro(), execution_id="exec-002")))

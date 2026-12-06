@@ -262,6 +262,8 @@ class ProjectRuntime:
             execution_engine = RalphExecutionEngine(
                 execution_store, clock=clock, permission_mode=config.execution.permission_mode,
                 subprocess_runner=subprocess_runner, local_supervisor=supervisor,
+                kiro_cli=config.execution.kiro_cli,
+                kiro_trust_all_tools=config.execution.kiro_trust_all_tools,
             )
             gate_runner = QualityGateRunner(validation_store, clock=clock)
             qa_engine = InternalQAEngine(validation_store=validation_store, gate_runner=gate_runner, clock=clock)

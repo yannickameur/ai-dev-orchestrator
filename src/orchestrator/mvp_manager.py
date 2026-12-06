@@ -759,6 +759,8 @@ class MVPManager:
                 logger.warning("%s delivery failed; ignored", kind, exc_info=True)
 
         timeout_seconds = self._timeout_seconds
+        if worker.backend == "kiro" and timeout_seconds == DEFAULT_TIMEOUT_SECONDS:
+            timeout_seconds = 600.0
         qualification = profile.local_qualification if worker.provider == "ollama" else None
         if qualification is not None:
             timeout_seconds = min(timeout_seconds, qualification.timeout_seconds)
