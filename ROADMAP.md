@@ -340,6 +340,60 @@ Status: APPROVED
 
 ### ID
 
+kiro-engine
+
+### Objective
+
+Integrate one opt-in AWS Kiro CLI V3 worker through the existing governed engine. See issue #87. Keep the stable controller, the existing worker set and the live deployment separate from this checkout.
+
+### Acceptance criteria
+
+- Kiro uses the configured local Google session and Free-only credentials policy, with explicitly requested local headless tool autonomy. Zero extra spending, no purchases or paid API fallback.
+- Reuse provider adapters, WorkerSelector, configured profiles, Ralph execution, events and existing deterministic QA and Git gates. Keep unknown data explicit. Offline tests never invoke a live provider.
+
+### WorkItems
+
+#### WI-KIRO-01 — Add the configurable Kiro V3 execution and ACP contract
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Reuse the Ralph custom backend boundary demonstrated by Gravity and Vibe. Add an opt-in Kiro backend with a configured CLI, `v3`, non-interactive, `stream-json`, default model, 600-second timeout and configuration validated at the existing boundary. Build explicit argv for `kiro-cli chat --v3 --no-interactive --trust-all-tools --model <selected model> --output-format stream-json <prompt>` when the project authorizes unrestricted execution and Kiro explicitly opts into trust-all-tools. A standard project cannot silently become unrestricted. No cloud flag, paid API key or authentication flow. Honour selected model overrides and use existing process groups and cancellation.
+- Interpret documented and observed ACP JSONL safely. Separate stdout and stderr. Reconstruct message fragments, session/model, bounded public tool status, usage and errors when exposed. Tolerate unknown events. Preserve the existing AIDO terminal business event requirement and reject zero exits with incomplete/failed ACP, runError, unattended interactions, or contradictory evidence. Avoid logging prompt, private reasoning, secrets, or raw tool inputs. Keep the worker disabled until the availability and free-tier guard in WI-KIRO-02.
+- Use offline JSONL and process doubles. Cover command and permission modes, model override, split fragments and errors, terminal signal, explicit interaction, malformed output, timeout and cancellation. Run focused tests before committing. Do not fetch models, use Kiro live, modify external config, change roadmap, run nested AIDO or push. Use `env PYTHONPATH=src .venv/bin/python -m pytest` for tests. The full suite remains a governed QA gate.
+
+#### WI-KIRO-02 — Register Kiro and integrate free-only availability and routing
+
+Dependencies: WI-KIRO-01
+Capabilities: development
+
+Acceptance criteria:
+
+- Reuse ProviderAdapter, WorkerRegistry, QuotaManager and the existing adaptive routing; register a single opt-in `kiro` worker with role capabilities supported by the current vocabulary and multiple profiles. Default `qwen3-coder-next`. Keep capabilities separate from measured evidence. Use Kiro 3.8.2 native `chat --v3 --list-models --format json`, fields `model_id`, `context_window_tokens`, `rate_multiplier`, and explicit `whoami`; use a configurable fallback catalogue with the values from issue evidence or the configuration reference. Never treat a numeric credit multiplier as EUR or token cost. Guard model retirement and exact override. Rely on existing ranking and fallback, with no free-only priority hack. Use existing performance, load and privacy inputs where wired, and document unmeasured signals.
+- Confirm Free account and billing constraints before launch, fail closed when safety cannot be established, surface unknown credits/reset/consumption explicitly, classify exhaustion, auth, rate-limit, network and model errors. No retries on exhaustion, one retry at most for transient failure through existing machinery, single Kiro run at a time using existing admission where feasible. Preserve regular production runtime configuration and all existing providers.
+- Add offline tests for eligibility, unknown and absent CLI, catalogue drift, override, budget, concurrency, retry, fallback and non-regression. Update the engine configuration reference and example. No live Kiro, installations, new dependencies or external changes. Use focused tests before committing, deterministic full-suite QA via AIDO and normal Git identity and business outcome.
+
+### QA
+
+#### QA-KIRO-ENGINE — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+### Out of scope
+
+- New permission framework, app-specific alternate selection path, replacing deterministic QA, new paid accounts, changes to original checkouts, production deployment by workers.
+
+## Archived milestone Ralph 2.12
+
+Status: APPROVED
+
+### ID
+
 ralph-212
 
 ### Objective
