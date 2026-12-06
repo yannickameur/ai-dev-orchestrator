@@ -75,7 +75,10 @@ def parse_kiro_stream(stdout: bytes | str) -> ACPResult:
         if kind in ("sessionUpdate", "runFinished", "runError") and not isinstance(data, dict):
             return ACPResult(False, error="malformed_output")
         if isinstance(data, dict):
-            session_id = _identifier(data.get("sessionId")) or session_id
+            event_session_id = _identifier(data.get("sessionId"))
+            if event_session_id and session_id and event_session_id != session_id:
+                return ACPResult(False, error="contradictory_session")
+            session_id = event_session_id or session_id
             model = _identifier(data.get("model")) or model
         if kind == "runStarted" and isinstance(data, dict) and data.get("engine") not in (None, "v3"):
             error = "wrong_engine"
