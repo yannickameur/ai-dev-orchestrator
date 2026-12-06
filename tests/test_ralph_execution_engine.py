@@ -104,6 +104,18 @@ def _kiro() -> Worker:
     )
 
 
+class _KiroProbe:
+    def __init__(self, models=frozenset({"qwen3-coder-next", "override"})):
+        self.models = models
+
+    async def probe(self):
+        from orchestrator.providers.contracts import ProviderAvailability, ProviderState, UnavailabilityReason
+        return ProviderState(provider="kiro", observed_at=UTC_NOW,
+                             availability=ProviderAvailability(bool(self.models), UTC_NOW,
+                                 None if self.models else UnavailabilityReason.UNKNOWN),
+                             installed_models=frozenset(self.models))
+
+
 def _request(tmp_path: Path, **overrides) -> ExecutionRequest:
     worker = overrides.get("worker", _alice())
     profile = worker.profile()
@@ -2453,7 +2465,7 @@ def test_kiro_requires_acp_and_business_event(tmp_path: Path, stdout: bytes,
     runner = _make_fake_runner(events_lines=[_event_line("work.completed")],
                                stdout=stdout, exit_code=exit_code)
     engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                                  clock=lambda: UTC_NOW)
+                                  kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW)
     result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
     assert result.record.status is expected
 
@@ -2471,7 +2483,8 @@ def test_kiro_runtime_config_gates_trust_and_uses_selected_model(tmp_path: Path)
                                    stdout=b"kiro.acp: success\n", on_call=inspect)
         engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
                                       permission_mode=mode, kiro_cli="/opt/kiro-cli",
-                                      kiro_trust_all_tools=trust, clock=lambda: UTC_NOW)
+                                      kiro_trust_all_tools=trust, kiro_adapter=_KiroProbe(),
+                                      clock=lambda: UTC_NOW)
         asyncio.run(engine.execute(_request(tmp_path, worker=_kiro(), model="override",
                                             execution_id=f"exec-{index}")))
     assert "--trust-all-tools" in seen[1] and "--trust-all-tools" not in seen[0]
@@ -2481,7 +2494,7 @@ def test_kiro_runtime_config_gates_trust_and_uses_selected_model(tmp_path: Path)
 def test_kiro_timeout_and_cancellation_remain_interrupted(tmp_path: Path) -> None:
     timeout_runner = _make_fake_runner(raise_exc=RalphTimeoutError("timeout"))
     engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=timeout_runner,
-                                  clock=lambda: UTC_NOW)
+                                  kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW)
     result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
     assert result.record.status is ExecutionStatus.INTERRUPTED
     assert result.interruption_reason == "timeout"
@@ -2490,7 +2503,7 @@ def test_kiro_timeout_and_cancellation_remain_interrupted(tmp_path: Path) -> Non
         raise asyncio.CancelledError
 
     engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=cancel_runner,
-                                  clock=lambda: UTC_NOW)
+                                  kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(engine.execute(_request(tmp_path, worker=_kiro(), execution_id="exec-002")))
 
@@ -2532,10 +2545,25 @@ def test_kiro_credit_exhaustion_is_not_recoverable(tmp_path: Path) -> None:
 
     runner = _make_fake_runner(stdout=b"", stderr=b"kiro.acp: credits_exhausted\n")
     engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                                  clock=lambda: UTC_NOW)
+                                  kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW)
     result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
     assert classify_stop(result) is StopCause.KIRO_CREDITS_EXHAUSTED
     assert not classify_stop(result).recoverable
+
+
+def test_kiro_injected_runner_cannot_bypass_launch_gate(tmp_path: Path) -> None:
+    async def runner(*_):
+        raise AssertionError("Kiro must not launch")
+
+    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
+                                  clock=lambda: UTC_NOW)
+    with pytest.raises(RalphLaunchError, match="safety probe is missing"):
+        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
+
+    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
+                                  kiro_adapter=_KiroProbe(models=()), clock=lambda: UTC_NOW)
+    with pytest.raises(RalphLaunchError, match="eligibility"):
+        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
 
 
 def test_kiro_launches_are_serialized(tmp_path: Path, monkeypatch) -> None:

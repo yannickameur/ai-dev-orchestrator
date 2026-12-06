@@ -1233,7 +1233,7 @@ class RalphExecutionEngine:
         self._kiro_adapter = kiro_adapter
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
-        if request.worker.backend == "kiro" and self._run_subprocess is _default_subprocess_runner:
+        if request.worker.backend == "kiro":
             async with self._kiro_lock:
                 if self._kiro_adapter is None:
                     raise RalphLaunchError("Kiro account safety probe is missing")
