@@ -1,0 +1,9 @@
+# AWS Kiro CLI V3 contract observed on Jarvis
+
+The installed CLI is 3.8.2. `kiro-cli whoami` confirms the existing local Google session, without exposing the subscription tier. `kiro-cli chat --v3 --list-models --format json` returns `default_model` and `models`, including `model_id`, `context_window_tokens` and `rate_multiplier`. A catalogue default of `auto` is distinct from the `qwen3-coder-next` configured for this worker.
+
+The native interactive `/usage` screen shows `KIRO FREE`, credits used and included, and `resets on YYYY-MM-DD`. The positional headless `/usage` observed on this CLI consumed model credits. Never use that form in health or quota probes. If reliable Free/account evidence cannot be obtained, keep the worker ineligible. A numeric multiplier is a relative weighting in Kiro credits. Only `metadata.meteringUsage` or equivalent structured session metering establishes a real charge in credits. The public Free plan offers no add-on credits. [Kiro billing](https://kiro.dev/docs/billing/)
+
+The observed headless stream starts at `runStarted`, reports `sandboxStatus` and `sessionUpdate`, and ends successful with `runFinished`, `status=success`, `stopReason=end_turn`. The documented failed terminal is `runError`. Session metadata also reports cumulative usage. A tested prompt, repository edit and alternate-model review all produced structured terminal events. Preserve the AIDO business event and deterministic QA gates. [Kiro headless contract](https://kiro.dev/docs/cli/headless/)
+
+The consented setting `codeWhisperer.shareCodeWhispererContentWithAWS` was verified `false` on Jarvis. The local smoke declared `sandboxStatus=disabled`, with `--trust-all-tools` set explicitly for its disposable synthetic workspace. Keep credentials and prompts out of diagnostics and require the existing project execution policy for unrestricted tools. A workspace path carries no system isolation guarantee.

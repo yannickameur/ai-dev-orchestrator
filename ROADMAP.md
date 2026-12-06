@@ -334,6 +334,11 @@ explicite de l'utilisateur.
 - WI-R212-02 reste historiquement bloqué après les modifications non commitées sur `614e70c`. Les PR [#69](https://github.com/yannickameur/ai-dev-orchestrator/pull/69) et [#71](https://github.com/yannickameur/ai-dev-orchestrator/pull/71) conservent les essais précédents, dont les trois arrêts à 120 secondes.
 - [La PR #74](https://github.com/yannickameur/ai-dev-orchestrator/pull/74) prépare Python 3.14 et la prochaine version. [L'issue #67](https://github.com/yannickameur/ai-dev-orchestrator/issues/67) suit la migration.
 
+## Contrat Kiro CLI V3
+
+[Observations de Jarvis](docs/KIRO_CLI_CONTRACT.md). La cadence mensuelle WI-KIRO-05
+suit la livraison du contrat d’éligibilité WI-KIRO-02. Voir issue #87.
+
 ## Current milestone
 
 Status: APPROVED
