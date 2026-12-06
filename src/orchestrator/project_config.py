@@ -86,7 +86,8 @@ _TOP_LEVEL_KEYS = frozenset({
 })
 _PROJECT_KEYS = frozenset({"id", "name", "workspace", "state_dir"})
 _WORKERS_KEYS = frozenset({"registry"})
-_EXECUTION_KEYS = frozenset({"permission_mode", "kiro_cli", "kiro_trust_all_tools"})
+_EXECUTION_KEYS = frozenset({"permission_mode", "kiro_cli", "kiro_trust_all_tools",
+                             "kiro_free_confirmed", "kiro_no_paid_credits_confirmed", "kiro_model_catalogue"})
 _GIT_KEYS = frozenset({"base_branch"})
 _MVP_KEYS = frozenset({"id", "objective", "acceptance_criteria"})
 _WORK_ITEM_KEYS = frozenset({"id", "title", "required_capabilities", "dependencies", "acceptance_criteria"})
@@ -259,13 +260,19 @@ def _is_inside_git_work_tree(path: Path) -> bool:
 class ExecutionConfig:
     """Project-controlled worker execution permission policy (P12)."""
 
-    __slots__ = ("permission_mode", "kiro_cli", "kiro_trust_all_tools")
+    __slots__ = ("permission_mode", "kiro_cli", "kiro_trust_all_tools", "kiro_free_confirmed",
+                 "kiro_no_paid_credits_confirmed", "kiro_model_catalogue")
 
     def __init__(self, *, permission_mode: ExecutionPermissionMode,
-                 kiro_cli: str = "kiro-cli", kiro_trust_all_tools: bool = False) -> None:
+                 kiro_cli: str = "kiro-cli", kiro_trust_all_tools: bool = False,
+                 kiro_free_confirmed: bool = False, kiro_no_paid_credits_confirmed: bool = False,
+                 kiro_model_catalogue: tuple[dict[str, object], ...] = ()) -> None:
         self.permission_mode = permission_mode
         self.kiro_cli = kiro_cli
         self.kiro_trust_all_tools = kiro_trust_all_tools
+        self.kiro_free_confirmed = kiro_free_confirmed
+        self.kiro_no_paid_credits_confirmed = kiro_no_paid_credits_confirmed
+        self.kiro_model_catalogue = kiro_model_catalogue
 
 
 class GitConfig:
@@ -498,9 +505,26 @@ class ProjectConfig:
         kiro_trust = execution_data.get("kiro_trust_all_tools", False)
         if not isinstance(kiro_trust, bool):
             raise InvalidProjectConfigError("execution.kiro_trust_all_tools must be a bool")
+        free = execution_data.get("kiro_free_confirmed", False)
+        no_paid = execution_data.get("kiro_no_paid_credits_confirmed", False)
+        if not isinstance(free, bool) or not isinstance(no_paid, bool):
+            raise InvalidProjectConfigError("Kiro Free and billing confirmations must be bools")
+        catalogue = execution_data.get("kiro_model_catalogue", [])
+        if not isinstance(catalogue, list) or any(
+            not isinstance(item, dict) or set(item) != {"model_id", "context_window_tokens", "rate_multiplier"}
+            or not isinstance(item["model_id"], str) or not item["model_id"].strip()
+            or not isinstance(item["context_window_tokens"], int) or isinstance(item["context_window_tokens"], bool)
+            or item["context_window_tokens"] <= 0
+            or not isinstance(item["rate_multiplier"], (int, float)) or isinstance(item["rate_multiplier"], bool)
+            or not (0 <= item["rate_multiplier"] < float("inf"))
+            for item in catalogue
+        ) or len({item["model_id"] for item in catalogue}) != len(catalogue):
+            raise InvalidProjectConfigError("execution.kiro_model_catalogue must contain unique model_id, positive context_window_tokens and finite non-negative rate_multiplier")
         execution = ExecutionConfig(
             permission_mode=permission_mode, kiro_cli=kiro_cli,
-            kiro_trust_all_tools=kiro_trust,
+            kiro_trust_all_tools=kiro_trust, kiro_free_confirmed=free,
+            kiro_no_paid_credits_confirmed=no_paid,
+            kiro_model_catalogue=tuple(catalogue),
         )
 
         git_data = top.get("git", {})

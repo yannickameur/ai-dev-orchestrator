@@ -54,6 +54,9 @@ class UnavailabilityReason(str, Enum):
 
     QUOTA_EXHAUSTED = "quota_exhausted"
     AUTH_ERROR = "auth_error"
+    RATE_LIMITED = "rate_limited"
+    NETWORK_ERROR = "network_error"
+    MODEL_ERROR = "model_error"
     PROVIDER_ERROR = "provider_error"
     UNKNOWN = "unknown"
 
@@ -192,6 +195,7 @@ class ProviderState:
     reset_credits: tuple[ResetCredit, ...] = ()
     # None means unknown or unreported. An empty set is an observed inventory.
     installed_models: frozenset[str] | None = None
+    model_context_windows: tuple[tuple[str, int], ...] = ()
     loaded_models: frozenset[str] | None = None
     installed_digests: tuple[tuple[str, str], ...] = ()
     inference_capacity: InferenceCapacity | None = None

@@ -73,6 +73,7 @@ from orchestrator.providers.adapter import ProviderAdapter, ProviderConfigError
 from orchestrator.providers.claude_code_adapter import ClaudeCodeAdapter
 from orchestrator.providers.codex_adapter import CodexAdapter
 from orchestrator.providers.gravity_adapter import GravityAdapter
+from orchestrator.providers.kiro_adapter import KiroAdapter
 from orchestrator.providers.mistral_vibe_adapter import MistralVibeAdapter
 from orchestrator.providers.ollama_adapter import OllamaAdapter
 from orchestrator.qa import QAPolicy, QARunStore
@@ -99,6 +100,7 @@ _PROVIDER_ADAPTER_FACTORIES: dict[str, Callable[[], ProviderAdapter]] = {
     "openai": CodexAdapter,
     "mistral": MistralVibeAdapter,
     "gravity": GravityAdapter,
+    "kiro": KiroAdapter,
     "ollama": OllamaAdapter,
 }
 
@@ -154,6 +156,7 @@ class ConfigRuntimeConflictError(ProjectRuntimeError):
 
 def resolve_provider_adapters(
     providers: set[str], *, workers: Iterable[Worker] = (),
+    kiro_config: object | None = None,
 ) -> dict[str, ProviderAdapter]:
     """Builds one real provider adapter per name in ``providers`` from the
     explicit factory table above. Public (P13, ROADMAP.md): also the
@@ -180,6 +183,13 @@ def resolve_provider_adapters(
                 adapters[provider] = factory(
                     base_url=base_url, required_models=required_models,
                     telemetry_url=os.environ.get("AIDO_OLLAMA_TELEMETRY_URL"),
+                )
+            elif provider == "kiro":
+                adapters[provider] = factory(
+                    cli=getattr(kiro_config, "kiro_cli", "kiro-cli"),
+                    free_confirmed=getattr(kiro_config, "kiro_free_confirmed", False),
+                    no_paid_credits_confirmed=getattr(kiro_config, "kiro_no_paid_credits_confirmed", False),
+                    catalogue=getattr(kiro_config, "kiro_model_catalogue", ()),
                 )
             else:
                 adapters[provider] = factory()
@@ -245,7 +255,8 @@ class ProjectRuntime:
             enabled_workers = list(registry.enabled_workers())
             adapters = (
                 provider_adapters if provider_adapters is not None
-                else resolve_provider_adapters({w.provider for w in enabled_workers})
+                else resolve_provider_adapters({w.provider for w in enabled_workers},
+                                               workers=enabled_workers, kiro_config=config.execution)
             )
 
             quota_manager = QuotaManager(adapters, QuotaPolicy(state_ttl=timedelta(minutes=2)), clock=clock)
@@ -264,6 +275,7 @@ class ProjectRuntime:
                 subprocess_runner=subprocess_runner, local_supervisor=supervisor,
                 kiro_cli=config.execution.kiro_cli,
                 kiro_trust_all_tools=config.execution.kiro_trust_all_tools,
+                kiro_adapter=adapters.get("kiro"),
             )
             gate_runner = QualityGateRunner(validation_store, clock=clock)
             qa_engine = InternalQAEngine(validation_store=validation_store, gate_runner=gate_runner, clock=clock)

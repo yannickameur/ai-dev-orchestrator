@@ -94,6 +94,7 @@ from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
 from orchestrator.local_inference import LocalAdmissionError, LocalCleanupError, LocalInferenceSupervisor
 from orchestrator.posix_subprocess import HeartbeatObserver, OutputObserver, SubprocessInactivityError, run_in_new_process_group
+from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.qa_protection import hash_file
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND
 from orchestrator.worker_selector import Worker
@@ -1198,6 +1199,8 @@ async def _default_subprocess_runner(
 class RalphExecutionEngine:
     """Runs one already-selected Worker via Ralph and finalizes its audit record."""
 
+    _kiro_lock = asyncio.Lock()
+
     def __init__(
         self,
         execution_store: ExecutionStore,
@@ -1210,6 +1213,7 @@ class RalphExecutionEngine:
         local_supervisor: LocalInferenceSupervisor | None = None,
         kiro_cli: str = "kiro-cli",
         kiro_trust_all_tools: bool = False,
+        kiro_adapter: ProviderAdapter | None = None,
     ) -> None:
         # Optional progressive observation (P21-01): `(stream, text)`
         # per output line while the worker runs. Absent = old behavior.
@@ -1226,8 +1230,20 @@ class RalphExecutionEngine:
             raise ValueError("invalid Kiro CLI configuration")
         self._kiro_cli = kiro_cli
         self._kiro_trust_all_tools = kiro_trust_all_tools
+        self._kiro_adapter = kiro_adapter
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
+        if request.worker.backend == "kiro" and self._run_subprocess is _default_subprocess_runner:
+            async with self._kiro_lock:
+                if self._kiro_adapter is None:
+                    raise RalphLaunchError("Kiro account safety probe is missing")
+                state = await self._kiro_adapter.probe()
+                if not state.availability.available or request.model not in (state.installed_models or ()):
+                    raise RalphLaunchError("Kiro Free eligibility or selected model could not be confirmed")
+                return await self._execute(request)
+        return await self._execute(request)
+
+    async def _execute(self, request: ExecutionRequest) -> ExecutionResult:
         """Runs one Worker via Ralph. ``request.worker``'s Git identity
         (see ``_worker_git_identity_env``) is passed to ``_run_subprocess``
         as an ``env`` mapping scoped to this one subprocess only — never

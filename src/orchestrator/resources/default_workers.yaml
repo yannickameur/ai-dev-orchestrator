@@ -282,3 +282,25 @@ workers:
         quality_tier: STANDARD
         model: claude-sonnet-4-6
         cost_rank: 20
+
+  # Kiro is opt-in. The native model inventory and Free account gate are
+  # checked again immediately before launch; these tiers are configured
+  # capabilities, not measured quality or cost evidence.
+  - worker_id: kiro
+    display_name: Kiro
+    enabled: false
+    provider: kiro
+    backend: kiro
+    priority: 60
+    capabilities: [development, qa_testing]
+    default_profile_id: standard
+    estimator_profile_id: standard
+    profiles:
+      standard:
+        quality_tier: STANDARD
+        model: qwen3-coder-next
+        cost_rank: 20
+      auto:
+        quality_tier: STANDARD
+        model: auto
+        cost_rank: 20

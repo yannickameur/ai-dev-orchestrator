@@ -44,9 +44,10 @@ def test_classification(result, expected) -> None:
     assert classify_stop(result) is expected
 
 
-def test_only_business_failure_and_unverified_cleanup_are_terminal() -> None:
+def test_business_failure_unverified_cleanup_and_kiro_exhaustion_are_terminal() -> None:
     assert {cause for cause in StopCause if not cause.recoverable} == {
         StopCause.EXPLICIT_FAILURE, StopCause.LOCAL_CLEANUP_UNVERIFIED,
+        StopCause.KIRO_CREDITS_EXHAUSTED,
     }
 
 

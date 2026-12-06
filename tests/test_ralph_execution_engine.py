@@ -2493,3 +2493,75 @@ def test_kiro_timeout_and_cancellation_remain_interrupted(tmp_path: Path) -> Non
                                   clock=lambda: UTC_NOW)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(engine.execute(_request(tmp_path, worker=_kiro(), execution_id="exec-002")))
+
+
+def test_kiro_real_launch_requires_fresh_eligibility_and_exact_model(tmp_path: Path, monkeypatch) -> None:
+    from orchestrator.providers.contracts import ProviderAvailability, ProviderState, UnavailabilityReason
+    from orchestrator.ralph_execution_engine import RalphLaunchError
+
+    class Probe:
+        def __init__(self, models):
+            self.models = models
+
+        async def probe(self):
+            return ProviderState(provider="kiro", observed_at=UTC_NOW,
+                                 availability=ProviderAvailability(bool(self.models), UTC_NOW,
+                                     None if self.models else UnavailabilityReason.UNKNOWN),
+                                 installed_models=frozenset(self.models))
+
+    probe = Probe({"qwen3-coder-next"})
+    engine = RalphExecutionEngine(_store(tmp_path), kiro_adapter=probe, clock=lambda: UTC_NOW)
+    seen = []
+
+    async def execute(request):
+        seen.append(request.model)
+        return "launched"
+
+    monkeypatch.setattr(engine, "_execute", execute)
+    assert asyncio.run(engine.execute(_request(tmp_path, worker=_kiro()))) == "launched"
+    with pytest.raises(RalphLaunchError):
+        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro(), model="retired")))
+    probe.models = set()
+    with pytest.raises(RalphLaunchError):
+        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
+    assert seen == ["qwen3-coder-next"]
+
+
+def test_kiro_credit_exhaustion_is_not_recoverable(tmp_path: Path) -> None:
+    from orchestrator.stop_cause import StopCause, classify_stop
+
+    runner = _make_fake_runner(stdout=b"", stderr=b"kiro.acp: credits_exhausted\n")
+    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
+                                  clock=lambda: UTC_NOW)
+    result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
+    assert classify_stop(result) is StopCause.KIRO_CREDITS_EXHAUSTED
+    assert not classify_stop(result).recoverable
+
+
+def test_kiro_launches_are_serialized(tmp_path: Path, monkeypatch) -> None:
+    from orchestrator.providers.contracts import ProviderAvailability, ProviderState
+
+    class Probe:
+        async def probe(self):
+            return ProviderState(provider="kiro", observed_at=UTC_NOW,
+                                 availability=ProviderAvailability(True, UTC_NOW),
+                                 installed_models=frozenset({"qwen3-coder-next"}))
+
+    engine = RalphExecutionEngine(_store(tmp_path), kiro_adapter=Probe(), clock=lambda: UTC_NOW)
+    active = peak = 0
+
+    async def execute(_request):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+
+    monkeypatch.setattr(engine, "_execute", execute)
+
+    async def run():
+        await asyncio.gather(engine.execute(_request(tmp_path, worker=_kiro())),
+                             engine.execute(_request(tmp_path, worker=_kiro(), execution_id="exec-002")))
+
+    asyncio.run(run())
+    assert peak == 1

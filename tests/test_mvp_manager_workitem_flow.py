@@ -1843,6 +1843,16 @@ def _status(stack, work_item_id: str = "wi-1") -> WorkItemStatus:
 
 
 class TestRecoverableStopsAreNotTerminal:
+    def test_kiro_transient_failure_gets_at_most_one_recovery(self, tmp_path: Path) -> None:
+        kiro = _worker("kiro", provider="kiro", backend="kiro")
+        stack = _stop_stack(tmp_path, workers=[kiro], script=["silent", "silent"],
+                            selector=ScriptedWorkerSelector([kiro, kiro]))
+        manager = stack["manager"]
+
+        assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.RECOVERY_REQUIRED
+        assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.FAILED
+        assert len(stack["engine"].requests) == 2
+
     def test_max_iterations_after_useful_commits_resumes_dev_b_only_with_another_worker(
         self, tmp_path: Path,
     ) -> None:

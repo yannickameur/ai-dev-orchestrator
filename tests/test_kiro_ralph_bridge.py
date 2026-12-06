@@ -110,11 +110,31 @@ def test_main_success_signal(tmp_path, monkeypatch, capsys) -> None:
     task = tmp_path / "task.md"
     task.write_text("task")
     monkeypatch.setattr("orchestrator.kiro_ralph_bridge.subprocess.run", lambda *a, **k:
-                        subprocess.CompletedProcess(a[0], 0, _jsonl(_chunk("done"),
+                        subprocess.CompletedProcess(a[0], 0, _jsonl(
+                            {"type": "sessionUpdate", "data": {"update": {"sessionUpdate": "session_info_update", "model": "qwen3-coder-next"}}},
+                            _chunk("done"),
                             _finished(finalText="done")), b"hidden"))
     assert main([str(task)]) == 0
     output = capsys.readouterr()
     assert "kiro.acp: success" in output.out and "hidden" not in output.out + output.err
+
+
+def test_main_rejects_missing_exact_model_evidence(tmp_path, monkeypatch, capsys) -> None:
+    task = tmp_path / "task.md"
+    task.write_text("task")
+    monkeypatch.setattr("orchestrator.kiro_ralph_bridge.subprocess.run", lambda *a, **k:
+                        subprocess.CompletedProcess(a[0], 0, _jsonl(_finished()), b""))
+    assert main(["--model", "qwen3-coder-next", str(task)]) == 1
+    assert capsys.readouterr().err.strip() == "kiro.acp: model_mismatch"
+
+
+def test_main_reports_stderr_credit_exhaustion_without_leaking_stderr(tmp_path, monkeypatch, capsys) -> None:
+    task = tmp_path / "task.md"
+    task.write_text("task")
+    monkeypatch.setattr("orchestrator.kiro_ralph_bridge.subprocess.run", lambda *a, **k:
+                        subprocess.CompletedProcess(a[0], 1, b"", b"credits exhausted: private detail"))
+    assert main([str(task)]) == 1
+    assert capsys.readouterr().err.strip() == "kiro.acp: credits_exhausted"
 
 
 def test_blank_prompt_file_argument_fails_without_traceback(capsys) -> None:

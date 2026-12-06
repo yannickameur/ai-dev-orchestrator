@@ -388,17 +388,15 @@ class TestShippedExampleConfig:
     def test_config_workers_yaml_loads(self) -> None:
         registry = WorkerRegistry.load(Path("config/workers.yaml"))
         assert {w.worker_id for w in registry.all_workers()} == {
-            "alice", "bob", "victor", "oscar", "milo", "juno", "gravity_primary", "gravity_secondary",
+            "alice", "bob", "victor", "oscar", "milo", "juno", "gravity_primary", "gravity_secondary", "kiro",
         }
 
     def test_config_workers_yaml_workers_are_enabled(self) -> None:
-        """P20 (ROADMAP.md): DeepSeek/Kimi (never validated by a real
-        execution) were removed from the active product entirely, rather
-        than kept `enabled: false` — the product now exposes exactly the
-        4 real, VALIDATED providers, all 8 of whose workers are enabled."""
+        """Existing production workers stay enabled; Kiro remains opt-in."""
         registry = WorkerRegistry.load(Path("config/workers.yaml"))
         assert len(registry.enabled_workers()) == 8
-        assert len(registry.all_workers()) == 8
+        assert len(registry.all_workers()) == 9
+        assert not registry.get("kiro").enabled
 
     def test_config_workers_yaml_worker_pool_is_at_least_two_per_provider(self) -> None:
         """Worker pool fallback (2026-09-17): >= 2 independent workers per

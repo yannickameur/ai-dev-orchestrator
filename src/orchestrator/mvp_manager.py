@@ -1891,6 +1891,8 @@ class MVPManager:
         execution resumes it. Anything else stays terminal ``FAILED``."""
         cause = classify_stop(result)
         recoverable = self._recovery_allowed(work_item.work_item_id, cause)
+        if result.record.provider == "kiro" and self._execution_store is not None:
+            recoverable = recoverable and self._failed_count(self._budget_records(work_item.work_item_id)) <= 1
         previous = self._handoff_store.latest_for_work_item(work_item.work_item_id)
         detail = diagnostic.summary if diagnostic is not None else "no diagnostic"
         # What the stopped worker reported (e.g. hypotheses tested) and its

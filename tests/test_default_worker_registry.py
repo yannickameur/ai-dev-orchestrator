@@ -38,7 +38,7 @@ def test_parses_via_worker_registry():
         registry = WorkerRegistry.load(path)
         worker_ids = {w.worker_id for w in registry.all_workers()}
         assert worker_ids == {
-            "alice", "bob", "victor", "oscar", "milo", "juno", "gravity_primary", "gravity_secondary",
+            "alice", "bob", "victor", "oscar", "milo", "juno", "gravity_primary", "gravity_secondary", "kiro",
         }
         assert len(registry.enabled_workers()) == 8  # P20: DeepSeek/Kimi removed, all 8 now enabled
     finally:

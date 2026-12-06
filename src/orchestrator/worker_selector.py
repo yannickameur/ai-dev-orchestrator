@@ -451,6 +451,7 @@ class ProviderSelectionDiagnostic:
     reset_at: tuple[datetime, ...] = ()
     quota_pressure: float | None = None
     installed_models: frozenset[str] | None = None
+    model_context_windows: tuple[tuple[str, int], ...] = ()
     installed_digests: tuple[tuple[str, str], ...] = ()
     inference_capacity: InferenceCapacity | None = None
 
@@ -565,12 +566,31 @@ class WorkerSelector:
                     worker = self._with_qualified_profile(worker, request, diagnostic)
                 if worker is None:
                     continue
+            elif worker.provider == "kiro":
+                models = diagnostic.installed_models
+                if not models:
+                    continue
+                budget = (request.complexity_assessment.context_budget_tokens
+                          if request.complexity_assessment is not None else None)
+                contexts = dict(diagnostic.model_context_windows)
+                profiles = tuple(p for p in worker.profiles if p.model in models and
+                                 (budget is None or contexts.get(p.model, 0) >= budget))
+                if not profiles or (request.minimum_quality_tier is not None and
+                                    not any(p.quality_tier >= request.minimum_quality_tier for p in profiles)):
+                    continue
+                if len(profiles) != len(worker.profiles):
+                    default = worker.default_profile_id
+                    if default not in {p.profile_id for p in profiles}:
+                        default = min(profiles, key=lambda p: (p.cost_rank, p.profile_id)).profile_id
+                    worker = replace(worker, profiles=profiles, default_profile_id=default,
+                                     estimator_profile_id=worker.estimator_profile_id if worker.estimator_profile_id in {p.profile_id for p in profiles} else None)
             eligible.append(worker)
 
         eligible_providers = {worker.provider for worker in eligible}
         diagnostics = tuple(
             replace(diagnostic, available=False, reason=(
                 "model_inventory_unknown" if diagnostic.installed_models is None
+                else "no_current_kiro_model" if diagnostic.provider == "kiro"
                 else "local_supervisor_unavailable" if assessed and self._local_supervisor is None
                 else "no_qualified_ollama_profile" if assessed else "no_eligible_ollama_profile"
             ))
@@ -746,6 +766,7 @@ class WorkerSelector:
                             _known_quota_pressure(result.quota_windows) if available else None
                         ),
                         installed_models=result.installed_models,
+                        model_context_windows=result.model_context_windows,
                         installed_digests=result.installed_digests,
                         inference_capacity=result.inference_capacity,
                     )

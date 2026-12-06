@@ -156,8 +156,13 @@ def main(argv: list[str]) -> int:
         print("kiro.acp: launch_failed", file=sys.stderr)
         return 2
     result = parse_kiro_stream(completed.stdout)
+    if result.successful and args.model != "auto" and result.model != args.model:
+        print("kiro.acp: model_mismatch", file=sys.stderr)
+        return 1
     if completed.returncode != 0 or not result.successful:
-        print(f"kiro.acp: {result.error or 'process_failed'}", file=sys.stderr)
+        detail = completed.stderr.decode("utf-8", "replace").lower()
+        exhausted = any(marker in detail for marker in ("credits exhausted", "credits_exhausted", "insufficient credits", "quota exceeded", "quota_exceeded"))
+        print(f"kiro.acp: {'credits_exhausted' if exhausted else result.error or 'process_failed'}", file=sys.stderr)
         return 1
     if result.session_id:
         print(f"kiro.session: {result.session_id}")
