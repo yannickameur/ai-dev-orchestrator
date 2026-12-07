@@ -824,6 +824,108 @@ class TestWorkItemQAFailBoundedRetry:
                 "wi-1", candidate_sha=candidate_sha, reason="again", confirmed=True,
             ))
 
+    @staticmethod
+    def _legacy_incident(tmp_path: Path, *, stderr: str, stdout: str = "", exit_code: int = 127,
+                         argv=(".venv/bin/python", "-m", "pytest"), extra_failure=None,
+                         recorded_argv=None, classes=(FailureClassification.UNKNOWN,), drift=False):
+        validation_store = ValidationStore(tmp_path / "validation.sqlite3", clock=lambda: UTC_NOW)
+        validation_store.set_project_commands("proj-1", [ValidationCommand(
+            validation_id="qa-check", kind=ValidationKind.UNIT_TEST, argv=tuple(argv),
+        )])
+
+        def record(run_id, request, vid, vargv, code, err, out):
+            validation_store.record_result(
+                run_id, "proj-1", ValidationResult(
+                    validation_run_id=run_id, validation_id=vid, kind=ValidationKind.UNIT_TEST,
+                    required=True, argv=tuple(vargv), status=ValidationStatus.FAILED,
+                    started_at=UTC_NOW, finished_at=UTC_NOW, exit_code=code, stdout=out, stderr=err,
+                    git_sha=request.head_sha,
+                ), mvp_id=request.mvp_id, work_item_id=request.work_item_id, git_sha=request.head_sha,
+            )
+
+        class LegacyQA(DynamicQAEngine):
+            def run(self, request):
+                self.requests.append(request)
+                if len(self.requests) <= 3:
+                    run_id = f"legacy-{len(self.requests)}"
+                    record(run_id, request, "qa-check", recorded_argv or argv, exit_code, stderr, stdout)
+                    if extra_failure:
+                        record(run_id, request, "other", ("other",), *extra_failure)
+                    return replace(
+                        _qa_result(head_sha=request.head_sha, regressions=("qa-check",)),
+                        engine_run_id=run_id, failure_classifications=classes,
+                    )
+                return _qa_result(head_sha=request.head_sha)
+
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex"),
+                               _worker("wendy", provider="anthropic", backend="claude_code")],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None, None, None],
+            qa_engine=LegacyQA(),
+            execution_store=ExecutionStore(tmp_path / "executions.sqlite3", clock=lambda: UTC_NOW),
+            qa_policy=QAPolicy(max_qa_cycles=3, required_invariant_ids=("workitem-qa-check",)),
+        )
+        manager = stack["manager"]
+        manager._validation_store = validation_store
+        for _ in range(3):
+            asyncio.run(manager.run_next_work_item("mvp-1"))
+        failed = stack["qa_run_store"].list_for_work_item("wi-1")[-1]
+        for handoff in stack["handoff_store"].list_for_work_item("wi-1"):
+            if handoff.next_action and ("DEV A succeeded" in handoff.next_action or "DEV B corrective" in handoff.next_action):
+                manager._execution_store.create(
+                    execution_id=handoff.execution_id, task_id="wi-1", worker_id=handoff.worker_id,
+                    provider="anthropic", backend="claude_code", model="test", role="developer",
+                    started_at=UTC_NOW,
+                )
+                manager._execution_store.mark_succeeded(handoff.execution_id, git_sha_after=handoff.git_sha_after)
+        return stack, failed.expected_head_sha
+
+    _GNU = ("env: '.venv/bin/python': No such file or directory\n"
+            "env: use -[v]S to pass options in shell scripts\n")
+
+    def test_legacy_unknown_missing_executable_is_admitted_once_verbatim(self, tmp_path: Path) -> None:
+        stack, sha = self._legacy_incident(tmp_path, stderr=self._GNU)
+        manager = stack["manager"]
+        before = stack["qa_run_store"].get_result(stack["qa_run_store"].list_for_work_item("wi-1")[-1].run_id)
+        retried = asyncio.run(manager.retry_human_review_qa(
+            "wi-1", candidate_sha=sha, reason="legacy missing venv restored", confirmed=True,
+        ))
+        assert retried.work_item.status is WorkItemStatus.COMPLETED
+        assert stack["qa_engine"].requests[-1].head_sha == sha
+        old = stack["qa_run_store"].list_for_work_item("wi-1")[2]
+        assert stack["qa_run_store"].get_result(old.run_id).failure_classifications == before.failure_classifications == (
+            FailureClassification.UNKNOWN,)
+        with pytest.raises(ValueError, match="already used"):
+            asyncio.run(manager.retry_human_review_qa("wi-1", candidate_sha=sha, reason="again", confirmed=True))
+
+    @pytest.mark.parametrize("kwargs", [
+        {"stderr": "env: '.venv/bin/python': No such file or directory\n"},  # no hint
+        {"stderr": "No such file or directory"},  # incidental
+        {"stderr": _GNU, "exit_code": 1},
+        {"stderr": _GNU, "stdout": "collected 1 item"},
+        {"stderr": "env: '.venv/bin/python': No such file or directory\ntraceback\n"
+                   "env: use -[v]S to pass options in shell scripts\n"},
+        {"stderr": _GNU, "extra_failure": (1, "assertion failed", "")},
+        {"stderr": _GNU, "extra_failure": (127, "other: command not found", "")},
+        {"stderr": _GNU, "recorded_argv": (".venv/bin/python", "-m", "other")},
+        {"stderr": _GNU, "classes": (FailureClassification.UNKNOWN, FailureClassification.REGRESSION)},
+        {"stderr": "env: 'python': No such file or directory\nenv: use -[v]S to pass options in shell scripts\n"},
+    ])
+    def test_legacy_unknown_refuses_non_matching_evidence(self, tmp_path: Path, kwargs) -> None:
+        stack, sha = self._legacy_incident(tmp_path, **kwargs)
+        with pytest.raises(ValueError):
+            asyncio.run(stack["manager"].retry_human_review_qa(
+                "wi-1", candidate_sha=sha, reason="repair", confirmed=True,
+            ))
+        assert not stack["qa_run_store"].operator_retry_used("wi-1")
+
+    def test_legacy_unknown_refuses_sha_drift(self, tmp_path: Path) -> None:
+        stack, sha = self._legacy_incident(tmp_path, stderr=self._GNU)
+        with pytest.raises(ValueError):
+            asyncio.run(stack["manager"].retry_human_review_qa(
+                "wi-1", candidate_sha="1" * 40, reason="repair", confirmed=True,
+            ))
+
     def test_three_qa_fails_exhaust_attempts_then_human_review_required(self, tmp_path: Path) -> None:
         alice, victor, wendy = (
             _worker("alice"), _worker("victor", provider="openai", backend="codex"),

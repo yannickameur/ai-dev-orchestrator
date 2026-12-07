@@ -399,6 +399,16 @@ class WorkItemRunResult:
     failure_diagnostic: FailureDiagnostic | None = None
 
 
+
+def _is_legacy_missing_executable(result) -> bool:
+    """True only for GNU ``env`` failing to find the command's own executable."""
+    argv0 = result.argv[0]
+    return (result.exit_code == 127 and result.stdout == "" and result.stderr in (
+        f"env: '{argv0}': No such file or directory\nenv: use -[v]S to pass options in shell scripts\n",
+        f"env: '{argv0}': No such file or directory\nenv: use -[v]S to pass options in shell scripts",
+    ))
+
+
 class MVPManagerError(Exception):
     """Base for MVPManager domain errors."""
 
@@ -1997,15 +2007,28 @@ class MVPManager:
         if failed is None or failed.status is not QARunStatus.COMPLETED or failed.verdict is None:
             raise ValueError("durable final QA failure evidence is missing")
         result = self._qa_run_store.get_result(failed.run_id)
+        legacy = result is not None and result.failure_classifications == (FailureClassification.UNKNOWN,)
         if (failed.verdict.status is not QAVerdictStatus.FAIL or failed.expected_head_sha != candidate_sha
                 or result is None or result.observed_head_sha != candidate_sha
-                or result.failure_classifications != (FailureClassification.ENVIRONMENT_FAILURE,)):
+                or (result.failure_classifications != (FailureClassification.ENVIRONMENT_FAILURE,) and not legacy)):
             raise ValueError("final QA evidence is not an environment-only failure on candidate_sha")
         if self._validation_store is None or not result.engine_run_id:
             raise ValueError("durable validation evidence is missing")
         validation = self._validation_store.get_gate_result(result.engine_run_id)
         failures = [r for r in validation.results if r.status is not ValidationStatus.PASSED]
-        if (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
+        if legacy:
+            # Legacy UNKNOWN verdicts predate environment classification: admit them only when
+            # every failed command is the exact configured command and stopped in GNU env
+            # before executing, with its precise stderr, exit 127 and empty stdout.
+            configured = (self._validation_store.get_manifest_for_run(result.engine_run_id)
+                          or self._validation_store.get_project_commands(validation.project_id))
+            known = {(c.validation_id, c.argv) for c in configured}
+            if (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
+                    or not failures or not all(
+                        r.git_sha in (None, candidate_sha) and (r.validation_id, r.argv) in known
+                        and _is_legacy_missing_executable(r) for r in failures)):
+                raise ValueError("legacy QA failure lacks exact missing-executable evidence")
+        elif (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
                 or not failures or any(r.exit_code != 127 or not any(
             marker in (r.stderr + " " + r.stdout).lower()
             for marker in ("not found", "no such file", "executable not found", "command not found")
