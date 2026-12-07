@@ -43,6 +43,8 @@ load_worker_registry()`` path for a config that still declares a
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import hashlib
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -50,8 +52,8 @@ from typing import Any, Callable
 
 from orchestrator.worker_selector import WorkerSelectionRequest, WorkerSelector
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
-from orchestrator.git_governance import GitGovernanceError, GitWorkItemStatus, GitWorkItemStore
-from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE
+from orchestrator.git_governance import GitGovernanceError, GitWorkItemStatus, GitWorkItemStore, LocalGitWorkspace
+from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE, REOPEN_NEXT_ACTION
 from orchestrator.project_config import ProjectConfig, ProjectConfigError
 from orchestrator.project_runtime import (
     ConfigRuntimeConflictError,
@@ -708,6 +710,89 @@ class OrchestratorEngine:
             return WorkItemSnapshot(work_item_id=wi.work_item_id, status=wi.status.value, blocked_reason=wi.blocked_reason)
         finally:
             runtime.close()
+
+    def recover_failed_dev_b(
+        self, work_item_id: str, *, confirmed: bool, reason: str, approved_dev_a_sha: str,
+    ) -> WorkItemSnapshot:
+        """Audited recovery for a terminal failure of DEV B after successful DEV A."""
+        if confirmed is not True:
+            raise EngineError("operator confirmation is required")
+        if not reason.strip():
+            raise EngineError("reason must be a non-empty string")
+        if len(approved_dev_a_sha) != 40 or any(c not in "0123456789abcdef" for c in approved_dev_a_sha):
+            raise EngineError("approved_dev_a_sha must be an exact lowercase Git SHA")
+        identity = hashlib.sha256(work_item_id.encode()).hexdigest()
+        lock_path = self._config.project.state_dir / f"recovery-{identity}.lock"
+        runtime = None
+        try:
+            runtime = ProjectRuntime.open(
+                self._config, worker_registry=self._worker_registry,
+                provider_adapters=self._provider_adapters, subprocess_runner=self._subprocess_runner,
+            )
+            with lock_path.open("a") as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                runtime.bootstrap()
+                item = runtime.project_store.get_work_item(work_item_id)
+                mvp = runtime.project_store.get_mvp(item.mvp_id)
+                records = [e for e in runtime.execution_store.list_for_task(work_item_id) if e.role == DEFAULT_WORK_ITEM_ROLE]
+                if item.status not in (WorkItemStatus.FAILED, WorkItemStatus.RECOVERY_REQUIRED) or len(records) < 2:
+                    raise EngineError("recovery requires a terminal FAILED item with DEV A and DEV B audit records")
+                dev_a, dev_b = records[-2:]
+                if dev_a.status.value != "succeeded" or dev_b.status.value != "failed":
+                    raise EngineError("last developer executions must be successful DEV A followed by failed DEV B")
+                handoffs = runtime.handoff_store.list_for_work_item(work_item_id)
+                approved = next((h for h in reversed(handoffs) if h.execution_id == dev_a.execution_id), None)
+                if (
+                    approved is None or approved.worker_id != dev_a.worker_id
+                    or approved.git_sha_after != approved_dev_a_sha
+                    or dev_a.git_sha_after != approved_dev_a_sha
+                    or dev_b.git_sha_before != approved_dev_a_sha
+                    or dev_a.worker_id == dev_b.worker_id
+                ):
+                    raise EngineError("approved SHA does not match the durable successful DEV A handoff")
+                governed = runtime.git_store.try_get(work_item_id)
+                if governed is None:
+                    raise EngineError("work item has no governed Git identity record")
+                ws = LocalGitWorkspace(governed.repository_path)
+                ref = f"refs/aido/recovery/{identity}/{dev_b.execution_id}"
+                preserved_sha = ws.try_rev_parse(ref)
+                refused_sha = preserved_sha or governed.current_head_sha
+                branch_sha = ws.head_sha(governed.work_branch)
+                if refused_sha is None or branch_sha not in (refused_sha, approved_dev_a_sha):
+                    raise EngineError("governed branch head is ambiguous; refusing audited recovery")
+                if governed.current_head_sha not in (refused_sha, approved_dev_a_sha):
+                    raise EngineError("last governed Git SHA is ambiguous; refusing audited recovery")
+                if item.status is WorkItemStatus.RECOVERY_REQUIRED:
+                    audit = next((h for h in handoffs if h.handoff_id == f"recovery-{dev_b.execution_id}"), None)
+                    if (
+                        audit is None or audit.git_sha_after != approved_dev_a_sha
+                        or audit.execution_id != dev_a.execution_id or branch_sha != approved_dev_a_sha
+                        or governed.current_head_sha != approved_dev_a_sha
+                    ):
+                        raise EngineError("recovery state has no matching durable audit handoff")
+                    return WorkItemSnapshot(work_item_id, item.status.value, item.blocked_reason)
+                ws.preserve_and_restore(governed.work_branch, refused_sha=refused_sha, approved_sha=approved_dev_a_sha, ref=ref)
+                runtime.git_store.update_head(work_item_id, approved_dev_a_sha)
+                if not any(h.handoff_id == f"recovery-{dev_b.execution_id}" for h in handoffs):
+                    runtime.handoff_store.create(
+                        handoff_id=f"recovery-{dev_b.execution_id}", project_id=mvp.project_id,
+                        mvp_id=item.mvp_id, work_item_id=work_item_id, objective=item.title,
+                        execution_id=dev_a.execution_id, worker_id=dev_a.worker_id,
+                        completed_work=approved.completed_work, decisions=approved.decisions,
+                        open_issues=f"audited DEV B recovery: {reason.strip()}",
+                        next_action=REOPEN_NEXT_ACTION,
+                        git_sha_after=approved_dev_a_sha,
+                    )
+                runtime.project_store.reopen_failed_work_item(work_item_id)
+                updated = runtime.project_store.get_work_item(work_item_id)
+                return WorkItemSnapshot(work_item_id, updated.status.value, updated.blocked_reason)
+        except (ConfigRuntimeConflictError, ProjectStateError, ValueError, GitGovernanceError) as exc:
+            raise EngineError(str(exc)) from exc
+        except ProjectRuntimeError as exc:
+            raise EngineError(str(exc)) from exc
+        finally:
+            if runtime is not None:
+                runtime.close()
 
     def _drive(
         self, runtime: ProjectRuntime, *, max_cycles: int,

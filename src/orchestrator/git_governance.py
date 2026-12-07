@@ -291,6 +291,27 @@ class LocalGitWorkspace:
         self._require_repository()
         self._run(["switch", name])
 
+    def preserve_and_restore(self, branch: str, *, refused_sha: str, approved_sha: str, ref: str) -> None:
+        """Preserve a stranded tip before restoring its branch to approved evidence."""
+        self._require_repository()
+        status = self.working_tree_status()
+        if status.tracked_dirty or status.untracked:
+            raise DirtyWorkingTreeError((*status.tracked_dirty, *status.untracked))
+        branch_sha = self.head_sha(branch)
+        if branch_sha not in (refused_sha, approved_sha) or not self.is_ancestor(approved_sha, refused_sha):
+            raise GitGovernanceError("branch head or recovery lineage changed; refusing audited recovery")
+        existing = self.try_rev_parse(ref)
+        if existing not in (None, refused_sha):
+            raise GitGovernanceError(f"recovery ref already points elsewhere: {ref}")
+        if existing is None:
+            self._run(["update-ref", ref, refused_sha, "0" * 40])
+        if branch_sha == refused_sha:
+            self._run(["switch", "--detach", refused_sha])
+            self._run(["update-ref", f"refs/heads/{branch}", approved_sha, refused_sha])
+            self.switch(branch)
+        elif self.current_branch() != branch:
+            self.switch(branch)
+
     def discard_tracked_changes(self, paths: Sequence[str]) -> None:
         """``git checkout -- <paths>`` — reverts specific TRACKED, modified
         files to their last-committed content. Never touches any path not

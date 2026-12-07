@@ -12,9 +12,12 @@ and conventions as ``tests/test_cli.py``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from textwrap import dedent
@@ -31,6 +34,7 @@ from orchestrator.engine import (
     ProjectStatusSnapshot,
 )
 from orchestrator.execution_policy import ExecutionPermissionMode
+from orchestrator.git_governance import LocalGitWorkspace
 from orchestrator.project_config import (
     ExecutionConfig,
     GitConfig,
@@ -1636,3 +1640,98 @@ class TestReopenFailedWorkItem:
 
         with pytest.raises(EngineError):
             engine.reopen_work_item("wi-1", reason="nothing failed")
+
+    def test_audited_dev_b_recovery_requires_confirmation_and_exact_sha(self, tmp_path: Path) -> None:
+        engine = _open_engine(tmp_path, [])
+        with pytest.raises(EngineError, match="confirmation"):
+            engine.recover_failed_dev_b("wi-1", confirmed=False, reason="approved", approved_dev_a_sha="a" * 40)
+        with pytest.raises(EngineError, match="reason"):
+            engine.recover_failed_dev_b("wi-1", confirmed=True, reason="  ", approved_dev_a_sha="a" * 40)
+        with pytest.raises(EngineError, match="exact lowercase Git SHA"):
+            engine.recover_failed_dev_b("wi-1", confirmed=True, reason="approved", approved_dev_a_sha="not-a-sha")
+
+    def _failed_dev_b(self, tmp_path: Path) -> tuple[OrchestratorEngine, str]:
+        engine = _open_engine(tmp_path, [
+            {"topic": "work.completed", "mutate": _commit_action("a.py", "a = 1\n", "DEV A")},
+            {"topic": "work.failed", "exit_code": 1,
+             "mutate": _commit_action("b.py", "b = 1\n", "failed DEV B")},
+            {"topic": "work.completed"},
+        ])
+        assert engine.run().work_items[0].status == "failed"
+        ws = LocalGitWorkspace(tmp_path / "proj")
+        return engine, ws.head_sha("work/wi-1")
+
+    def test_recovers_real_failed_dev_b_and_preserves_every_execution(self, tmp_path: Path) -> None:
+        engine, refused = self._failed_dev_b(tmp_path)
+        ws = LocalGitWorkspace(tmp_path / "proj")
+        approved = subprocess.run(
+            ["git", "rev-parse", "work/wi-1~1"], cwd=tmp_path / "proj", check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+        with sqlite3.connect(engine._config.project.state_dir / "executions.sqlite3") as db:
+            before = db.execute("SELECT execution_id, status FROM executions ORDER BY started_at").fetchall()
+            # A historical runner can lose only DEV B's after-SHA; the governed
+            # Git record still proves the exact refused tip.
+            db.execute("UPDATE executions SET git_sha_after = NULL WHERE status = 'failed'")
+        result = engine.recover_failed_dev_b(
+            "wi-1", confirmed=True, reason="operator audited the failed DEV B identity",
+            approved_dev_a_sha=approved,
+        )
+        assert result.status == "recovery_required"
+        assert ws.head_sha("work/wi-1") == approved
+        ref = f"refs/aido/recovery/{hashlib.sha256(b'wi-1').hexdigest()}/{before[-1][0]}"
+        assert ws.head_sha(ref) == refused
+        with sqlite3.connect(engine._config.project.state_dir / "handoffs.sqlite3") as db:
+            audit = db.execute(
+                "SELECT execution_id, open_issues, git_sha_after FROM handoffs WHERE handoff_id = ?",
+                (f"recovery-{before[-1][0]}",),
+            ).fetchone()
+        assert audit == (before[0][0], "audited DEV B recovery: operator audited the failed DEV B identity", approved)
+        with sqlite3.connect(engine._config.project.state_dir / "executions.sqlite3") as db:
+            assert db.execute("SELECT execution_id, status FROM executions ORDER BY started_at").fetchall() == before
+        resumed = engine.run()
+        assert resumed.work_items[0].status == "completed"
+        with sqlite3.connect(engine._config.project.state_dir / "executions.sqlite3") as db:
+            after = db.execute("SELECT status FROM executions ORDER BY started_at").fetchall()
+        assert [status for (status,) in after] == ["succeeded", "failed", "succeeded"]
+
+    def test_recovery_refuses_dirty_or_unproven_branch_state(self, tmp_path: Path) -> None:
+        engine, _ = self._failed_dev_b(tmp_path)
+        project = tmp_path / "proj"
+        approved = subprocess.run(
+            ["git", "rev-parse", "work/wi-1~1"], cwd=project, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+        (project / "dirty.txt").write_text("leave me\n")
+        with pytest.raises(EngineError, match="dirty"):
+            engine.recover_failed_dev_b("wi-1", confirmed=True, reason="audit", approved_dev_a_sha=approved)
+        (project / "dirty.txt").unlink()
+        subprocess.run(["git", "reset", "--hard", "main"], cwd=project, check=True, capture_output=True)
+        with pytest.raises(EngineError, match="ambiguous|lineage"):
+            engine.recover_failed_dev_b("wi-1", confirmed=True, reason="audit", approved_dev_a_sha=approved)
+
+    def test_recovery_retry_after_git_restore_and_concurrent_callers_is_idempotent(self, tmp_path: Path, monkeypatch) -> None:
+        engine, _ = self._failed_dev_b(tmp_path)
+        project = tmp_path / "proj"
+        approved = subprocess.run(
+            ["git", "rev-parse", "work/wi-1~1"], cwd=project, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+        original = LocalGitWorkspace.preserve_and_restore
+        interrupted = False
+
+        def restore_then_interrupt(ws, *args, **kwargs):
+            nonlocal interrupted
+            original(ws, *args, **kwargs)
+            if not interrupted:
+                interrupted = True
+                raise RuntimeError("simulated process interruption")
+
+        monkeypatch.setattr(LocalGitWorkspace, "preserve_and_restore", restore_then_interrupt)
+        kwargs = dict(confirmed=True, reason="operator approved retry", approved_dev_a_sha=approved)
+        with pytest.raises(RuntimeError, match="interruption"):
+            engine.recover_failed_dev_b("wi-1", **kwargs)
+        monkeypatch.setattr(LocalGitWorkspace, "preserve_and_restore", original)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: engine.recover_failed_dev_b("wi-1", **kwargs), range(2)))
+        assert [result.status for result in results] == ["recovery_required", "recovery_required"]

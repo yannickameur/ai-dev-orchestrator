@@ -345,6 +345,40 @@ Status: APPROVED
 
 ### ID
 
+failed-execution-recovery
+
+### Objective
+
+Recover a stranded review from its last governed SHA.
+
+### WorkItems
+
+#### WI-ENGINE-FAILED-EXECUTION-RECOVERY-01 — Audited recovery of a failed DEV B execution
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- An explicit public engine action with operator confirmation, reason and exact SHA admits RUNNING with durable successful DEV A and last failed DEV B from the Git identity audit. Preserve all records, reject insufficient evidence and never count the failed execution as reviewed. Verify this historical failure shape, including missing git_sha_after if applicable.
+- Preserve the refused branch head by an auditable Git ref before returning to the exact approved DEV A SHA. Verify branch, lineage, clean state and last known governed SHA. No history rewriting or deleting commits. Reuse existing DEV B recovery path and deterministic QA, never replay DEV A. Refuse ambiguous states.
+- Make the action idempotent and safe under concurrent or interrupted invocation. Reuse current stores, transactions and repo locking and preserve compatibility with existing SQLite data. Add focused RED/GREEN tests for real Git, refusal, interruption and concurrency. Keep the scope on stranded DEV B. Prepare engine version 0.2.7 and document invocation. No production changes or real provider calls by workers.
+
+### QA
+
+#### QA-FAILED-RECOVERY — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone Kiro native negotiation
+
+Status: APPROVED
+
+### ID
+
 kiro-native-model-transition
 
 ### Objective
