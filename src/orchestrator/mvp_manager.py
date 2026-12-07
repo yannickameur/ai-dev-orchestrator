@@ -133,6 +133,7 @@ docstring; nothing here changes for either.
 
 from __future__ import annotations
 
+import re
 import asyncio
 import hashlib
 import logging
@@ -400,13 +401,34 @@ class WorkItemRunResult:
 
 
 
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[^\x00]*")
+_GNU_ENV_HINTS = (
+    "env: use -[v]S to pass options in shell scripts",
+    "env: use -[v]S to pass options in shebang lines",
+)
+
+
+def _legacy_inner_executable(argv: tuple[str, ...]) -> str | None:
+    """Inner command of a narrow ``env [NAME=VALUE ...] COMMAND ...`` wrapper, else ``None``."""
+    if not argv:
+        return None
+    if argv[0] != "env":
+        return argv[0]
+    rest = list(argv[1:])
+    while rest and _ENV_ASSIGNMENT.fullmatch(rest[0]):
+        rest.pop(0)
+    if not rest or rest[0].startswith("-") or "=" in rest[0]:
+        return None
+    return rest[0]
+
+
 def _is_legacy_missing_executable(result) -> bool:
     """True only for GNU ``env`` failing to find the command's own executable."""
-    argv0 = result.argv[0]
-    return (result.exit_code == 127 and result.stdout == "" and result.stderr in (
-        f"env: '{argv0}': No such file or directory\nenv: use -[v]S to pass options in shell scripts\n",
-        f"env: '{argv0}': No such file or directory\nenv: use -[v]S to pass options in shell scripts",
-    ))
+    inner = _legacy_inner_executable(tuple(result.argv))
+    if inner is None or result.exit_code != 127 or result.stdout != "":
+        return False
+    head = f"env: '{inner}': No such file or directory\n"
+    return any(result.stderr in (head + h + "\n", head + h) for h in _GNU_ENV_HINTS)
 
 
 class MVPManagerError(Exception):

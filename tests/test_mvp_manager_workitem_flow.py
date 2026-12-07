@@ -894,9 +894,21 @@ class TestWorkItemQAFailBoundedRetry:
 
     _GNU = ("env: '.venv/bin/python': No such file or directory\n"
             "env: use -[v]S to pass options in shell scripts\n")
+    _GNU_SHEBANG = ("env: '.venv/bin/python': No such file or directory\n"
+                    "env: use -[v]S to pass options in shebang lines\n")
+    _ENV_ARGV = ("env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider")
 
-    def test_legacy_unknown_missing_executable_is_admitted_once_verbatim(self, tmp_path: Path) -> None:
-        stack, sha = self._legacy_incident(tmp_path, stderr=self._GNU)
+    @pytest.mark.parametrize("argv,stderr", [
+        (None, _GNU),
+        (_ENV_ARGV, _GNU),
+        (_ENV_ARGV, _GNU_SHEBANG),
+        (_ENV_ARGV, _GNU_SHEBANG.rstrip("\n")),
+    ])
+    def test_legacy_unknown_missing_executable_is_admitted_once_verbatim(
+        self, tmp_path: Path, argv, stderr,
+    ) -> None:
+        extra = {"argv": argv} if argv else {}
+        stack, sha = self._legacy_incident(tmp_path, stderr=stderr, **extra)
         manager = stack["manager"]
         before = stack["qa_run_store"].get_result(stack["qa_run_store"].list_for_work_item("wi-1")[-1].run_id)
         retried = asyncio.run(manager.retry_human_review_qa(
@@ -933,6 +945,11 @@ class TestWorkItemQAFailBoundedRetry:
         {"stderr": _GNU, "manifest": False},
         {"stderr": _GNU, "result_git_sha": None},
         {"stderr": _GNU, "missing_required": True},
+        {"stderr": _GNU, "argv": ("env", "-i", ".venv/bin/python", "-m", "pytest")},
+        {"stderr": _GNU, "argv": ("env", "PYTHONPATH=src", "other/python", "-m", "pytest")},
+        {"stderr": _GNU, "argv": ("env", "PYTHONPATH=src")},
+        {"stderr": _GNU, "argv": ("sh", "-c", ".venv/bin/python")},
+        {"stderr": _GNU_SHEBANG.replace("shebang lines", "anything"), "argv": _ENV_ARGV},
     ])
     def test_legacy_unknown_refuses_non_matching_evidence(self, tmp_path: Path, kwargs) -> None:
         stack, sha = self._legacy_incident(tmp_path, **kwargs)
