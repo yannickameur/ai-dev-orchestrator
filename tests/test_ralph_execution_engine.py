@@ -23,7 +23,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -109,11 +109,18 @@ class _KiroProbe:
         self.models = models
 
     async def probe(self):
-        from orchestrator.providers.contracts import ProviderAvailability, ProviderState, UnavailabilityReason
-        return ProviderState(provider="kiro", observed_at=UTC_NOW,
-                             availability=ProviderAvailability(bool(self.models), UTC_NOW,
-                                 None if self.models else UnavailabilityReason.UNKNOWN),
-                             installed_models=frozenset(self.models))
+        return _kiro_state(self.models)
+
+
+def _kiro_state(models):
+    from orchestrator.providers.contracts import MonthlyCredits, ProviderAvailability, ProviderState, UnavailabilityReason
+    return ProviderState(provider="kiro", observed_at=UTC_NOW,
+                         availability=ProviderAvailability(bool(models), UTC_NOW,
+                             None if models else UnavailabilityReason.UNKNOWN),
+                         installed_models=frozenset(models),
+                         monthly_credits=MonthlyCredits("account", 26, UTC_NOW + timedelta(days=26),
+                             UTC_NOW, UTC_NOW + timedelta(hours=1), 26),
+                         model_credit_bounds=(("qwen3-coder-next", 0.1), ("override", 0.1)))
 
 
 def _request(tmp_path: Path, **overrides) -> ExecutionRequest:
@@ -2517,10 +2524,7 @@ def test_kiro_real_launch_requires_fresh_eligibility_and_exact_model(tmp_path: P
             self.models = models
 
         async def probe(self):
-            return ProviderState(provider="kiro", observed_at=UTC_NOW,
-                                 availability=ProviderAvailability(bool(self.models), UTC_NOW,
-                                     None if self.models else UnavailabilityReason.UNKNOWN),
-                                 installed_models=frozenset(self.models))
+            return _kiro_state(self.models)
 
     probe = Probe({"qwen3-coder-next"})
     engine = RalphExecutionEngine(_store(tmp_path), kiro_adapter=probe, clock=lambda: UTC_NOW)
@@ -2571,9 +2575,7 @@ def test_kiro_launches_are_serialized(tmp_path: Path, monkeypatch) -> None:
 
     class Probe:
         async def probe(self):
-            return ProviderState(provider="kiro", observed_at=UTC_NOW,
-                                 availability=ProviderAvailability(True, UTC_NOW),
-                                 installed_models=frozenset({"qwen3-coder-next"}))
+            return _kiro_state({"qwen3-coder-next"})
 
     engine = RalphExecutionEngine(_store(tmp_path), kiro_adapter=Probe(), clock=lambda: UTC_NOW)
     active = peak = 0

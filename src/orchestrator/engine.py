@@ -189,6 +189,10 @@ class ProviderSnapshot:
     installed_models: tuple[str, ...] | None = None
     loaded_models: tuple[str, ...] | None = None
     workers_with_installed_profiles: tuple[str, ...] | None = None
+    days_remaining: int | None = None
+    daily_credit_allowance: float | None = None
+    daily_credit_remaining: float | None = None
+    model_rate_multipliers: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,7 +426,7 @@ class OrchestratorEngine:
             adapters = {p: a for p, a in self._provider_adapters.items() if p in providers}
         else:
             try:
-                adapters = resolve_provider_adapters(providers)
+                adapters = resolve_provider_adapters(providers, kiro_config=self._config.execution)
             except ProjectRuntimeError as exc:
                 raise EngineConfigError(str(exc)) from exc
 
@@ -488,6 +492,11 @@ class OrchestratorEngine:
                     loaded_models=(
                         tuple(sorted(state.loaded_models)) if state.loaded_models is not None else None
                     ),
+                    model_rate_multipliers=state.model_rate_multipliers,
+                    **({"days_remaining": pacing[0], "daily_credit_allowance": pacing[1],
+                        "daily_credit_remaining": pacing[2]}
+                       if state.monthly_credits is not None and
+                       (pacing := state.monthly_credits.pacing(state.observed_at)) is not None else {}),
                 )
             )
         return tuple(snapshots)

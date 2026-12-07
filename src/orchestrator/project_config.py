@@ -87,7 +87,8 @@ _TOP_LEVEL_KEYS = frozenset({
 _PROJECT_KEYS = frozenset({"id", "name", "workspace", "state_dir"})
 _WORKERS_KEYS = frozenset({"registry"})
 _EXECUTION_KEYS = frozenset({"permission_mode", "kiro_cli", "kiro_trust_all_tools",
-                             "kiro_free_confirmed", "kiro_no_paid_credits_confirmed", "kiro_model_catalogue"})
+                             "kiro_free_confirmed", "kiro_no_paid_credits_confirmed", "kiro_model_catalogue",
+                             "kiro_usage_snapshot", "kiro_credit_bounds"})
 _GIT_KEYS = frozenset({"base_branch"})
 _MVP_KEYS = frozenset({"id", "objective", "acceptance_criteria"})
 _WORK_ITEM_KEYS = frozenset({"id", "title", "required_capabilities", "dependencies", "acceptance_criteria"})
@@ -261,18 +262,23 @@ class ExecutionConfig:
     """Project-controlled worker execution permission policy (P12)."""
 
     __slots__ = ("permission_mode", "kiro_cli", "kiro_trust_all_tools", "kiro_free_confirmed",
-                 "kiro_no_paid_credits_confirmed", "kiro_model_catalogue")
+                 "kiro_no_paid_credits_confirmed", "kiro_model_catalogue", "kiro_usage_snapshot",
+                 "kiro_credit_bounds")
 
     def __init__(self, *, permission_mode: ExecutionPermissionMode,
                  kiro_cli: str = "kiro-cli", kiro_trust_all_tools: bool = False,
                  kiro_free_confirmed: bool = False, kiro_no_paid_credits_confirmed: bool = False,
-                 kiro_model_catalogue: tuple[dict[str, object], ...] = ()) -> None:
+                 kiro_model_catalogue: tuple[dict[str, object], ...] = (),
+                 kiro_usage_snapshot: str | None = None,
+                 kiro_credit_bounds: tuple[dict[str, object], ...] = ()) -> None:
         self.permission_mode = permission_mode
         self.kiro_cli = kiro_cli
         self.kiro_trust_all_tools = kiro_trust_all_tools
         self.kiro_free_confirmed = kiro_free_confirmed
         self.kiro_no_paid_credits_confirmed = kiro_no_paid_credits_confirmed
         self.kiro_model_catalogue = kiro_model_catalogue
+        self.kiro_usage_snapshot = kiro_usage_snapshot
+        self.kiro_credit_bounds = kiro_credit_bounds
 
 
 class GitConfig:
@@ -520,11 +526,24 @@ class ProjectConfig:
             for item in catalogue
         ) or len({item["model_id"] for item in catalogue}) != len(catalogue):
             raise InvalidProjectConfigError("execution.kiro_model_catalogue must contain unique model_id, positive context_window_tokens and finite non-negative rate_multiplier")
+        snapshot = execution_data.get("kiro_usage_snapshot")
+        if snapshot is not None and (not isinstance(snapshot, str) or not Path(snapshot).is_absolute()
+                                     or any(ord(char) < 32 for char in snapshot)):
+            raise InvalidProjectConfigError("execution.kiro_usage_snapshot must be an absolute path")
+        bounds = execution_data.get("kiro_credit_bounds", [])
+        if (not isinstance(bounds, list) or any(
+            not isinstance(item, dict) or set(item) != {"model_id", "max_credits"}
+            or not isinstance(item["model_id"], str) or not item["model_id"].strip()
+            or isinstance(item["max_credits"], bool) or not isinstance(item["max_credits"], (int, float))
+            or not (0 < item["max_credits"] < float("inf")) for item in bounds
+        ) or len({item["model_id"] for item in bounds}) != len(bounds)):
+            raise InvalidProjectConfigError("execution.kiro_credit_bounds requires unique model_id and positive finite max_credits")
         execution = ExecutionConfig(
             permission_mode=permission_mode, kiro_cli=kiro_cli,
             kiro_trust_all_tools=kiro_trust, kiro_free_confirmed=free,
             kiro_no_paid_credits_confirmed=no_paid,
             kiro_model_catalogue=tuple(catalogue),
+            kiro_usage_snapshot=snapshot, kiro_credit_bounds=tuple(bounds),
         )
 
         git_data = top.get("git", {})

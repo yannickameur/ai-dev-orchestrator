@@ -21,6 +21,7 @@ from orchestrator import worker_selector as worker_selector_module
 from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.providers.contracts import (
     ProviderAvailability,
+    MonthlyCredits,
     ProviderState,
     QuotaWindow,
     ResetCredit,
@@ -126,7 +127,10 @@ def test_kiro_retired_model_uses_current_profile_or_other_worker():
         default_profile_id="standard",
     )
     current = ProviderState(provider="kiro", observed_at=UTC_NOW,
-                            availability=_availability(True), installed_models=frozenset({"auto"}))
+                            availability=_availability(True), installed_models=frozenset({"auto"}),
+                            monthly_credits=MonthlyCredits("account", 26, UTC_NOW + timedelta(days=26),
+                                UTC_NOW, UTC_NOW + timedelta(hours=1), 26),
+                            model_credit_bounds=(("auto", 0.5),))
     selector = WorkerSelector([kiro, _alice()], _quota_manager({
         "kiro": FakeAdapter(current), "anthropic": FakeAdapter(_state("anthropic")),
     }), clock=lambda: UTC_NOW)

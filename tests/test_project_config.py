@@ -233,6 +233,9 @@ class TestInvalidConfigs:
         ("kiro_no_paid_credits_confirmed", "1"),
         ("kiro_model_catalogue", "[{model_id: m, context_window_tokens: 0, rate_multiplier: 1}]"),
         ("kiro_model_catalogue", "[{model_id: m, context_window_tokens: 100, rate_multiplier: -1}]"),
+        ("kiro_usage_snapshot", "relative/usage.json"),
+        ("kiro_credit_bounds", "[{model_id: m, max_credits: 0}]"),
+        ("kiro_credit_bounds", "[{model_id: m, max_credits: 1}, {model_id: m, max_credits: 2}]"),
     ])
     def test_invalid_kiro_safety_settings_fail(self, tmp_path: Path, field: str, value: str) -> None:
         path = _minimal_project(tmp_path)

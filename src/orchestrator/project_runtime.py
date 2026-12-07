@@ -157,6 +157,7 @@ class ConfigRuntimeConflictError(ProjectRuntimeError):
 def resolve_provider_adapters(
     providers: set[str], *, workers: Iterable[Worker] = (),
     kiro_config: object | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, ProviderAdapter]:
     """Builds one real provider adapter per name in ``providers`` from the
     explicit factory table above. Public (P13, ROADMAP.md): also the
@@ -190,6 +191,9 @@ def resolve_provider_adapters(
                     free_confirmed=getattr(kiro_config, "kiro_free_confirmed", False),
                     no_paid_credits_confirmed=getattr(kiro_config, "kiro_no_paid_credits_confirmed", False),
                     catalogue=getattr(kiro_config, "kiro_model_catalogue", ()),
+                    usage_snapshot=getattr(kiro_config, "kiro_usage_snapshot", None),
+                    credit_bounds=getattr(kiro_config, "kiro_credit_bounds", ()),
+                    **({"clock": clock} if clock is not None else {}),
                 )
             else:
                 adapters[provider] = factory()
@@ -256,7 +260,7 @@ class ProjectRuntime:
             adapters = (
                 provider_adapters if provider_adapters is not None
                 else resolve_provider_adapters({w.provider for w in enabled_workers},
-                                               workers=enabled_workers, kiro_config=config.execution)
+                                               workers=enabled_workers, kiro_config=config.execution, clock=clock)
             )
 
             quota_manager = QuotaManager(adapters, QuotaPolicy(state_ttl=timedelta(minutes=2)), clock=clock)
@@ -266,6 +270,7 @@ class ProjectRuntime:
             )
             worker_selector = WorkerSelector(
                 enabled_workers, quota_manager, registry.selection_policy, clock=clock, local_supervisor=supervisor,
+                execution_store=execution_store,
             )
             # P12: the project's execution permission policy always reaches
             # RalphExecutionEngine explicitly — never omitted for this path,

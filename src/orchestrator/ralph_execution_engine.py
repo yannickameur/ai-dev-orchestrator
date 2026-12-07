@@ -1240,6 +1240,18 @@ class RalphExecutionEngine:
                 state = await self._kiro_adapter.probe()
                 if not state.availability.available or request.model not in (state.installed_models or ()):
                     raise RalphLaunchError("Kiro Free eligibility or selected model could not be confirmed")
+                now = self._clock()
+                pacing = state.monthly_credits.pacing(now) if state.monthly_credits else None
+                bound = dict(state.model_credit_bounds).get(request.model)
+                if pacing is None or bound is None or bound > pacing[2]:
+                    raise RalphLaunchError("Kiro daily credit balance or model credit bound could not be confirmed")
+                credits = state.monthly_credits
+                if not self._execution_store.reserve_kiro_credits(
+                    request.execution_id, credits.account, credits.reset_at, now,
+                    credits.observed_at, credits.remaining, credits.day_start_remaining,
+                    bound, pacing[2],
+                ):
+                    raise RalphLaunchError("Kiro daily credit allowance is reserved")
                 return await self._execute(request)
         return await self._execute(request)
 

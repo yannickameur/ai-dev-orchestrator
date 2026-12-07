@@ -57,9 +57,10 @@ def test_native_inventory_overrides_fallback_and_retires_models():
     state = asyncio.run(KiroAdapter(free_confirmed=True,
                                     no_paid_credits_confirmed=True, catalogue=catalogue,
                                     runner=runner).probe())
-    assert state.availability.available
+    assert not state.availability.available  # No verified credit snapshot.
     assert state.installed_models == frozenset({"qwen3-coder-next"})
     assert state.model_context_windows == (("qwen3-coder-next", 262144),)
+    assert state.model_rate_multipliers == (("qwen3-coder-next", 1.0),)
     assert calls == [["kiro-cli", "whoami"],
                      ["kiro-cli", "chat", "--v3", "--list-models", "--format", "json"]]
 

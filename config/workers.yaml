@@ -304,3 +304,7 @@ workers:
         quality_tier: STANDARD
         model: auto
         cost_rank: 20
+      complex:
+        quality_tier: COMPLEX
+        model: claude-sonnet-4-6
+        cost_rank: 30

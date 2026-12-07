@@ -159,6 +159,9 @@ execution:
   # kiro_trust_all_tools: false
   # kiro_model_catalogue:
   #   - {model_id: qwen3-coder-next, context_window_tokens: 262144, rate_multiplier: 1.0}
+  # kiro_usage_snapshot: /absolute/path/to/kiro-usage.json
+  # kiro_credit_bounds:
+  #   - {model_id: qwen3-coder-next, max_credits: 1.0}  # operator-set conservative bound
 
 git:
   base_branch: main            # optional, defaults to "main"
@@ -206,7 +209,7 @@ reading the security warning below.
 ### Kiro Free routing
 
 The packaged registry contains one disabled `kiro` worker with `standard`
-(`qwen3-coder-next`) and `auto` profiles. Enabling it is an explicit opt-in.
+(`qwen3-coder-next`), `auto`, and complex Sonnet profiles. Enabling it is an explicit opt-in.
 Both Free and no paid credits confirmations default to false. The engine
 requires these project attestations, a successful `kiro-cli whoami`, and a
 fresh native `kiro-cli chat --v3 --list-models --format json` inventory before
@@ -215,6 +218,10 @@ ineligible and ordinary worker fallback applies. The configurable catalogue
 supplies missing metadata for models returned by the native inventory; it
 cannot revive a retired model. `context_window_tokens` is a model limit and
 `rate_multiplier` is a relative Kiro credit weight, never EUR or token cost.
+Kiro routing additionally requires a fresh account-bound native usage snapshot
+and a conservative per-model credit bound. Sonnet is considered only for
+complex work when the native catalogue reports its 1.30 multiplier. See
+`docs/KIRO_CLI_CONTRACT.md` for the snapshot format and calendar arithmetic.
 Use the values observed for your CLI/account; the commented entry in the
 example is illustrative, not a live price or guaranteed model inventory.
 
