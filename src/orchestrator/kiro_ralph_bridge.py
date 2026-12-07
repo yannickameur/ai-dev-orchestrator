@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 
 DEFAULT_MODEL = "qwen3-coder-next"
@@ -79,7 +80,10 @@ def parse_kiro_stream(stdout: bytes | str) -> ACPResult:
             if event_session_id and session_id and event_session_id != session_id:
                 return ACPResult(False, error="contradictory_session")
             session_id = event_session_id or session_id
-            model = _identifier(data.get("model")) or model
+            observed_model = _identifier(data.get("model"))
+            if observed_model and model and observed_model != model:
+                return ACPResult(False, error="contradictory_model")
+            model = observed_model or model
         if kind == "runStarted" and isinstance(data, dict) and data.get("engine") not in (None, "v3"):
             error = "wrong_engine"
         elif kind == "sessionUpdate":
@@ -92,25 +96,43 @@ def parse_kiro_stream(stdout: bytes | str) -> ACPResult:
                 if isinstance(content, dict) and content.get("type") == "text" and isinstance(content.get("text"), str):
                     chunks.append(content["text"])
             elif update_kind == "session_info_update":
-                model = _identifier(update.get("model")) or model
+                observed_model = _identifier(update.get("model"))
+                if observed_model and model and observed_model != model:
+                    return ACPResult(False, error="contradictory_model")
+                model = observed_model or model
                 meta = update.get("_meta")
                 kiro = meta.get("kiro") if isinstance(meta, dict) else None
                 if isinstance(kiro, dict):
                     if kiro.get("status") in ("failed", "error", "interrupted", "cancelled"):
                         error = "failed_session"
-                    summaries = kiro.get("promptTurnSummaries")
-                    if isinstance(summaries, list):
-                        for item in summaries:
-                            if isinstance(item, dict) and item.get("unit") == "credit" and isinstance(item.get("usage"), (int, float)) and not isinstance(item["usage"], bool) and math.isfinite(item["usage"]) and item["usage"] >= 0:
-                                usage = float(item["usage"])
             elif update_kind in ("tool_call", "tool_call_update"):
                 status = update.get("status")
                 if status in ("pending", "in_progress", "completed", "failed") and len(statuses) < 20:
                     statuses.append(status)
             elif update_kind in ("pending_interaction", "interaction_required", "permission_request"):
                 error = "unattended_interaction"
+            elif update_kind == "config_option_update":
+                options = update.get("configOptions")
+                if isinstance(options, list):
+                    selected = [option.get("currentValue") for option in options
+                                if isinstance(option, dict) and option.get("id") == "model"]
+                    if len(selected) == 1:
+                        observed_model = _identifier(selected[0])
+                        if observed_model and model and observed_model != model:
+                            return ACPResult(False, error="contradictory_model")
+                        model = observed_model or model
         elif kind in ("interactionRequired", "pendingInteraction", "permissionRequest"):
             error = "unattended_interaction"
+        elif kind == "metadata" and isinstance(data, dict):
+            metering = data.get("meteringUsage")
+            if isinstance(metering, list):
+                credits = [item["value"] for item in metering if isinstance(item, dict)
+                           and item.get("unit") == "credit" and isinstance(item.get("value"), (int, float))
+                           and not isinstance(item["value"], bool) and math.isfinite(item["value"])
+                           and 0 <= item["value"] <= 1000]
+                if credits and len(credits) == len(metering):
+                    total = sum(credits)
+                    usage = float(total) if total <= 1000 else None
         elif kind in ("runFinished", "runError"):
             if terminal is not None:
                 return ACPResult(False, error="contradictory_terminal")
@@ -138,12 +160,23 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--permission-mode", choices=("standard", "unrestricted"), default="standard")
     parser.add_argument("--trust-all-tools", action="store_true")
+    parser.add_argument("--result-file")
+    parser.add_argument("--execution-id")
     parser.add_argument("task")
     args = parser.parse_args(argv)
+    def finish(code: int, result: ACPResult, error: str | None = None) -> int:
+        if args.result_file and args.execution_id:
+            evidence = {"execution_id": args.execution_id, "model": args.model,
+                        "successful": code == 0, "error": error or result.error,
+                        "usage": result.usage if result.successful else None, "time": time.time()}
+            with open(args.result_file, "a", encoding="utf-8", opener=lambda path, flags:
+                      os.open(path, flags, 0o600)) as output:
+                output.write(json.dumps(evidence, separators=(",", ":")) + "\n")
+        return code
     words = args.task.split()
     if not words:
         print("kiro.acp: missing_prompt_file", file=sys.stderr)
-        return 2
+        return finish(2, ACPResult(False, error="missing_prompt_file"))
     prompt_file = words[-1]
     try:
         prompt = open(prompt_file, encoding="utf-8").read()
@@ -154,16 +187,16 @@ def main(argv: list[str]) -> int:
                                    env={key: value for key, value in os.environ.items() if key != "KIRO_API_KEY"})
     except (OSError, ValueError):
         print("kiro.acp: launch_failed", file=sys.stderr)
-        return 2
+        return finish(2, ACPResult(False, error="launch_failed"))
     result = parse_kiro_stream(completed.stdout)
     if result.successful and args.model != "auto" and result.model != args.model:
         print("kiro.acp: model_mismatch", file=sys.stderr)
-        return 1
+        return finish(1, result, "model_mismatch")
     if completed.returncode != 0 or not result.successful:
         detail = completed.stderr.decode("utf-8", "replace").lower()
         exhausted = any(marker in detail for marker in ("credits exhausted", "credits_exhausted", "insufficient credits", "quota exceeded", "quota_exceeded"))
         print(f"kiro.acp: {'credits_exhausted' if exhausted else result.error or 'process_failed'}", file=sys.stderr)
-        return 1
+        return finish(1, result, "credits_exhausted" if exhausted else result.error or "process_failed")
     if result.session_id:
         print(f"kiro.session: {result.session_id}")
     if result.model:
@@ -173,7 +206,7 @@ def main(argv: list[str]) -> int:
     for status in result.tool_status:
         print(f"kiro.tool: {status}")
     print("kiro.acp: success")
-    return 0
+    return finish(0, result)
 
 
 if __name__ == "__main__":

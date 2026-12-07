@@ -2461,20 +2461,69 @@ class TestRalph212Contract:
         assert all(event.iteration is None for event in result.events if event.topic in {"work.completed", "work.failed"})
         if stop_cause is not None:
             assert classify_stop(result) is stop_cause
-@pytest.mark.parametrize("stdout,exit_code,expected", [
-    (b"kiro.acp: success\n", 0, ExecutionStatus.SUCCEEDED),
-    (b"", 0, ExecutionStatus.FAILED),
-    (b"prefix kiro.acp: success suffix\n", 0, ExecutionStatus.FAILED),
-    (b"kiro.acp: success\n", 1, ExecutionStatus.FAILED),
+def _kiro_evidence(args, cwd, timeout, *, records=None):
+    import time
+    config = yaml.safe_load(Path(args[args.index("-c") + 1]).read_text())
+    bridge_args = config["cli"]["args"]
+    path = Path(bridge_args[bridge_args.index("--result-file") + 1])
+    execution_id = bridge_args[bridge_args.index("--execution-id") + 1]
+    if records is None:
+        records = [{}]
+    path.write_text("".join(json.dumps({
+        "execution_id": execution_id, "model": "qwen3-coder-next", "successful": True,
+        "error": None, "usage": None, "time": time.time(), **record,
+    }) + "\n" for record in records))
+
+
+@pytest.mark.parametrize("evidence,stdout,exit_code,expected", [
+    (True, b"Ralph completed without backend stdout\n", 0, ExecutionStatus.SUCCEEDED),
+    (False, b"kiro.acp: success\n", 0, ExecutionStatus.FAILED),
+    (True, b"kiro.acp: success\n", 1, ExecutionStatus.FAILED),
 ])
-def test_kiro_requires_acp_and_business_event(tmp_path: Path, stdout: bytes,
+def test_kiro_requires_acp_and_business_event(tmp_path: Path, evidence: bool, stdout: bytes,
                                                exit_code: int, expected: ExecutionStatus) -> None:
     runner = _make_fake_runner(events_lines=[_event_line("work.completed")],
-                               stdout=stdout, exit_code=exit_code)
+                               stdout=stdout, exit_code=exit_code,
+                               on_call=_kiro_evidence if evidence else None)
     engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
                                   kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW)
     result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
     assert result.record.status is expected
+    assert result.stdout == ("kiro.acp: success\n" if expected is ExecutionStatus.SUCCEEDED else "")
+
+
+@pytest.mark.parametrize("record", [
+    {"execution_id": "other"}, {"model": "other"}, {"successful": False, "error": "runError"},
+    {"successful": True, "error": "runError"}, {"usage": -1}, {"time": 0},
+])
+def test_kiro_rejects_bad_private_evidence(tmp_path: Path, record: dict) -> None:
+    runner = _make_fake_runner(events_lines=[_event_line("work.completed")],
+                               on_call=lambda *args: _kiro_evidence(*args, records=[record]))
+    result = asyncio.run(RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
+                         kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW).execute(
+                             _request(tmp_path, worker=_kiro())))
+    assert result.record.status is ExecutionStatus.FAILED
+
+
+def test_kiro_later_iteration_failure_cannot_inherit_success(tmp_path: Path) -> None:
+    runner = _make_fake_runner(events_lines=[_event_line("work.completed"),
+        _event_line("loop.terminate", iteration=2, payload="completion_promise")],
+        on_call=lambda *args: _kiro_evidence(*args, records=[{},
+            {"successful": False, "error": "runError"}]))
+    result = asyncio.run(RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
+                         kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW).execute(
+                             _request(tmp_path, worker=_kiro())))
+    assert result.record.status is ExecutionStatus.FAILED
+
+
+def test_kiro_realistic_five_iteration_stream_without_backend_stdout(tmp_path: Path) -> None:
+    runner = _make_fake_runner(events_from_fixture="ralph_212_final_iteration.jsonl",
+        stdout=b"Ralph loop terminated: completed\n",
+        on_call=lambda *args: _kiro_evidence(*args, records=[{}, {}, {}, {}, {}]))
+    result = asyncio.run(RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
+                         kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW).execute(
+                             _request(tmp_path, worker=_kiro())))
+    assert result.record.status is ExecutionStatus.SUCCEEDED
 
 
 def test_kiro_runtime_config_gates_trust_and_uses_selected_model(tmp_path: Path) -> None:
@@ -2487,7 +2536,7 @@ def test_kiro_runtime_config_gates_trust_and_uses_selected_model(tmp_path: Path)
     for index, (mode, trust) in enumerate(((ExecutionPermissionMode.STANDARD, True),
                                            (ExecutionPermissionMode.UNRESTRICTED, True))):
         runner = _make_fake_runner(events_lines=[_event_line("work.completed")],
-                                   stdout=b"kiro.acp: success\n", on_call=inspect)
+                                   on_call=inspect)
         engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
                                       permission_mode=mode, kiro_cli="/opt/kiro-cli",
                                       kiro_trust_all_tools=trust, kiro_adapter=_KiroProbe(),

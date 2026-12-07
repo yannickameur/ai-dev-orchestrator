@@ -81,15 +81,15 @@ def test_complex_sonnet_gating_and_unknown_fallback():
     worker = Worker(worker_id="kiro", display_name="Kiro", provider="kiro", backend="kiro",
                     capabilities=frozenset({"development"}), priority=100,
                     profiles=(ExecutionProfile("standard", QualityTier.STANDARD, "qwen3-coder-next"),
-                              ExecutionProfile("complex", QualityTier.COMPLEX, "claude-sonnet-4-6")),
+                              ExecutionProfile("complex", QualityTier.COMPLEX, "claude-sonnet-4.5")),
                     default_profile_id="standard")
     state = ProviderState(provider="kiro", observed_at=NOW,
                           availability=ProviderAvailability(True, NOW),
-                          installed_models=frozenset({"qwen3-coder-next", "claude-sonnet-4-6"}),
+                          installed_models=frozenset({"qwen3-coder-next", "claude-sonnet-4.5"}),
                           monthly_credits=credits(),
-                          model_context_windows=(("qwen3-coder-next", 1000), ("claude-sonnet-4-6", 1000)),
-                          model_rate_multipliers=(("qwen3-coder-next", 1.0), ("claude-sonnet-4-6", 1.3)),
-                          model_credit_bounds=(("qwen3-coder-next", 0.5), ("claude-sonnet-4-6", 0.8)))
+                          model_context_windows=(("qwen3-coder-next", 1000), ("claude-sonnet-4.5", 1000)),
+                          model_rate_multipliers=(("qwen3-coder-next", 1.0), ("claude-sonnet-4.5", 1.3)),
+                          model_credit_bounds=(("qwen3-coder-next", 0.5), ("claude-sonnet-4.5", 0.8)))
     adapter = StateAdapter(state)
     manager = QuotaManager({"kiro": adapter}, QuotaPolicy(timedelta(minutes=1)), clock=lambda: NOW)
     selector = WorkerSelector([worker], manager, clock=lambda: NOW)
@@ -97,13 +97,13 @@ def test_complex_sonnet_gating_and_unknown_fallback():
     assert {p.model for p in chosen.profiles} == {"qwen3-coder-next"}
     chosen = asyncio.run(selector.select(WorkerSelectionRequest(minimum_quality_tier=QualityTier.COMPLEX)))
     assert resolve_profile(chosen, minimum_quality_tier=QualityTier.COMPLEX,
-                           recommended_reasoning=None)[0].model == "claude-sonnet-4-6"
+                           recommended_reasoning=None)[0].model == "claude-sonnet-4.5"
     assessment = ComplexityAssessment(ComplexityLevel.COMPLEX, ComplexityLevel.COMPLEX,
                                       ComplexityLevel.COMPLEX, ComplexityLevel.SIMPLE,
                                       0, frozenset(), (), 100, ())
     chosen = asyncio.run(selector.select(WorkerSelectionRequest(complexity_assessment=assessment)))
-    assert {p.model for p in chosen.profiles} == {"qwen3-coder-next", "claude-sonnet-4-6"}
-    assert chosen.profile().model == "claude-sonnet-4-6"
+    assert {p.model for p in chosen.profiles} == {"qwen3-coder-next", "claude-sonnet-4.5"}
+    assert chosen.profile().model == "claude-sonnet-4.5"
     adapter.state = ProviderState(provider="kiro", observed_at=NOW,
                                   availability=ProviderAvailability(True, NOW),
                                   installed_models=state.installed_models)

@@ -398,6 +398,15 @@ class TestShippedExampleConfig:
         assert len(registry.all_workers()) == 9
         assert not registry.get("kiro").enabled
 
+    def test_kiro_profiles_match_observed_inventory(self) -> None:
+        worker = WorkerRegistry.load(Path("config/workers.yaml")).get("kiro")
+        assert worker.profile().model == "qwen3-coder-next"
+        assert {profile.model for profile in worker.profiles} == {
+            "auto", "claude-sonnet-4.5", "claude-haiku-4.5", "deepseek-3.2",
+            "minimax-m2.5", "minimax-m2.1", "glm-5", "qwen3-coder-next",
+        }
+        assert worker.profile("complex").model == "claude-sonnet-4.5"
+
     def test_config_workers_yaml_worker_pool_is_at_least_two_per_provider(self) -> None:
         """Worker pool fallback (2026-09-17): >= 2 independent workers per
         participating provider, so DEV B selection never has to wait for

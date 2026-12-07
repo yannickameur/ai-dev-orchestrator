@@ -299,12 +299,32 @@ workers:
       standard:
         quality_tier: STANDARD
         model: qwen3-coder-next
-        cost_rank: 20
+        cost_rank: 10
       auto:
         quality_tier: STANDARD
         model: auto
         cost_rank: 20
+      haiku:
+        quality_tier: STANDARD
+        model: claude-haiku-4.5
+        cost_rank: 20
+      deepseek:
+        quality_tier: STANDARD
+        model: deepseek-3.2
+        cost_rank: 20
+      minimax_m25:
+        quality_tier: STANDARD
+        model: minimax-m2.5
+        cost_rank: 20
+      minimax_m21:
+        quality_tier: STANDARD
+        model: minimax-m2.1
+        cost_rank: 20
+      glm:
+        quality_tier: STANDARD
+        model: glm-5
+        cost_rank: 20
       complex:
         quality_tier: COMPLEX
-        model: claude-sonnet-4-6
+        model: claude-sonnet-4.5
         cost_rank: 30

@@ -78,11 +78,13 @@ import contextlib
 import inspect
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -848,6 +850,8 @@ def _write_runtime_config(
         backend_args = [str(_BACKEND_COMMANDS[backend]), *backend_args]
         if backend == "kiro":
             backend_args = [backend_args[0], "--cli", kiro_cli, *backend_args[1:]]
+            backend_args[1:1] = ["--result-file", str(runtime_dir / "kiro-acp.jsonl"),
+                                  "--execution-id", request.execution_id]
             if kiro_trust_all_tools and permission_mode is ExecutionPermissionMode.UNRESTRICTED:
                 backend_args.insert(1, "--trust-all-tools")
 
@@ -1196,6 +1200,36 @@ async def _default_subprocess_runner(
         raise RalphTimeoutError(f"ralph run timed out after {timeout}s")
 
 
+def _valid_kiro_evidence(raw: bytes | None, request: ExecutionRequest,
+                         events: Sequence[RalphEvent], launch_time: float) -> bool:
+    if not raw:
+        return False
+    try:
+        records = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+        iterations = [event.iteration for event in events
+                      if event.topic == "loop.terminate" and event.iteration is not None]
+        if len(records) != (iterations[-1] if iterations else 1):
+            return False
+        for item in records:
+            if (not isinstance(item, dict) or set(item) != {
+                "execution_id", "model", "successful", "error", "usage", "time"
+            } or item["execution_id"] != request.execution_id or item["model"] != request.model
+                    or type(item["successful"]) is not bool
+                    or (item["error"] is not None and not isinstance(item["error"], str))
+                    or not isinstance(item["time"], (int, float)) or isinstance(item["time"], bool)
+                    or not math.isfinite(item["time"]) or not launch_time <= item["time"] <= time.time() + 1):
+                return False
+            usage = item["usage"]
+            if usage is not None and (not isinstance(usage, (int, float)) or isinstance(usage, bool)
+                                      or not math.isfinite(usage) or not 0 <= usage <= 1000):
+                return False
+            if item["successful"] == (item["error"] is not None):
+                return False
+        return records[-1]["successful"]
+    except (UnicodeError, ValueError, TypeError, KeyError):
+        return False
+
+
 class RalphExecutionEngine:
     """Runs one already-selected Worker via Ralph and finalizes its audit record."""
 
@@ -1285,6 +1319,8 @@ class RalphExecutionEngine:
             def observer(stream: str, chunk: str) -> None:
                 for each in observers:
                     each(stream, chunk)
+        if request.worker.backend == "kiro":
+            observer = None  # Ralph's stream may include provider text or prompt fragments.
         public_filter: ClaudePublicOutputFilter | None = None
         is_claude = request.worker.backend == "claude_code"
         if observer is not None and is_claude:
@@ -1312,6 +1348,8 @@ class RalphExecutionEngine:
         )
 
         runtime_dir = Path(tempfile.mkdtemp(prefix=f"ralph-exec-{request.execution_id}-"))
+        launch_time = time.time()
+        kiro_evidence: bytes | None = None
         identity_ctx = (
             scoped_worker_git_identity(request.workspace, request.worker)
             if is_real_runner
@@ -1425,6 +1463,13 @@ class RalphExecutionEngine:
                     self._execution_store.mark_failed(request.execution_id, finished_at=self._clock())
                     raise
         finally:
+            evidence_path = runtime_dir / "kiro-acp.jsonl"
+            if request.worker.backend == "kiro":
+                try:
+                    if evidence_path.is_file() and evidence_path.stat().st_size <= 4096:
+                        kiro_evidence = evidence_path.read_bytes()
+                except OSError:
+                    pass
             shutil.rmtree(runtime_dir, ignore_errors=True)
 
         if public_filter is not None:
@@ -1465,9 +1510,9 @@ class RalphExecutionEngine:
             stale=stale_events,
         )
 
-        if request.worker.backend == "kiro" and (
-            exit_code != 0 or "kiro.acp: success" not in stdout.decode("utf-8", errors="replace").splitlines()
-        ):
+        kiro_acp_ok = request.worker.backend == "kiro" and _valid_kiro_evidence(
+            kiro_evidence, request, events, launch_time)
+        if request.worker.backend == "kiro" and (exit_code != 0 or not kiro_acp_ok):
             verdict = False
         if verdict is True:
             updated = self._execution_store.mark_succeeded(
@@ -1484,7 +1529,15 @@ class RalphExecutionEngine:
                 ralph_loop_id=ralph_loop_id, finished_at=self._clock(),
             )
 
-        if is_claude:
+        if request.worker.backend == "kiro":
+            exhausted = b"kiro.acp: credits_exhausted" in stderr.splitlines()
+            verified_success = verdict is True
+            stdout = b"kiro.acp: success\n" if verified_success else b""
+            stderr = b"kiro.acp: credits_exhausted\n" if exhausted else b""
+            last_output = "kiro.acp: credits_exhausted" if exhausted else (
+                "kiro.acp: success" if verified_success else "kiro.acp: unverified")
+            last_output_stream = "stderr" if exhausted else "stdout"
+        elif is_claude:
             # P21.1: raw Claude stdout/stderr may hold private data; the
             # public diagnostic excerpt is the allowlisted projection only.
             public_stdout = public_text_from_capture(stdout).encode()

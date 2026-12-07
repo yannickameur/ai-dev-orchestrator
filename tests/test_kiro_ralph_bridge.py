@@ -49,8 +49,9 @@ def test_split_fragments_and_public_metadata() -> None:
     data = _jsonl(
         _chunk("he"), _chunk("llo"),
         {"type": "sessionUpdate", "data": {"update": {"sessionUpdate": "session_info_update",
-            "model": "qwen3-coder-next", "_meta": {"kiro": {"promptTurnSummaries": [
-                {"unit": "credit", "usage": 0.25}]}}}}},
+            "model": "qwen3-coder-next"}}},
+        {"type": "metadata", "data": {"sessionId": "sess_1", "meteringUsage": [
+            {"unit": "credit", "value": 0.25}]}},
         {"type": "sessionUpdate", "data": {"update": {"sessionUpdate": "tool_call",
             "status": "completed", "rawInput": "private"}}},
         {"type": "futureEvent", "data": {"secret": "ignored"}},
@@ -61,6 +62,26 @@ def test_split_fragments_and_public_metadata() -> None:
     assert result.session_id == "sess_1" and result.model == "qwen3-coder-next"
     assert result.tool_status == ("completed",) and result.usage == 0.25
     assert "private" not in str(result)
+
+
+def test_native_model_selection_and_unknown_usage() -> None:
+    stream = _jsonl(
+        {"type": "sessionUpdate", "data": {"update": {"sessionUpdate": "config_option_update",
+            "configOptions": [{"id": "model", "currentValue": "claude-sonnet-4.5"}]}}},
+        _finished(),
+    )
+    result = parse_kiro_stream(stream)
+    assert result.successful and result.model == "claude-sonnet-4.5"
+    assert result.usage is None
+
+
+def test_native_metering_rejects_unbounded_or_non_credit_values() -> None:
+    for metering in ([{"unit": "credit", "value": -1}],
+                     [{"unit": "credit", "value": 1001}],
+                     [{"unit": "credit", "value": 600}, {"unit": "credit", "value": 600}],
+                     [{"unit": "EUR", "value": 0.1}]):
+        stream = _jsonl({"type": "metadata", "data": {"meteringUsage": metering}}, _finished())
+        assert parse_kiro_stream(stream).usage is None
 
 
 @pytest.mark.parametrize("stream,error", [
@@ -78,6 +99,7 @@ def test_split_fragments_and_public_metadata() -> None:
         _finished(finalText="done!")), "contradictory_session"),
     (_jsonl(_finished(), {"type": "runError", "data": {"stage": "interrupted"}}), "contradictory_terminal"),
     (_jsonl({"type": "runError", "data": {"stage": "interrupted"}}), "interrupted"),
+    (_jsonl({"type": "runError", "data": {"stage": "permission_denied"}}), "permission_denied"),
     (_jsonl({"type": "pendingInteraction"}, _finished()), "unattended_interaction"),
     (_jsonl({"type": "sessionUpdate", "data": {"update": {"sessionUpdate": "permission_request"}}},
             _finished()), "unattended_interaction"),
@@ -114,9 +136,13 @@ def test_main_success_signal(tmp_path, monkeypatch, capsys) -> None:
                             {"type": "sessionUpdate", "data": {"update": {"sessionUpdate": "session_info_update", "model": "qwen3-coder-next"}}},
                             _chunk("done"),
                             _finished(finalText="done")), b"hidden"))
-    assert main([str(task)]) == 0
+    result_file = tmp_path / "acp.jsonl"
+    assert main(["--result-file", str(result_file), "--execution-id", "exec-1", str(task)]) == 0
     output = capsys.readouterr()
     assert "kiro.acp: success" in output.out and "hidden" not in output.out + output.err
+    evidence = json.loads(result_file.read_text())
+    assert evidence["execution_id"] == "exec-1" and evidence["successful"] is True
+    assert evidence["usage"] is None
 
 
 def test_main_rejects_missing_exact_model_evidence(tmp_path, monkeypatch, capsys) -> None:
