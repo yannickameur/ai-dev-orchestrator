@@ -735,13 +735,20 @@ class OrchestratorEngine:
                 item = runtime.project_store.get_work_item(work_item_id)
                 mvp = runtime.project_store.get_mvp(item.mvp_id)
                 records = [e for e in runtime.execution_store.list_for_task(work_item_id) if e.role == DEFAULT_WORK_ITEM_ROLE]
-                if item.status not in (WorkItemStatus.FAILED, WorkItemStatus.RECOVERY_REQUIRED) or len(records) < 2:
-                    raise EngineError("recovery requires a terminal FAILED item with DEV A and DEV B audit records")
-                dev_a, dev_b = records[-2:]
-                if dev_a.status.value != "succeeded" or dev_b.status.value != "failed":
-                    raise EngineError("last developer executions must be successful DEV A followed by failed DEV B")
                 handoffs = runtime.handoff_store.list_for_work_item(work_item_id)
-                approved = next((h for h in reversed(handoffs) if h.execution_id == dev_a.execution_id), None)
+                dev_b = next((e for e in reversed(records) if e.status.value == "failed"), None)
+                approved = next((h for h in reversed(handoffs) if h.execution_id and h.next_action.startswith("DEV A succeeded")), None)
+                dev_a = next((e for e in records if approved is not None and e.execution_id == approved.execution_id), None)
+                running = any(e.status.value == "running" for e in runtime.execution_store.list_for_task(work_item_id))
+                if (
+                    item.status not in (WorkItemStatus.RUNNING, WorkItemStatus.FAILED, WorkItemStatus.RECOVERY_REQUIRED)
+                    or dev_a is None or dev_b is None or running
+                    or dev_a.status.value != "succeeded"
+                    or records.index(dev_a) >= records.index(dev_b)
+                    or records.index(dev_b) != len(records) - 1
+                    or any(e.status.value not in ("interrupted", "recovery_required") for e in records[records.index(dev_a) + 1:records.index(dev_b)])
+                ):
+                    raise EngineError("recovery requires DEV A success, failed DEV B, no active execution, and only prior DEV B interruptions")
                 if (
                     approved is None or approved.worker_id != dev_a.worker_id
                     or approved.git_sha_after != approved_dev_a_sha
@@ -756,7 +763,7 @@ class OrchestratorEngine:
                 ws = LocalGitWorkspace(governed.repository_path)
                 ref = f"refs/aido/recovery/{identity}/{dev_b.execution_id}"
                 preserved_sha = ws.try_rev_parse(ref)
-                refused_sha = preserved_sha or governed.current_head_sha
+                refused_sha = preserved_sha or dev_b.git_sha_after or governed.current_head_sha
                 branch_sha = ws.head_sha(governed.work_branch)
                 if refused_sha is None or branch_sha not in (refused_sha, approved_dev_a_sha):
                     raise EngineError("governed branch head is ambiguous; refusing audited recovery")
@@ -771,6 +778,12 @@ class OrchestratorEngine:
                     ):
                         raise EngineError("recovery state has no matching durable audit handoff")
                     return WorkItemSnapshot(work_item_id, item.status.value, item.blocked_reason)
+                if item.status is WorkItemStatus.RUNNING and (
+                    governed.current_head_sha != approved_dev_a_sha or dev_b.git_sha_after is None
+                    or dev_b.git_sha_after == approved_dev_a_sha
+                    or (branch_sha != dev_b.git_sha_after and preserved_sha != dev_b.git_sha_after)
+                ):
+                    raise EngineError("RUNNING recovery requires the approved governed SHA and the failed DEV B refused SHA")
                 ws.preserve_and_restore(governed.work_branch, refused_sha=refused_sha, approved_sha=approved_dev_a_sha, ref=ref)
                 runtime.git_store.update_head(work_item_id, approved_dev_a_sha)
                 if not any(h.handoff_id == f"recovery-{dev_b.execution_id}" for h in handoffs):
@@ -783,7 +796,10 @@ class OrchestratorEngine:
                         next_action=REOPEN_NEXT_ACTION,
                         git_sha_after=approved_dev_a_sha,
                     )
-                runtime.project_store.reopen_failed_work_item(work_item_id)
+                if item.status is WorkItemStatus.RUNNING:
+                    runtime.project_store.mark_work_item_recovery_required(work_item_id)
+                else:
+                    runtime.project_store.reopen_failed_work_item(work_item_id)
                 updated = runtime.project_store.get_work_item(work_item_id)
                 return WorkItemSnapshot(work_item_id, updated.status.value, updated.blocked_reason)
         except (ConfigRuntimeConflictError, ProjectStateError, ValueError, GitGovernanceError) as exc:
