@@ -484,6 +484,14 @@ CREATE TABLE IF NOT EXISTS operator_qa_retries (
     reason TEXT NOT NULL,
     confirmed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS operator_qa_sha_retries (
+    work_item_id TEXT PRIMARY KEY,
+    candidate_sha TEXT NOT NULL,
+    observed_sha TEXT NOT NULL,
+    marker_sha TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL
+);
 """
 
 
@@ -669,6 +677,35 @@ class QARunStore:
     def operator_retry_used(self, work_item_id: str) -> bool:
         return self._conn.execute(
             "SELECT 1 FROM operator_qa_retries WHERE work_item_id = ?", (work_item_id,),
+        ).fetchone() is not None
+
+    def get_operator_retry(self, work_item_id: str) -> tuple[str, str, str] | None:
+        """``(handoff_id, candidate_sha, confirmed_at)`` of the consumed operator retry."""
+        row = self._conn.execute(
+            "SELECT handoff_id, candidate_sha, confirmed_at FROM operator_qa_retries WHERE work_item_id = ?",
+            (work_item_id,),
+        ).fetchone()
+        return None if row is None else (row[0], row[1], row[2])
+
+    def claim_technical_sha_retry(
+        self, *, work_item_id: str, candidate_sha: str, observed_sha: str, marker_sha: str, reason: str,
+    ) -> None:
+        """Append the single durable extra authorization for a QA SHA mismatch, atomically."""
+        for field, value in (("work_item_id", work_item_id), ("candidate_sha", candidate_sha),
+                             ("observed_sha", observed_sha), ("marker_sha", marker_sha), ("reason", reason)):
+            _require_non_empty_str(value, field_name=field)
+        try:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO operator_qa_sha_retries VALUES (?, ?, ?, ?, ?, ?)",
+                    (work_item_id, candidate_sha, observed_sha, marker_sha, reason, self._now().isoformat()),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise QAError(f"technical SHA QA retry already used for {work_item_id!r}") from exc
+
+    def technical_sha_retry_used(self, work_item_id: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM operator_qa_sha_retries WHERE work_item_id = ?", (work_item_id,),
         ).fetchone() is not None
 
     def update_status(self, run_id: str, new_status: QARunStatus) -> QARun:
