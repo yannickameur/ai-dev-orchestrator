@@ -25,6 +25,11 @@ def _finished(**extra: object) -> dict:
                                            "stopReason": "end_turn", **extra}}
 
 
+def _config_model(model: str) -> dict:
+    return {"type": "sessionUpdate", "data": {"update": {"sessionUpdate": "config_option_update",
+            "configOptions": [{"id": "model", "currentValue": model}]}}}
+
+
 def test_command_requires_both_permission_opt_ins() -> None:
     for mode, trust in (("standard", False), ("standard", True), ("unrestricted", False)):
         command = build_kiro_command(cli="/opt/kiro-cli", model="override", prompt="task",
@@ -73,6 +78,28 @@ def test_native_model_selection_and_unknown_usage() -> None:
     result = parse_kiro_stream(stream)
     assert result.successful and result.model == "claude-sonnet-4.5"
     assert result.usage is None
+
+
+def test_native_auto_model_announcement_then_selection_preserves_metering() -> None:
+    stream = _jsonl(
+        {"type": "sessionUpdate", "data": {"update": {"sessionUpdate": "config_option_update",
+            "configOptions": [{"id": "model", "currentValue": "auto"}]}}},
+        {"type": "sessionUpdate", "data": {"update": {"sessionUpdate": "config_option_update",
+            "configOptions": [{"id": "model", "currentValue": "claude-sonnet-4.5"}]}}},
+        {"type": "metadata", "data": {"meteringUsage": [{"unit": "credit", "value": 0.25}]}},
+        _finished(),
+    )
+    result = parse_kiro_stream(stream)
+    assert result.successful and result.model == "claude-sonnet-4.5" and result.usage == 0.25
+
+
+@pytest.mark.parametrize("events", [
+    (_config_model("auto"), _config_model("claude-sonnet-4.5"), _config_model("gpt-5"), _finished()),
+    (_config_model("auto"), _chunk("started"), _config_model("claude-sonnet-4.5"), _finished()),
+])
+def test_native_model_switch_is_rejected(events: tuple[dict, ...]) -> None:
+    result = parse_kiro_stream(_jsonl(*events))
+    assert not result.successful and result.error == "contradictory_model"
 
 
 def test_native_metering_rejects_unbounded_or_non_credit_values() -> None:

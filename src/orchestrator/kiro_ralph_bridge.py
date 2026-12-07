@@ -60,6 +60,18 @@ def parse_kiro_stream(stdout: bytes | str) -> ACPResult:
     terminal: str | None = None
     error: str | None = None
     final_text: str | None = None
+    activity = False
+
+    def select_model(observed: str | None) -> bool:
+        nonlocal model
+        if observed is None:
+            return True
+        if model and observed != model:
+            if model != "auto" or observed == "auto" or activity:
+                return False
+        model = observed
+        return True
+
     for line in stdout.splitlines():
         if not line.strip() or len(line) > 262_144:
             return ACPResult(False, error="malformed_output")
@@ -81,9 +93,8 @@ def parse_kiro_stream(stdout: bytes | str) -> ACPResult:
                 return ACPResult(False, error="contradictory_session")
             session_id = event_session_id or session_id
             observed_model = _identifier(data.get("model"))
-            if observed_model and model and observed_model != model:
+            if not select_model(observed_model):
                 return ACPResult(False, error="contradictory_model")
-            model = observed_model or model
         if kind == "runStarted" and isinstance(data, dict) and data.get("engine") not in (None, "v3"):
             error = "wrong_engine"
         elif kind == "sessionUpdate":
@@ -94,18 +105,19 @@ def parse_kiro_stream(stdout: bytes | str) -> ACPResult:
             if update_kind == "agent_message_chunk":
                 content = update.get("content")
                 if isinstance(content, dict) and content.get("type") == "text" and isinstance(content.get("text"), str):
+                    activity = True
                     chunks.append(content["text"])
             elif update_kind == "session_info_update":
                 observed_model = _identifier(update.get("model"))
-                if observed_model and model and observed_model != model:
+                if not select_model(observed_model):
                     return ACPResult(False, error="contradictory_model")
-                model = observed_model or model
                 meta = update.get("_meta")
                 kiro = meta.get("kiro") if isinstance(meta, dict) else None
                 if isinstance(kiro, dict):
                     if kiro.get("status") in ("failed", "error", "interrupted", "cancelled"):
                         error = "failed_session"
             elif update_kind in ("tool_call", "tool_call_update"):
+                activity = True
                 status = update.get("status")
                 if status in ("pending", "in_progress", "completed", "failed") and len(statuses) < 20:
                     statuses.append(status)
@@ -118,9 +130,8 @@ def parse_kiro_stream(stdout: bytes | str) -> ACPResult:
                                 if isinstance(option, dict) and option.get("id") == "model"]
                     if len(selected) == 1:
                         observed_model = _identifier(selected[0])
-                        if observed_model and model and observed_model != model:
+                        if not select_model(observed_model):
                             return ACPResult(False, error="contradictory_model")
-                        model = observed_model or model
         elif kind in ("interactionRequired", "pendingInteraction", "permissionRequest"):
             error = "unattended_interaction"
         elif kind == "metadata" and isinstance(data, dict):
