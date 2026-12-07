@@ -389,14 +389,16 @@ class TestShippedExampleConfig:
         registry = WorkerRegistry.load(Path("config/workers.yaml"))
         assert {w.worker_id for w in registry.all_workers()} == {
             "alice", "bob", "victor", "oscar", "milo", "juno", "gravity_primary", "gravity_secondary", "kiro",
+            "nvidia_opencode",
         }
 
     def test_config_workers_yaml_workers_are_enabled(self) -> None:
-        """Existing production workers stay enabled; Kiro remains opt-in."""
+        """Existing production workers stay enabled; Kiro and OpenCode remain opt-in."""
         registry = WorkerRegistry.load(Path("config/workers.yaml"))
         assert len(registry.enabled_workers()) == 8
-        assert len(registry.all_workers()) == 9
+        assert len(registry.all_workers()) == 10
         assert not registry.get("kiro").enabled
+        assert not registry.get("nvidia_opencode").enabled
 
     def test_kiro_profiles_match_observed_inventory(self) -> None:
         worker = WorkerRegistry.load(Path("config/workers.yaml")).get("kiro")
