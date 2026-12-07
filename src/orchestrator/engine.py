@@ -51,6 +51,7 @@ from typing import Any, Callable
 from orchestrator.worker_selector import WorkerSelectionRequest, WorkerSelector
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
 from orchestrator.git_governance import GitGovernanceError, GitWorkItemStatus, GitWorkItemStore
+from orchestrator.qa import QAError
 from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE
 from orchestrator.project_config import ProjectConfig, ProjectConfigError
 from orchestrator.project_runtime import (
@@ -731,7 +732,7 @@ class OrchestratorEngine:
             ))
             item = result.work_item
             return WorkItemSnapshot(item.work_item_id, item.status.value, item.blocked_reason)
-        except (ConfigRuntimeConflictError, ValueError, GitGovernanceError) as exc:
+        except (ConfigRuntimeConflictError, ValueError, GitGovernanceError, QAError) as exc:
             raise EngineError(str(exc)) from exc
         finally:
             runtime.close()
