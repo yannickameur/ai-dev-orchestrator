@@ -2020,13 +2020,15 @@ class MVPManager:
             # Legacy UNKNOWN verdicts predate environment classification: admit them only when
             # every failed command is the exact configured command and stopped in GNU env
             # before executing, with its precise stderr, exit 127 and empty stdout.
-            configured = (self._validation_store.get_manifest_for_run(result.engine_run_id)
-                          or self._validation_store.get_project_commands(validation.project_id))
-            known = {(c.validation_id, c.argv) for c in configured}
+            configured = self._validation_store.get_manifest_for_run(result.engine_run_id)
+            known = {c.validation_id: c.argv for c in configured or ()}
+            recorded = {r.validation_id: r for r in validation.results}
             if (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
-                    or not failures or not all(
-                        r.git_sha in (None, candidate_sha) and (r.validation_id, r.argv) in known
-                        and _is_legacy_missing_executable(r) for r in failures)):
+                    or configured is None or len(recorded) != len(validation.results) or not failures
+                    or any(c.required and c.validation_id not in recorded for c in configured)
+                    or any(r.git_sha != candidate_sha or known.get(r.validation_id) != r.argv
+                           for r in validation.results)
+                    or not all(_is_legacy_missing_executable(r) for r in failures)):
                 raise ValueError("legacy QA failure lacks exact missing-executable evidence")
         elif (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
                 or not failures or any(r.exit_code != 127 or not any(
@@ -2081,7 +2083,9 @@ class MVPManager:
         # row arbitrates concurrent calls, and interruption consumes the authorization.
         self._qa_run_store.claim_operator_retry(
             work_item_id=work_item_id, handoff_id=handoff.handoff_id,
-            candidate_sha=candidate_sha, reason=reason.strip(),
+            candidate_sha=candidate_sha,
+            reason=("legacy UNKNOWN verdict; exact configured-command GNU env missing-executable evidence; "
+                    if legacy else "") + reason.strip(),
         )
         if marker_tip:
             # Keep the marker and its revert in history while restoring the exact candidate tree.

@@ -827,7 +827,8 @@ class TestWorkItemQAFailBoundedRetry:
     @staticmethod
     def _legacy_incident(tmp_path: Path, *, stderr: str, stdout: str = "", exit_code: int = 127,
                          argv=(".venv/bin/python", "-m", "pytest"), extra_failure=None,
-                         recorded_argv=None, classes=(FailureClassification.UNKNOWN,), drift=False):
+                         recorded_argv=None, classes=(FailureClassification.UNKNOWN,), drift=False,
+                         manifest=True, result_git_sha="candidate", missing_required=False):
         validation_store = ValidationStore(tmp_path / "validation.sqlite3", clock=lambda: UTC_NOW)
         validation_store.set_project_commands("proj-1", [ValidationCommand(
             validation_id="qa-check", kind=ValidationKind.UNIT_TEST, argv=tuple(argv),
@@ -839,8 +840,9 @@ class TestWorkItemQAFailBoundedRetry:
                     validation_run_id=run_id, validation_id=vid, kind=ValidationKind.UNIT_TEST,
                     required=True, argv=tuple(vargv), status=ValidationStatus.FAILED,
                     started_at=UTC_NOW, finished_at=UTC_NOW, exit_code=code, stdout=out, stderr=err,
-                    git_sha=request.head_sha,
-                ), mvp_id=request.mvp_id, work_item_id=request.work_item_id, git_sha=request.head_sha,
+                    git_sha=request.head_sha if result_git_sha == "candidate" else result_git_sha,
+                ), mvp_id=request.mvp_id, work_item_id=request.work_item_id,
+                git_sha=request.head_sha if result_git_sha == "candidate" else result_git_sha,
             )
 
         class LegacyQA(DynamicQAEngine):
@@ -848,6 +850,16 @@ class TestWorkItemQAFailBoundedRetry:
                 self.requests.append(request)
                 if len(self.requests) <= 3:
                     run_id = f"legacy-{len(self.requests)}"
+                    if manifest:
+                        commands = [ValidationCommand(
+                            validation_id="qa-check", kind=ValidationKind.UNIT_TEST, argv=tuple(argv),
+                        )]
+                        if missing_required:
+                            commands.append(ValidationCommand(
+                                validation_id="not-recorded", kind=ValidationKind.UNIT_TEST,
+                                argv=(".venv/bin/python", "-m", "pytest", "other"),
+                            ))
+                        validation_store.record_manifest(run_id, "proj-1", commands)
                     record(run_id, request, "qa-check", recorded_argv or argv, exit_code, stderr, stdout)
                     if extra_failure:
                         record(run_id, request, "other", ("other",), *extra_failure)
@@ -892,6 +904,14 @@ class TestWorkItemQAFailBoundedRetry:
         ))
         assert retried.work_item.status is WorkItemStatus.COMPLETED
         assert stack["qa_engine"].requests[-1].head_sha == sha
+        subjects = _run_git(stack["repo"], "log", "--format=%s", "work/wi-1").stdout.splitlines()
+        assert subjects.count("chore: flag wi-1 for human review") == 1
+        assert subjects.count('Revert "chore: flag wi-1 for human review"') == 1
+        assert stack["git_store"].get("wi-1").status is GitWorkItemStatus.MERGED
+        audit_reason = stack["qa_run_store"]._conn.execute(
+            "SELECT reason FROM operator_qa_retries WHERE work_item_id = ?", ("wi-1",)
+        ).fetchone()[0]
+        assert audit_reason.startswith("legacy UNKNOWN verdict; exact configured-command GNU env missing-executable evidence;")
         old = stack["qa_run_store"].list_for_work_item("wi-1")[2]
         assert stack["qa_run_store"].get_result(old.run_id).failure_classifications == before.failure_classifications == (
             FailureClassification.UNKNOWN,)
@@ -910,6 +930,9 @@ class TestWorkItemQAFailBoundedRetry:
         {"stderr": _GNU, "recorded_argv": (".venv/bin/python", "-m", "other")},
         {"stderr": _GNU, "classes": (FailureClassification.UNKNOWN, FailureClassification.REGRESSION)},
         {"stderr": "env: 'python': No such file or directory\nenv: use -[v]S to pass options in shell scripts\n"},
+        {"stderr": _GNU, "manifest": False},
+        {"stderr": _GNU, "result_git_sha": None},
+        {"stderr": _GNU, "missing_required": True},
     ])
     def test_legacy_unknown_refuses_non_matching_evidence(self, tmp_path: Path, kwargs) -> None:
         stack, sha = self._legacy_incident(tmp_path, **kwargs)
