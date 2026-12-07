@@ -113,7 +113,7 @@ def test_wheel_import_path_unchanged(built_wheel, tmp_path):
     assert result.stdout.strip() == "OK"
 
 
-@pytest.mark.parametrize("backend", ["gravity", "vibe"])
+@pytest.mark.parametrize("backend", ["gravity", "vibe", "opencode"])
 @pytest.mark.parametrize("permission_mode", [None, "standard", "unrestricted"])
 def test_wheel_bridges_run_without_execute_permission(built_wheel, tmp_path, backend, permission_mode):
     """Launch the generated custom command from a wheel with 0644 bridges.
@@ -126,18 +126,28 @@ def test_wheel_bridges_run_without_execute_permission(built_wheel, tmp_path, bac
     for bridge in (installed / "orchestrator").glob("*_ralph_bridge.py"):
         bridge.chmod(0o644)
 
+    if backend == "opencode" and permission_mode is not None:
+        pytest.skip("OpenCode permission flags are intentionally unsupported until validated")
+
     binaries = tmp_path / "bin"
     binaries.mkdir()
-    provider = binaries / ("agy" if backend == "gravity" else "vibe")
+    provider = binaries / {"gravity": "agy", "vibe": "vibe", "opencode": "opencode"}[backend]
+    response = (
+        "{'type': 'text', 'part': {'text': json.dumps({'args': sys.argv[1:], "
+        "'model': os.getenv('VIBE_ACTIVE_MODEL'), 'cwd': os.getcwd()})}}"
+        if backend == "opencode" else
+        "{'args': sys.argv[1:], 'model': os.getenv('VIBE_ACTIVE_MODEL'), 'cwd': os.getcwd()}"
+    )
     provider.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
-        "print(json.dumps({'args': sys.argv[1:], 'model': os.getenv('VIBE_ACTIVE_MODEL'), 'cwd': os.getcwd()}))\n"
+        "#!/usr/bin/env python3\nimport json, os, sys\n"
+        f"print(json.dumps({response}))\n"
     )
     provider.chmod(0o755)
     env = os.environ.copy()
     env.update(PYTHONPATH=str(installed), PATH=str(binaries) + os.pathsep + env["PATH"])
     env.pop("VIBE_ACTIVE_MODEL", None)
+    if backend == "opencode":
+        env["NVIDIA_API_KEY"] = "test-key"
     result = subprocess.run(
         [sys.executable, "-c", """
 import json, subprocess, sys
@@ -148,7 +158,8 @@ from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.ralph_execution_engine import _write_runtime_config
 
 backend, mode = sys.argv[1:]
-request = SimpleNamespace(worker=SimpleNamespace(backend=backend, provider=backend), model='test-model',
+provider = 'nvidia' if backend == 'opencode' else backend
+request = SimpleNamespace(worker=SimpleNamespace(backend=backend, provider=provider), model='test-model',
     reasoning_effort=None, instructions='Corriger le café.\\nLOOP_COMPLETE', timeout_seconds=30,
     success_topics=frozenset({'work.completed'}), failure_topics=frozenset({'work.failed'}))
 mode = ExecutionPermissionMode(mode) if mode else None
@@ -166,7 +177,10 @@ print(run.stdout, end='')
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
     prompt = "Corriger le café.\nLOOP_COMPLETE"
-    if backend == "gravity":
+    if backend == "opencode":
+        expected = ["run", "--format", "json", "--model", "test-model", prompt]
+        assert observed["model"] is None
+    elif backend == "gravity":
         expected = ["-p", prompt, "--mode=accept-edits"]
         if permission_mode == "unrestricted":
             expected += ["--dangerously-skip-permissions"]

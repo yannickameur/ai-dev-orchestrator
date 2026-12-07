@@ -76,6 +76,7 @@ from orchestrator.providers.gravity_adapter import GravityAdapter
 from orchestrator.providers.kiro_adapter import KiroAdapter
 from orchestrator.providers.mistral_vibe_adapter import MistralVibeAdapter
 from orchestrator.providers.ollama_adapter import OllamaAdapter
+from orchestrator.providers.opencode_nvidia_adapter import OpenCodeNvidiaAdapter
 from orchestrator.qa import QAPolicy, QARunStore
 from orchestrator.quota_manager import QuotaManager, QuotaPolicy
 from orchestrator.ralph_execution_engine import RalphExecutionEngine
@@ -102,6 +103,7 @@ _PROVIDER_ADAPTER_FACTORIES: dict[str, Callable[[], ProviderAdapter]] = {
     "gravity": GravityAdapter,
     "kiro": KiroAdapter,
     "ollama": OllamaAdapter,
+    "nvidia": OpenCodeNvidiaAdapter,
 }
 
 # Deterministic, stable filenames under ProjectConfig.project.state_dir —

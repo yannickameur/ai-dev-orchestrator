@@ -39,8 +39,9 @@ def test_parses_via_worker_registry():
         worker_ids = {w.worker_id for w in registry.all_workers()}
         assert worker_ids == {
             "alice", "bob", "victor", "oscar", "milo", "juno", "gravity_primary", "gravity_secondary", "kiro",
+            "nvidia_opencode",
         }
-        assert len(registry.enabled_workers()) == 8  # P20: DeepSeek/Kimi removed, all 8 now enabled
+        assert len(registry.enabled_workers()) == 8  # NVIDIA/OpenCode is opt-in.
     finally:
         path.unlink()
 
