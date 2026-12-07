@@ -345,6 +345,39 @@ Status: APPROVED
 
 ### ID
 
+kiro-native-model-transition
+
+### Objective
+
+Accept the native Kiro CLI 3.8.2 model negotiation observed in four local ACP captures.
+
+### WorkItems
+
+#### WI-KIRO-04C — Accept the native initial auto model announcement
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- An ACP session initially advertises `auto` and then publishes the selected concrete model before its first text or tool activity. Make the smallest parser correction in `kiro_ralph_bridge.py`. Preserve the exact requested model check and reject conflicting concrete models, a switch after activity, and absent or invalid terminal evidence.
+- Add a small offline regression using the observed two `config_option_update` events followed by the normal terminal outcome. Preserve valid metadata metering. No provider calls, broad refactors, configuration changes or deployment. Run the existing focused bridge tests.
+
+### QA
+
+#### QA-KIRO-NATIVE — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone Kiro qualification
+
+Status: APPROVED
+
+### ID
+
 kiro-acceptance
 
 ### Objective
