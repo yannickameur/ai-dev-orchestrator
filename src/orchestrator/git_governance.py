@@ -250,6 +250,9 @@ class LocalGitWorkspace:
             return None
         return result.stdout.strip() or None
 
+    def parent_sha(self, ref: str) -> str | None:
+        return self.try_rev_parse(f"{ref}^")
+
     def changed_files(self, from_ref: str, to_ref: str) -> tuple[str, ...]:
         """Read-only ``git diff --name-only`` between two refs — used to
         independently verify *what* actually changed across an unexpected
@@ -257,6 +260,17 @@ class LocalGitWorkspace:
         self._require_repository()
         result = self._run(["diff", "--name-only", from_ref, to_ref])
         return tuple(line for line in result.stdout.splitlines() if line)
+
+    def restore_marker_commit(self, marker_sha: str, candidate_sha: str, *, work_item_id: str) -> str:
+        """Revert a verified marker-only commit, retaining both commits in history."""
+        self._require_repository()
+        if self.head_sha() != marker_sha or self.changed_files(candidate_sha, marker_sha) != ("ROADMAP.md",):
+            raise GitGovernanceError("human-review marker is no longer the branch tip")
+        self._run(["revert", "--no-edit", marker_sha])
+        restored = self.head_sha()
+        if self.changed_files(candidate_sha, restored):
+            raise GitGovernanceError("marker revert did not restore the candidate tree")
+        return restored
 
     def branch_exists(self, name: str) -> bool:
         self._require_repository()
@@ -1039,9 +1053,13 @@ class GitGovernanceService:
         if from_sha == to_sha:
             return True
         if not noise_path_prefixes:
-            return False
+            return (
+                ws.try_rev_parse(from_sha) is not None
+                and ws.try_rev_parse(to_sha) is not None
+                and not ws.changed_files(from_sha, to_sha)
+            )
         changed = ws.changed_files(from_sha, to_sha)
-        return bool(changed) and all(f.startswith(noise_path_prefixes) for f in changed)
+        return all(f.startswith(noise_path_prefixes) for f in changed)
 
     @property
     def policy(self) -> GitGovernancePolicy:
