@@ -1,5 +1,26 @@
 # QA Governance (Slice 22 + Slice 23 + Slice 24)
 
+## Audited single environment retry
+
+An operator may request one final-QA retry for a `HUMAN_REVIEW_REQUIRED`
+WorkItem through `OrchestratorEngine.retry_human_review_qa`:
+
+```python
+engine.retry_human_review_qa(
+    "wi-1", candidate_sha="<full 40-character SHA>",
+    reason="Installed the missing QA executable", confirm=True,
+)
+```
+
+The engine requires durable environment-only final-QA evidence, the
+corroborating missing-executable diagnostic (exit 127 plus its diagnostic),
+successful independent DEV A/DEV B, and matching governed Git evidence.
+The confirmation, reason, handoff and candidate SHA are recorded before QA
+starts; an interrupted or failed retry consumes the sole attempt. If the
+engine's exact committed ROADMAP marker follows the candidate, it creates a
+governed revert commit so both marker commits remain auditable and QA sees
+only the original candidate tree. Any additional drift is refused.
+
 **Current, still-implemented core:** `src/orchestrator/qa.py`,
 `src/orchestrator/qa_knowledge.py`, `src/orchestrator/qa_protection.py`
 (Slice 22 — provider-independent contracts/persistence/knowledge base)

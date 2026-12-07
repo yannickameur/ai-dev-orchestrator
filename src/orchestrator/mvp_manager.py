@@ -164,6 +164,7 @@ from orchestrator.project_state import (
 from orchestrator.qa import (
     QAEngine,
     QAEvidenceManifest,
+    FailureClassification,
     QAPhase,
     QAPolicy,
     QARequest,
@@ -1962,6 +1963,122 @@ class MVPManager:
         return await self._run_qa_and_finalize(
             project=project, mvp_id=mvp_id, work_item=work_item,
             head_sha=head_sha, base_sha=base_sha, on_event=on_event,
+        )
+
+    async def retry_human_review_qa(
+        self, work_item_id: str, *, candidate_sha: str, reason: str, confirmed: bool,
+    ) -> WorkItemRunResult:
+        """Audited one-time retry of a proven missing-QA-executable failure."""
+        from orchestrator.git_governance import LocalGitWorkspace
+        from orchestrator.internal_qa_engine import changed_files_since
+        from orchestrator.validation import ValidationStatus
+
+        if not confirmed:
+            raise ValueError("explicit confirmation is required")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be nonblank")
+        if not isinstance(candidate_sha, str) or len(candidate_sha) != 40 or any(
+            char not in "0123456789abcdef" for char in candidate_sha
+        ):
+            raise ValueError("candidate_sha must be a full lowercase Git SHA")
+        if not self._qa_enabled or self._git_governance_service is None or self._execution_store is None:
+            raise ValueError("audited QA retry requires QA, execution history, and Git governance")
+        work_item = self._project_state_store.get_work_item(work_item_id)
+        if self._qa_run_store.operator_retry_used(work_item_id):
+            raise ValueError("operator QA retry already used")
+        if work_item.status is not WorkItemStatus.BLOCKED or not (work_item.blocked_reason or "").startswith(
+            "HUMAN_REVIEW_REQUIRED:"
+        ):
+            raise ValueError("work item is not HUMAN_REVIEW_REQUIRED")
+
+        runs = [r for r in self._qa_run_store.list_for_work_item(work_item_id)
+                if r.phase is QAPhase.FINAL_VERIFICATION]
+        failed = runs[-1] if runs else None
+        if failed is None or failed.status is not QARunStatus.COMPLETED or failed.verdict is None:
+            raise ValueError("durable final QA failure evidence is missing")
+        result = self._qa_run_store.get_result(failed.run_id)
+        if (failed.verdict.status is not QAVerdictStatus.FAIL or failed.expected_head_sha != candidate_sha
+                or result is None or result.observed_head_sha != candidate_sha
+                or result.failure_classifications != (FailureClassification.ENVIRONMENT_FAILURE,)):
+            raise ValueError("final QA evidence is not an environment-only failure on candidate_sha")
+        if self._validation_store is None or not result.engine_run_id:
+            raise ValueError("durable validation evidence is missing")
+        validation = self._validation_store.get_gate_result(result.engine_run_id)
+        failures = [r for r in validation.results if r.status is not ValidationStatus.PASSED]
+        if (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
+                or not failures or any(r.exit_code != 127 or not any(
+            marker in (r.stderr + " " + r.stdout).lower()
+            for marker in ("not found", "no such file", "executable not found", "command not found")
+        ) for r in failures)):
+            raise ValueError("QA failure lacks corroborated missing-executable evidence")
+
+        executions = self._execution_store.list_for_task(work_item_id)
+        handoffs = self._handoff_store.list_for_work_item(work_item_id)
+        succeeded = {e.execution_id: e for e in executions
+                     if e.role == DEFAULT_WORK_ITEM_ROLE and e.status is ExecutionStatus.SUCCEEDED and e.git_sha_after}
+        dev_a = next((h for h in handoffs if (h.next_action or "").startswith(_DEV_A_DONE_PREFIX)
+                      and h.execution_id in succeeded
+                      and succeeded[h.execution_id].worker_id == h.worker_id
+                      and succeeded[h.execution_id].git_sha_after == h.git_sha_after), None)
+        dev_b = next((h for h in handoffs if (h.next_action or "").startswith(_DEV_B_DONE_PREFIX)
+                      and h.execution_id in succeeded
+                      and succeeded[h.execution_id].worker_id == h.worker_id
+                      and succeeded[h.execution_id].git_sha_after == h.git_sha_after
+                      and h.worker_id != (dev_a.worker_id if dev_a else None)), None)
+        if dev_a is None or dev_b is None:
+            raise ValueError("successful independent DEV A and DEV B evidence is missing")
+        handoff = next((h for h in reversed(handoffs) if h.git_sha_after == candidate_sha and h.execution_id), None)
+        if handoff is None:
+            raise ValueError("matching durable handoff is missing")
+        mvp = self._project_state_store.get_mvp(work_item.mvp_id)
+        project = self._project_state_store.get_project(mvp.project_id)
+        record = self._git_governance_service.try_get(work_item_id)
+        ws = LocalGitWorkspace(project.workspace)
+        status = ws.working_tree_status()
+        if (record is None or record.status is not GitWorkItemStatus.IN_PROGRESS
+                or status.tracked_dirty or status.untracked):
+            raise ValueError("governed Git evidence is missing or working tree is dirty")
+        tip = ws.try_rev_parse(record.work_branch)
+        marker_tip = False
+        if tip != candidate_sha:
+            changed = changed_files_since(Path(project.workspace), candidate_sha, tip) if tip else ()
+            marker = (f"\n## HUMAN REVIEW REQUIRED — {work_item_id}\n\n"
+                      f"QA attempts: {self._count_qa_cycles(work_item_id, QAPhase.FINAL_VERIFICATION)}/"
+                      f"{self._qa_policy.max_qa_cycles}\n\nLast SHA:\n{candidate_sha}\n\nFailures:\n- "
+                      f"{failed.verdict.reason}\n\nAction:\nHuman review required before resuming.\n")
+            commit = ws._run(["show", "-s", "--format=%s", tip]).stdout.strip() if tip else ""
+            marker_matches = ws.read_blob(tip, "ROADMAP.md") == (
+                (ws.read_blob(candidate_sha, "ROADMAP.md") or b"") + marker.encode()
+            )
+            if (ws.parent_sha(tip) != candidate_sha or changed != ("ROADMAP.md",)
+                    or commit != f"chore: flag {work_item_id} for human review" or not marker_matches):
+                raise ValueError("branch drift is not the exact engine human-review roadmap marker")
+            marker_tip = True
+        # Claim only after all admission checks, but before branch mutation. The unique
+        # row arbitrates concurrent calls, and interruption consumes the authorization.
+        self._qa_run_store.claim_operator_retry(
+            work_item_id=work_item_id, handoff_id=handoff.handoff_id,
+            candidate_sha=candidate_sha, reason=reason.strip(),
+        )
+        if marker_tip:
+            # Keep the marker and its revert in history while restoring the exact candidate tree.
+            self._git_governance_service.reconcile(
+                work_item_id, repository_path=project.workspace, known_execution_shas=frozenset({tip}),
+            )
+            ws.switch(record.work_branch)
+            restored = ws.restore_marker_commit(tip, candidate_sha, work_item_id=work_item_id)
+            self._git_governance_service.capture_head(work_item_id, repository_path=project.workspace)
+        else:
+            restored = candidate_sha
+        if ws.changed_files(candidate_sha, restored) or ws.working_tree_status().tracked_dirty:
+            raise ValueError("could not restore the exact QA candidate SHA safely")
+        self._git_governance_service._store.update_head(work_item_id, candidate_sha)
+
+        self._project_state_store.authorize_human_review_qa_retry(work_item_id)
+        item = self._project_state_store.mark_work_item_running(work_item_id)
+        return await self._run_qa_and_finalize(
+            project=project, mvp_id=work_item.mvp_id, work_item=item,
+            head_sha=candidate_sha, base_sha=record.base_sha,
         )
 
     def _requeue_or_give_up(
