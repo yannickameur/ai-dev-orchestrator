@@ -345,6 +345,39 @@ Status: APPROVED
 
 ### ID
 
+qa-legacy-runtime-store
+
+### Objective
+
+Let the production operator action read the same durable evidence as QA.
+
+### WorkItems
+
+#### WI-QA-LEGACY-LAUNCH-03 — Wire the existing validation store to the operator action
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- TDD first: via ProjectRuntime.open and the public operator action, the real production composition must expose the same existing ValidationStore to the manager and InternalQAEngine. The current call rejects with "durable validation evidence is missing" even though QAResult.engine_run_id points to the exact persisted manifest and run. Reuse an existing narrow injection seam. Preserve legacy manager behavior: prior QA flow intentionally omitted the legacy quality-gate store, so avoid enabling duplicate QA or changing unrelated callers.
+- Cover the production-composed, one-attempt missing-executable recovery end-to-end including Git and final QA. Live state is untouched by workers. No infrastructure or direct SQLite edits; keep unreleased 0.2.8.
+
+### QA
+
+#### QA-LEGACY-RUNTIME — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone legacy GNU env wrapper
+
+Status: APPROVED
+
+### ID
+
 qa-legacy-env-wrapper
 
 ### Objective
