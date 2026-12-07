@@ -899,7 +899,6 @@ class TestWorkItemQAFailBoundedRetry:
     _ENV_ARGV = ("env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider")
 
     @pytest.mark.parametrize("argv,stderr", [
-        (None, _GNU),
         (_ENV_ARGV, _GNU),
         (_ENV_ARGV, _GNU_SHEBANG),
         (_ENV_ARGV, _GNU_SHEBANG.rstrip("\n")),
@@ -910,12 +909,23 @@ class TestWorkItemQAFailBoundedRetry:
         extra = {"argv": argv} if argv else {}
         stack, sha = self._legacy_incident(tmp_path, stderr=stderr, **extra)
         manager = stack["manager"]
+        stack["validation_store"] = manager._validation_store
         before = stack["qa_run_store"].get_result(stack["qa_run_store"].list_for_work_item("wi-1")[-1].run_id)
         retried = asyncio.run(manager.retry_human_review_qa(
             "wi-1", candidate_sha=sha, reason="legacy missing venv restored", confirmed=True,
         ))
         assert retried.work_item.status is WorkItemStatus.COMPLETED
         assert stack["qa_engine"].requests[-1].head_sha == sha
+        assert len(stack["qa_engine"].requests) == 4
+        validation = stack["validation_store"].get_gate_result(before.engine_run_id)
+        persisted = validation.results[0]
+        manifest = stack["validation_store"].get_manifest_for_run(before.engine_run_id)
+        assert [(command.validation_id, command.argv) for command in manifest] == [
+            ("qa-check", self._ENV_ARGV),
+        ]
+        assert persisted.argv == self._ENV_ARGV
+        assert persisted.exit_code == 127 and persisted.stdout == "" and persisted.stderr == stderr
+        assert validation.git_sha == persisted.git_sha == sha
         subjects = _run_git(stack["repo"], "log", "--format=%s", "work/wi-1").stdout.splitlines()
         assert subjects.count("chore: flag wi-1 for human review") == 1
         assert subjects.count('Revert "chore: flag wi-1 for human review"') == 1
@@ -931,6 +941,7 @@ class TestWorkItemQAFailBoundedRetry:
             asyncio.run(manager.retry_human_review_qa("wi-1", candidate_sha=sha, reason="again", confirmed=True))
 
     @pytest.mark.parametrize("kwargs", [
+        {"stderr": _GNU, "argv": (".venv/bin/python", "-m", "pytest")},
         {"stderr": "env: '.venv/bin/python': No such file or directory\n"},  # no hint
         {"stderr": "No such file or directory"},  # incidental
         {"stderr": _GNU, "exit_code": 1},

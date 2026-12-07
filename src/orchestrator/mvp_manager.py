@@ -133,10 +133,10 @@ docstring; nothing here changes for either.
 
 from __future__ import annotations
 
-import re
 import asyncio
 import hashlib
 import logging
+import re
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -410,10 +410,8 @@ _GNU_ENV_HINTS = (
 
 def _legacy_inner_executable(argv: tuple[str, ...]) -> str | None:
     """Inner command of a narrow ``env [NAME=VALUE ...] COMMAND ...`` wrapper, else ``None``."""
-    if not argv:
+    if not argv or argv[0] != "env":
         return None
-    if argv[0] != "env":
-        return argv[0]
     rest = list(argv[1:])
     while rest and _ENV_ASSIGNMENT.fullmatch(rest[0]):
         rest.pop(0)
