@@ -320,6 +320,20 @@ class ExecutionStore:
             (account, reset_key, day_start.astimezone(timezone.utc).isoformat()),
         ).fetchone()[0])
 
+    def kiro_observation_current(self, account: str, reset_at: datetime, now: datetime,
+                                 observed_at: datetime, remaining: float,
+                                 day_start_remaining: float) -> bool:
+        """Reject a snapshot already superseded by an admitted observation."""
+        reset_key = reset_at.astimezone(timezone.utc).isoformat()
+        day = now.astimezone(reset_at.tzinfo).date().isoformat()
+        previous = self._conn.execute(
+            "SELECT observed_at, remaining, day_start_remaining FROM kiro_observations WHERE account = ? AND reset_at = ? AND day = ?",
+            (account, reset_key, day),
+        ).fetchone()
+        return previous is None or (observed_at.astimezone(timezone.utc).isoformat() >= previous[0]
+                                    and remaining <= previous[1]
+                                    and day_start_remaining == previous[2])
+
     def reserve_kiro_credits(self, execution_id: str, account: str, reset_at: datetime,
                              now: datetime, observed_at: datetime, remaining: float,
                              day_start_remaining: float, credits: float, available: float) -> bool:

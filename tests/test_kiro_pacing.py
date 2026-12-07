@@ -175,6 +175,26 @@ def test_selector_reports_local_reservations(tmp_path):
     store.close()
 
 
+def test_selector_defers_when_snapshot_is_superseded(tmp_path):
+    store = ExecutionStore(tmp_path / "executions.db", clock=lambda: NOW)
+    newer = NOW + timedelta(minutes=1)
+    assert store.reserve_kiro_credits("first", "account", RESET, newer, newer,
+                                      25.5, 26, 0.1, 0.5)
+    worker = Worker.with_single_profile(worker_id="kiro", display_name="Kiro", provider="kiro",
+                                        backend="kiro", model="qwen3-coder-next")
+    state = ProviderState(provider="kiro", observed_at=NOW,
+                          availability=ProviderAvailability(True, NOW),
+                          installed_models=frozenset({"qwen3-coder-next"}),
+                          monthly_credits=credits(), model_credit_bounds=(("qwen3-coder-next", 0.1),))
+    manager = QuotaManager({"kiro": StateAdapter(state)}, QuotaPolicy(timedelta(minutes=1)), clock=lambda: newer)
+    with pytest.raises(NoEligibleWorkerError) as error:
+        asyncio.run(WorkerSelector([worker], manager, clock=lambda: newer,
+                                   execution_store=store).select(WorkerSelectionRequest()))
+    assert error.value.diagnostics[0].reason == "credit_balance_unknown"
+    assert error.value.diagnostics[0].daily_credit_remaining is None
+    store.close()
+
+
 def test_kiro_auth_failure_keeps_its_diagnostic():
     worker = Worker.with_single_profile(worker_id="kiro", display_name="Kiro", provider="kiro",
                                         backend="kiro", model="qwen3-coder-next")

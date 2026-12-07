@@ -790,8 +790,16 @@ class WorkerSelector:
                 remaining = pacing[2] if pacing else None
                 if remaining is not None and self._execution_store is not None:
                     credits = result.monthly_credits
-                    remaining = max(0.0, remaining - self._execution_store.kiro_reserved_today(
-                        credits.account, credits.reset_at, self._clock()))
+                    if not self._execution_store.kiro_observation_current(
+                        credits.account, credits.reset_at, self._clock(), credits.observed_at,
+                        credits.remaining, credits.day_start_remaining,
+                    ):
+                        available = False
+                        reason = "credit_balance_unknown"
+                        remaining = None
+                    else:
+                        remaining = max(0.0, remaining - self._execution_store.kiro_reserved_today(
+                            credits.account, credits.reset_at, self._clock()))
                 diagnostics.append(
                     ProviderSelectionDiagnostic(
                         provider=provider,
