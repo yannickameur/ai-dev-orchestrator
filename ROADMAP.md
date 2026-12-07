@@ -345,6 +345,40 @@ Status: APPROVED
 
 ### ID
 
+qa-environment-recovery
+
+### Objective
+
+Resume one governed final QA attempt after a documented environment failure.
+
+### WorkItems
+
+#### WI-QA-ENV-RECOVERY-01 — Audited single QA retry after an environment incident
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Add one public engine operator action with explicit confirmation, nonblank reason and full matching candidate SHA. Admit only HUMAN_REVIEW_REQUIRED with existing durable proof of an environment-only final QA failure, successful DEV A and independent DEV B, and governed Git evidence. Use existing classifications and recognize the evidenced missing QA executable case (exit 127 plus corroborating diagnostic), not generic regressions or exit code alone.
+- Preserve all historical evidence. Reuse an existing audited handoff and supported transition, admitting at most one operator retry, including concurrent or interrupted invocation. Resume only deterministic final QA on the original SHA and integrate through existing Git governance only after PASS. Refuse drift and insufficient evidence. The real blocked flow appends a committed human-review ROADMAP marker after the QA SHA. Account for only that provably engine-generated, roadmap-only marker using existing governed Git operations, preserve its audit trail and never validate or merge an unreviewed tree. If safe exact-SHA recovery is impossible, refuse explicitly.
+- TDD offline for the valid flow and refusals for wrong SHA, blank reason, missing confirmation, wrong state, used attempt and missing or mixed evidence. Test the actual marker and preserve the ordinary recovery path. Document the public invocation and prepare engine 0.2.7 packaging. Do not touch the live OpenCode checkout, live runtime state, services or production deployment.
+
+### QA
+
+#### QA-ENV-RECOVERY — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone Kiro native negotiation
+
+Status: APPROVED
+
+### ID
+
 kiro-native-model-transition
 
 ### Objective
