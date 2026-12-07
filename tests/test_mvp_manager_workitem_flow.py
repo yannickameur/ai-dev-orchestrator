@@ -2313,3 +2313,62 @@ class TestRecoveryBudgetAfterReopen:
         assert manager._recovery_attempts_left("wi-1") == 2  # was 0 before the fix
         asyncio.run(manager.run_next_work_item("mvp-1"))
         assert "Recovery attempts remaining after this one: 2" in stack["engine"].requests[3].instructions
+
+
+# --- WI-ROLES-04: offline pilot regression (backend / frontend / unscoped) ---
+
+
+def _commit_guides(repo: Path, scope: str | None) -> None:
+    paths = ["AGENTS.md", "resources/roles/dev/AGENTS.md", "resources/roles/review/AGENTS.md", "protected/spec.txt"]
+    if scope == "frontend":
+        paths += ["resources/roles/ux/AGENTS.md", "resources/roles/ui/AGENTS.md"]
+    for path in paths:
+        file = repo / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(f"base {path}\n")
+    _run_git(repo, "add", "-A")
+    _run_git(repo, "commit", "-m", "guides and protected spec")
+
+
+class TestPilotAdoptionRegression:
+    @pytest.mark.parametrize("scope", ["backend", "frontend", None])
+    def test_pilot_flow_distinct_review_sha_bound_qa_and_protected_path(self, tmp_path: Path, scope) -> None:
+        options = {"title": "A"} if scope is None else {"title": "A", "instruction_scope": scope}
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            work_item_options=options,
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None],
+        )
+        stack["manager"]._qa_protected_paths = ("protected/spec.txt",)
+        _commit_guides(stack["repo"], scope)
+
+        result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+
+        assert result.work_item.status is WorkItemStatus.COMPLETED
+        first, second = stack["engine"].requests
+        assert (first.worker.worker_id, second.worker.worker_id) == ("alice", "victor")
+        assert (scope is None) == ("base AGENTS.md" not in first.instructions)
+        qa_request = stack["qa_engine"].requests[0]
+        assert qa_request.phase is QAPhase.FINAL_VERIFICATION
+        record = stack["git_store"].get("wi-1")
+        assert record.status is GitWorkItemStatus.MERGED
+        assert qa_request.head_sha == record.current_head_sha == record.merged_sha
+        run = stack["qa_run_store"].list_for_work_item("wi-1")[0]
+        assert run.verdict.status is QAVerdictStatus.PASS
+        print(f"PILOT scope={scope} qa_head={qa_request.head_sha} merged={record.merged_sha}")
+
+    @pytest.mark.parametrize("scope", ["backend", "frontend", None])
+    def test_declared_protected_path_change_blocks_merge(self, tmp_path: Path, scope) -> None:
+        options = {"title": "A"} if scope is None else {"title": "A", "instruction_scope": scope}
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            work_item_options=options,
+            dev_actions=[_commit_action("protected/spec.txt", "tampered\n", "touch protected"), None],
+        )
+        stack["manager"]._qa_protected_paths = ("protected/spec.txt",)
+        _commit_guides(stack["repo"], scope)
+
+        result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+
+        assert result.work_item.status is not WorkItemStatus.COMPLETED
+        assert stack["git_store"].get("wi-1").status is not GitWorkItemStatus.MERGED
