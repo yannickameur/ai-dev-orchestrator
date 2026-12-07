@@ -147,6 +147,23 @@ lock. See `tests/test_git_governance.py::TestMergeHeadDriftHardening`.
 
 ## Restart recovery
 
+For a stranded, terminal DEV B failure after a successful DEV A, callers may
+use `OrchestratorEngine.recover_failed_dev_b(work_item_id, confirmed=True,
+reason=..., approved_dev_a_sha=...)`. The action checks the last two developer
+execution records and the SHA-bound DEV A handoff, preserves the current
+governed branch tip under `refs/aido/recovery/<work-item-hash>/<execution-id>`,
+then returns the branch to the exact approved DEV A SHA. It refuses dirty or
+diverged repositories and is serialized by a per-item state-directory lock.
+The failed DEV B record remains FAILED and the ordinary recovery path starts a
+new DEV B execution and deterministic QA; it is never review evidence.
+
+```python
+snapshot = engine.recover_failed_dev_b(
+    "wi-42", confirmed=True, reason="audited failed DEV B identity",
+    approved_dev_a_sha=dev_a_sha,  # exact full SHA from the DEV A audit
+)
+```
+
 `GitGovernanceService.reconcile(...)` reconstructs state from
 `GitWorkItemStore` **plus the real repository** — never from "whichever
 branch happens to be checked out right now" (that is explicitly not
