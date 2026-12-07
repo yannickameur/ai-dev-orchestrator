@@ -21,6 +21,7 @@ from orchestrator import worker_selector as worker_selector_module
 from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.providers.contracts import (
     ProviderAvailability,
+    MonthlyCredits,
     ProviderState,
     QuotaWindow,
     ResetCredit,
@@ -115,6 +116,51 @@ def _victor(**overrides) -> Worker:
     )
     fields.update(overrides)
     return Worker.with_single_profile(**fields)
+
+
+def test_kiro_retired_model_uses_current_profile_or_other_worker():
+    kiro = Worker(
+        worker_id="kiro", display_name="Kiro", provider="kiro", backend="kiro",
+        capabilities=frozenset({"developer"}), priority=120,
+        profiles=(ExecutionProfile("standard", QualityTier.STANDARD, "qwen3-coder-next"),
+                  ExecutionProfile("auto", QualityTier.STANDARD, "auto")),
+        default_profile_id="standard",
+    )
+    current = ProviderState(provider="kiro", observed_at=UTC_NOW,
+                            availability=_availability(True), installed_models=frozenset({"auto"}),
+                            monthly_credits=MonthlyCredits("account", 26, UTC_NOW + timedelta(days=26),
+                                UTC_NOW, UTC_NOW + timedelta(hours=1), 26),
+                            model_credit_bounds=(("auto", 0.5),))
+    selector = WorkerSelector([kiro, _alice()], _quota_manager({
+        "kiro": FakeAdapter(current), "anthropic": FakeAdapter(_state("anthropic")),
+    }), clock=lambda: UTC_NOW)
+    chosen = asyncio.run(selector.select(WorkerSelectionRequest(required_capabilities=frozenset({"developer"}))))
+    assert chosen.worker_id == "kiro" and chosen.profile().model == "auto"
+
+    retired = ProviderState(provider="kiro", observed_at=UTC_NOW,
+                            availability=_availability(True), installed_models=frozenset())
+    selector = WorkerSelector([kiro, _alice()], _quota_manager({
+        "kiro": FakeAdapter(retired), "anthropic": FakeAdapter(_state("anthropic")),
+    }), clock=lambda: UTC_NOW)
+    assert asyncio.run(selector.select(WorkerSelectionRequest(required_capabilities=frozenset({"developer"})))).worker_id == "claude_dev_01"
+
+
+def test_kiro_context_budget_uses_native_window_and_falls_back():
+    from types import SimpleNamespace
+
+    kiro = Worker.with_single_profile(worker_id="kiro", display_name="Kiro", provider="kiro",
+                                      backend="kiro", model="qwen3-coder-next", priority=120,
+                                      capabilities=frozenset({"developer"}))
+    state = ProviderState(provider="kiro", observed_at=UTC_NOW,
+                          availability=_availability(True),
+                          installed_models=frozenset({"qwen3-coder-next"}),
+                          model_context_windows=(("qwen3-coder-next", 1000),))
+    selector = WorkerSelector([kiro, _alice()], _quota_manager({
+        "kiro": FakeAdapter(state), "anthropic": FakeAdapter(_state("anthropic")),
+    }), clock=lambda: UTC_NOW)
+    request = WorkerSelectionRequest(required_capabilities=frozenset({"developer"}),
+                                     complexity_assessment=SimpleNamespace(context_budget_tokens=1001))
+    assert asyncio.run(selector.select(request)).worker_id == "claude_dev_01"
 
 
 class TestWorkerModel:

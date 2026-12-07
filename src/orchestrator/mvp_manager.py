@@ -759,6 +759,8 @@ class MVPManager:
                 logger.warning("%s delivery failed; ignored", kind, exc_info=True)
 
         timeout_seconds = self._timeout_seconds
+        if worker.backend == "kiro" and timeout_seconds == DEFAULT_TIMEOUT_SECONDS:
+            timeout_seconds = 600.0
         qualification = profile.local_qualification if worker.provider == "ollama" else None
         if qualification is not None:
             timeout_seconds = min(timeout_seconds, qualification.timeout_seconds)
@@ -1889,6 +1891,8 @@ class MVPManager:
         execution resumes it. Anything else stays terminal ``FAILED``."""
         cause = classify_stop(result)
         recoverable = self._recovery_allowed(work_item.work_item_id, cause)
+        if result.record.provider == "kiro" and self._execution_store is not None:
+            recoverable = recoverable and self._failed_count(self._budget_records(work_item.work_item_id)) <= 1
         previous = self._handoff_store.latest_for_work_item(work_item.work_item_id)
         detail = diagnostic.summary if diagnostic is not None else "no diagnostic"
         # What the stopped worker reported (e.g. hypotheses tested) and its

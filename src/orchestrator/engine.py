@@ -189,6 +189,10 @@ class ProviderSnapshot:
     installed_models: tuple[str, ...] | None = None
     loaded_models: tuple[str, ...] | None = None
     workers_with_installed_profiles: tuple[str, ...] | None = None
+    days_remaining: int | None = None
+    daily_credit_allowance: float | None = None
+    daily_credit_remaining: float | None = None
+    model_rate_multipliers: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,7 +426,7 @@ class OrchestratorEngine:
             adapters = {p: a for p, a in self._provider_adapters.items() if p in providers}
         else:
             try:
-                adapters = resolve_provider_adapters(providers)
+                adapters = resolve_provider_adapters(providers, kiro_config=self._config.execution)
             except ProjectRuntimeError as exc:
                 raise EngineConfigError(str(exc)) from exc
 
@@ -447,10 +451,14 @@ class OrchestratorEngine:
                 continue
             if isinstance(state, BaseException):
                 raise state
+            pacing = (state.monthly_credits.pacing(datetime.now(timezone.utc))
+                      if provider == "kiro" and state.monthly_credits else None)
+            available = state.availability.available and (provider != "kiro" or pacing is not None)
             reason = (
                 "available"
-                if state.availability.available
-                else (state.availability.reason.value if state.availability.reason else "unknown")
+                if available
+                else ("credit_balance_unknown" if provider == "kiro" and pacing is None
+                      else state.availability.reason.value if state.availability.reason else "unknown")
             )
             reset_at = tuple(w.reset_at.isoformat() for w in state.quota_windows if w.reset_at is not None)
             quota_windows = tuple(
@@ -471,7 +479,7 @@ class OrchestratorEngine:
             )
             snapshots.append(
                 ProviderSnapshot(
-                    provider=provider, available=state.availability.available, reason=reason,
+                    provider=provider, available=available, reason=reason,
                     reset_at=reset_at, quota_windows=quota_windows, reset_credits=reset_credits,
                     installed_models=(
                         tuple(sorted(state.installed_models)) if state.installed_models is not None else None
@@ -488,6 +496,9 @@ class OrchestratorEngine:
                     loaded_models=(
                         tuple(sorted(state.loaded_models)) if state.loaded_models is not None else None
                     ),
+                    model_rate_multipliers=state.model_rate_multipliers,
+                    **({"days_remaining": pacing[0], "daily_credit_allowance": pacing[1],
+                        "daily_credit_remaining": pacing[2]} if pacing is not None else {}),
                 )
             )
         return tuple(snapshots)

@@ -334,7 +334,187 @@ explicite de l'utilisateur.
 - WI-R212-02 reste historiquement bloqué après les modifications non commitées sur `614e70c`. Les PR [#69](https://github.com/yannickameur/ai-dev-orchestrator/pull/69) et [#71](https://github.com/yannickameur/ai-dev-orchestrator/pull/71) conservent les essais précédents, dont les trois arrêts à 120 secondes.
 - [La PR #74](https://github.com/yannickameur/ai-dev-orchestrator/pull/74) prépare Python 3.14 et la prochaine version. [L'issue #67](https://github.com/yannickameur/ai-dev-orchestrator/issues/67) suit la migration.
 
+## Contrat Kiro CLI V3
+
+[Observations de Jarvis](docs/KIRO_CLI_CONTRACT.md). La cadence mensuelle WI-KIRO-05
+suit la livraison du contrat d’éligibilité WI-KIRO-02. Voir issue #87.
+
 ## Current milestone
+
+Status: APPROVED
+
+### ID
+
+kiro-native-model-transition
+
+### Objective
+
+Accept the native Kiro CLI 3.8.2 model negotiation observed in four local ACP captures.
+
+### WorkItems
+
+#### WI-KIRO-04C — Accept the native initial auto model announcement
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- An ACP session initially advertises `auto` and then publishes the selected concrete model before its first text or tool activity. Make the smallest parser correction in `kiro_ralph_bridge.py`. Preserve the exact requested model check and reject conflicting concrete models, a switch after activity, and absent or invalid terminal evidence.
+- Add a small offline regression using the observed two `config_option_update` events followed by the normal terminal outcome. Preserve valid metadata metering. No provider calls, broad refactors, configuration changes or deployment. Run the existing focused bridge tests.
+
+### QA
+
+#### QA-KIRO-NATIVE — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone Kiro qualification
+
+Status: APPROVED
+
+### ID
+
+kiro-acceptance
+
+### Objective
+
+Complete the engine and frontend Kiro contracts at the existing integration points and qualify the combined result. The integrated engine WorkItems 01/02/05 are prerequisites. Combined release qualification additionally requires AIDO Code WI-KIRO-03.
+
+### Acceptance criteria
+
+- QA exercises the actual Kiro worker invocation and routing contracts with offline doubles and preserves Git, existing workers and deterministic QA.
+- The operator separately verifies real execution against the existing Kiro Free session in a disposable workspace before publishing or deploying.
+
+### WorkItems
+
+#### WI-KIRO-04 — Qualify and complete the end-to-end Kiro contract offline
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Correct the existing Kiro registry profiles against the observed CLI 3.8.2 inventory: one worker, Qwen3 Coder Next default and all eight model IDs in issue #87. The observed complex-capable Sonnet profile is `claude-sonnet-4.5`, not the unavailable `claude-sonnet-4-6`. Keep live inventory authoritative and preserve complex-only and budget guards. Verify the actual model override through the existing typed mission or task path and use a focused extension only if that behavior is missing.
+- Use existing mocked WorkItem Flow fixtures to demonstrate a Kiro developer or reviewer, an independent counterpart, deterministic QA and Git only after positive business evidence. Exercise standard policy refusal, missing CLI, model retirement, authentication/quota errors and approved fallback without adding a parallel execution path or synthetic provider calls.
+- Fix the real pilot failure: on Ralph 2.12 and Kiro CLI 3.8.2, Kiro DEV A (Qwen3 Coder Next) committed `1a63ee85d50e7fc2504121c66d0b65396dedf5f2` and Ralph emitted both an attributed `work.completed` and `loop.terminate` completed with exit code 0, yet AIDO returned RECOVERY_REQUIRED because Ralph does not relay the custom backend’s standalone stdout marker to AIDO. Preserve both mandatory positive ACP and Ralph business evidence. Use the existing per-execution private runtime directory to convey an allowlisted ACP result from the actual bridge before cleanup. Scope it to the request, require fresh evidence, reject missing, stale, malformed, contradictory or failure evidence, prevent a failed later backend iteration inheriting earlier success, and keep public diagnostics free of raw prompts, provider output or auth. Capture bounded, verifiable usage when the native event exposes it and preserve explicit unknown. Exercise a realistic runner stream that omits raw backend stdout, plus negative cases. Do not waive Git, QA, outcome or account gates.
+- Verify exact model and permission flags, `runFinished` success, nonzero process failure even with optimistic output, `runError`, pending interaction, unknown observations, and no inferred credit or euro cost. A real verification against the existing Free session is an operator release gate, not a QA command.
+- Prepare the engine release candidate version 0.2.6 using the existing packaging contract, updating package version, packaging assertions and the README wheel reference consistently. No release publication from a worker.
+- Run focused tests with `env PYTHONPATH=src .venv/bin/python -m pytest`, then rely on the governed full offline QA suite. Do not invoke live Kiro, change the roadmap, publish, push, install, or modify services or runtime configuration.
+
+### QA
+
+#### QA-KIRO-PILOT — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+### Out of scope
+
+- Paid spending, fake billing attestations, automatic installations, alternate routing, direct SQLite modifications and deployed runtime changes by workers.
+
+## Archived milestone Kiro credit pacing
+
+Status: APPROVED
+
+### ID
+
+kiro-credit-pacing
+
+### Objective
+
+Use Kiro's verified remaining monthly credits and reset deadline in the existing AIDO routing policy. This milestone follows WI-KIRO-02 and precedes frontend and release qualification.
+
+### Acceptance criteria
+
+- Prefer predictable daily consumption and preserve a safe fallback when Kiro lacks enough verified credit, its daily allowance is exhausted, or plan information is unavailable. The full monthly quota stays authoritative.
+
+### WorkItems
+
+#### WI-KIRO-05 — Pace Kiro's monthly credits before reset
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Extend the existing normalized usage/routing contracts with a Kiro monthly-credit view, carrying a verified remaining balance and provider reset. Use a trusted account-bound snapshot of the native usage display if no stable read-only machine interface is available, with an observation time and an explicit expiry. Do not send /usage as a headless model prompt. If the account changes or the source cannot be verified, treat the pacing inputs as unknown. Using the existing injected clock, derive days left and the initial daily allowance as remaining credits divided by remaining calendar days, at least one while the current window is active. For 6 Dec 2026 to 1 Jan 2027 the day difference is 26. Document calendar boundary and handling of partial days. Subtract observed daily Kiro consumption and any existing admission reservation from the day's remaining allowance. Recalculate on a new day or provider window. Avoid resetting a day's spending based on stale or repeated observations.
+- Preserve the existing WorkerSelector and eligibility flow. Keep Qwen3 Coder Next as Kiro's default and reserve the 1.30-credit-multiplier Sonnet profile for complex items under the existing complexity classification and a verified budget. Other models remain subject to normal qualification, overriding and quota. A multiplier is a relative weighting, never a concrete credit quote, token price or EUR amount. Reuse observable cost estimates/history where available, and state explicitly when estimates or balances are unknown. Refuse or use an explicitly configured conservative credit bound where supported, with zero paid overage. Exhaustion stays unavailable until a genuine refresh shows a valid allocation, even if the date has passed.
+- Preserve the provider-observed `rate_multiplier` per model in the normalized catalogue, with the configured catalogue as metadata fallback. Expose days remaining, daily credit allowance/remaining or unknown, and the reason a candidate was deferred through the existing diagnostics. Keep Codex's five-hour/weekly windows and the other providers unchanged. Use offline time fixtures and test calendar boundaries, late refresh, zero, unknown, stale data, usage accumulation, complex gating, fallback and restart behavior. Do not query Kiro live, install anything, edit runtime state, run nested AIDO or push.
+
+### QA
+
+#### QA-KIRO-PACING — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+### Out of scope
+
+- A second selector or budget service, changing other providers' renewal logic, paid credits, paid fallback and production deployment by workers.
+
+## Archived milestone Kiro engine
+
+Status: APPROVED
+
+### ID
+
+kiro-engine
+
+### Objective
+
+Integrate one opt-in AWS Kiro CLI V3 worker through the existing governed engine. See issue #87. Keep the stable controller, the existing worker set and the live deployment separate from this checkout.
+
+### Acceptance criteria
+
+- Kiro uses the configured local Google session and Free-only credentials policy, with explicitly requested local headless tool autonomy. Zero extra spending, no purchases or paid API fallback.
+- Reuse provider adapters, WorkerSelector, configured profiles, Ralph execution, events and existing deterministic QA and Git gates. Keep unknown data explicit. Offline tests never invoke a live provider.
+
+### WorkItems
+
+#### WI-KIRO-01 — Add the configurable Kiro V3 execution and ACP contract
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Reuse the Ralph custom backend boundary demonstrated by Gravity and Vibe. Add an opt-in Kiro backend with a configured CLI, `v3`, non-interactive, `stream-json`, default model, 600-second timeout and configuration validated at the existing boundary. Build explicit argv for `kiro-cli chat --v3 --no-interactive --trust-all-tools --model <selected model> --output-format stream-json <prompt>` when the project authorizes unrestricted execution and Kiro explicitly opts into trust-all-tools. A standard project cannot silently become unrestricted. No cloud flag, paid API key or authentication flow. Honour selected model overrides and use existing process groups and cancellation.
+- Interpret documented and observed ACP JSONL safely. Separate stdout and stderr. Reconstruct message fragments, session/model, bounded public tool status, usage and errors when exposed. Tolerate unknown events. Preserve the existing AIDO terminal business event requirement and reject zero exits with incomplete/failed ACP, runError, unattended interactions, or contradictory evidence. Avoid logging prompt, private reasoning, secrets, or raw tool inputs. Keep the worker disabled until the availability and free-tier guard in WI-KIRO-02.
+- Use offline JSONL and process doubles. Cover command and permission modes, model override, split fragments and errors, terminal signal, explicit interaction, malformed output, timeout and cancellation. Run focused tests before committing. Do not fetch models, use Kiro live, modify external config, change roadmap, run nested AIDO or push. Use `env PYTHONPATH=src .venv/bin/python -m pytest` for tests. The full suite remains a governed QA gate.
+
+#### WI-KIRO-02 — Register Kiro and integrate free-only availability and routing
+
+Dependencies: WI-KIRO-01
+Capabilities: development
+
+Acceptance criteria:
+
+- Reuse ProviderAdapter, WorkerRegistry, QuotaManager and the existing adaptive routing; register a single opt-in `kiro` worker with role capabilities supported by the current vocabulary and multiple profiles. Default `qwen3-coder-next`. Keep capabilities separate from measured evidence. Use Kiro 3.8.2 native `chat --v3 --list-models --format json`, fields `model_id`, `context_window_tokens`, `rate_multiplier`, and explicit `whoami`; use a configurable fallback catalogue with the values from issue evidence or the configuration reference. Never treat a numeric credit multiplier as EUR or token cost. Guard model retirement and exact override. Rely on existing ranking and fallback, with no free-only priority hack. Use existing performance, load and privacy inputs where wired, and document unmeasured signals.
+- Confirm Free account and billing constraints before launch, fail closed when safety cannot be established, surface unknown credits/reset/consumption explicitly, classify exhaustion, auth, rate-limit, network and model errors. No retries on exhaustion, one retry at most for transient failure through existing machinery, single Kiro run at a time using existing admission where feasible. Preserve regular production runtime configuration and all existing providers.
+- Add offline tests for eligibility, unknown and absent CLI, catalogue drift, override, budget, concurrency, retry, fallback and non-regression. Update the engine configuration reference and example. No live Kiro, installations, new dependencies or external changes. Use focused tests before committing, deterministic full-suite QA via AIDO and normal Git identity and business outcome.
+
+### QA
+
+#### QA-KIRO-ENGINE — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+### Out of scope
+
+- New permission framework, app-specific alternate selection path, replacing deterministic QA, new paid accounts, changes to original checkouts, production deployment by workers.
+
+## Archived milestone Ralph 2.12
 
 Status: APPROVED
 

@@ -78,11 +78,13 @@ import contextlib
 import inspect
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -94,6 +96,7 @@ from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
 from orchestrator.local_inference import LocalAdmissionError, LocalCleanupError, LocalInferenceSupervisor
 from orchestrator.posix_subprocess import HeartbeatObserver, OutputObserver, SubprocessInactivityError, run_in_new_process_group
+from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.qa_protection import hash_file
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND
 from orchestrator.worker_selector import Worker
@@ -127,6 +130,7 @@ _RALPH_BACKEND_TYPE: dict[str, str] = {
     "claude_code": "claude",
     "vibe": "custom",
     "gravity": "custom",
+    "kiro": "custom",
 }
 
 # Backends that must run via Ralph's solo/no-hats "custom" mechanism
@@ -136,10 +140,11 @@ _RALPH_BACKEND_TYPE: dict[str, str] = {
 # invocation — never a second execution engine, never business-event
 # logic of its own (Ralph's existing `.ralph/events-*.jsonl` reading is
 # unchanged and unaware of this distinction).
-_SOLO_MODE_BACKENDS: frozenset[str] = frozenset({"vibe", "gravity"})
+_SOLO_MODE_BACKENDS: frozenset[str] = frozenset({"vibe", "gravity", "kiro"})
 _BACKEND_COMMANDS: dict[str, Path] = {
     "vibe": Path(__file__).resolve().parent / "vibe_ralph_bridge.py",
     "gravity": Path(__file__).resolve().parent / "gravity_ralph_bridge.py",
+    "kiro": Path(__file__).resolve().parent / "kiro_ralph_bridge.py",
 }
 
 
@@ -376,6 +381,13 @@ def _build_backend_args(
             # backend runs through Ralph's solo "custom" mechanism as a
             # bridge script, never `agy` directly (see
             # `_SOLO_MODE_BACKENDS`).
+            args += ["--permission-mode", permission_mode.value]
+        return args
+    if backend == "kiro":
+        if reasoning_effort:
+            raise UnsupportedProfileOptionError(backend, "reasoning_effort", reasoning_effort)
+        args = ["--model", model]
+        if permission_mode is not None:
             args += ["--permission-mode", permission_mode.value]
         return args
     raise UnsupportedBackendError(backend)
@@ -821,6 +833,7 @@ def _render_hats_config(
 
 def _write_runtime_config(
     runtime_dir: Path, request: ExecutionRequest, permission_mode: ExecutionPermissionMode | None,
+    *, kiro_cli: str = "kiro-cli", kiro_trust_all_tools: bool = False,
 ) -> tuple[Path, Path | None, Path]:
     backend = request.worker.backend
     if request.worker.provider == "ollama" and backend != OLLAMA_BACKEND:
@@ -835,6 +848,12 @@ def _write_runtime_config(
         # Installed wheels need not preserve script execute bits. Use the
         # embedding application's Python, preserving its virtual environment.
         backend_args = [str(_BACKEND_COMMANDS[backend]), *backend_args]
+        if backend == "kiro":
+            backend_args = [backend_args[0], "--cli", kiro_cli, *backend_args[1:]]
+            backend_args[1:1] = ["--result-file", str(runtime_dir / "kiro-acp.jsonl"),
+                                  "--execution-id", request.execution_id]
+            if kiro_trust_all_tools and permission_mode is ExecutionPermissionMode.UNRESTRICTED:
+                backend_args.insert(1, "--trust-all-tools")
 
     prompt_path = runtime_dir / "PROMPT.md"
     prompt_path.write_text(request.instructions)
@@ -1181,8 +1200,41 @@ async def _default_subprocess_runner(
         raise RalphTimeoutError(f"ralph run timed out after {timeout}s")
 
 
+def _valid_kiro_evidence(raw: bytes | None, request: ExecutionRequest,
+                         events: Sequence[RalphEvent], launch_time: float) -> bool:
+    if not raw:
+        return False
+    try:
+        records = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+        iterations = [event.iteration for event in events
+                      if event.topic == "loop.terminate" and event.iteration is not None]
+        if len(records) != (iterations[-1] if iterations else 1):
+            return False
+        for item in records:
+            if (not isinstance(item, dict) or set(item) != {
+                "execution_id", "model", "successful", "error", "usage", "time"
+            } or item["execution_id"] != request.execution_id or item["model"] != request.model
+                    or type(item["successful"]) is not bool
+                    or (item["error"] is not None and not isinstance(item["error"], str))
+                    or not isinstance(item["time"], (int, float)) or isinstance(item["time"], bool)
+                    or not launch_time <= item["time"] <= time.time() + 1
+                    or not math.isfinite(item["time"])):
+                return False
+            usage = item["usage"]
+            if usage is not None and (not isinstance(usage, (int, float)) or isinstance(usage, bool)
+                                      or not 0 <= usage <= 1000 or not math.isfinite(usage)):
+                return False
+            if item["successful"] == (item["error"] is not None):
+                return False
+        return records[-1]["successful"]
+    except (UnicodeError, ValueError, TypeError, KeyError):
+        return False
+
+
 class RalphExecutionEngine:
     """Runs one already-selected Worker via Ralph and finalizes its audit record."""
+
+    _kiro_lock = asyncio.Lock()
 
     def __init__(
         self,
@@ -1194,6 +1246,9 @@ class RalphExecutionEngine:
         permission_mode: ExecutionPermissionMode | None = None,
         output_observer: OutputObserver | None = None,
         local_supervisor: LocalInferenceSupervisor | None = None,
+        kiro_cli: str = "kiro-cli",
+        kiro_trust_all_tools: bool = False,
+        kiro_adapter: ProviderAdapter | None = None,
     ) -> None:
         # Optional progressive observation (P21-01): `(stream, text)`
         # per output line while the worker runs. Absent = old behavior.
@@ -1204,8 +1259,38 @@ class RalphExecutionEngine:
         self._run_subprocess = subprocess_runner or _default_subprocess_runner
         self._permission_mode = permission_mode
         self._local_supervisor = local_supervisor
+        if (not isinstance(kiro_cli, str) or not kiro_cli.strip()
+                or any(ord(char) < 32 for char in kiro_cli)
+                or not isinstance(kiro_trust_all_tools, bool)):
+            raise ValueError("invalid Kiro CLI configuration")
+        self._kiro_cli = kiro_cli
+        self._kiro_trust_all_tools = kiro_trust_all_tools
+        self._kiro_adapter = kiro_adapter
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
+        if request.worker.backend == "kiro":
+            async with self._kiro_lock:
+                if self._kiro_adapter is None:
+                    raise RalphLaunchError("Kiro account safety probe is missing")
+                state = await self._kiro_adapter.probe()
+                if not state.availability.available or request.model not in (state.installed_models or ()):
+                    raise RalphLaunchError("Kiro Free eligibility or selected model could not be confirmed")
+                now = self._clock()
+                pacing = state.monthly_credits.pacing(now) if state.monthly_credits else None
+                bound = dict(state.model_credit_bounds).get(request.model)
+                if pacing is None or bound is None or bound > pacing[2]:
+                    raise RalphLaunchError("Kiro daily credit balance or model credit bound could not be confirmed")
+                credits = state.monthly_credits
+                if not self._execution_store.reserve_kiro_credits(
+                    request.execution_id, credits.account, credits.reset_at, now,
+                    credits.observed_at, credits.remaining, credits.day_start_remaining,
+                    bound, pacing[2],
+                ):
+                    raise RalphLaunchError("Kiro daily credit allowance is reserved")
+                return await self._execute(request)
+        return await self._execute(request)
+
+    async def _execute(self, request: ExecutionRequest) -> ExecutionResult:
         """Runs one Worker via Ralph. ``request.worker``'s Git identity
         (see ``_worker_git_identity_env``) is passed to ``_run_subprocess``
         as an ``env`` mapping scoped to this one subprocess only — never
@@ -1235,6 +1320,8 @@ class RalphExecutionEngine:
             def observer(stream: str, chunk: str) -> None:
                 for each in observers:
                     each(stream, chunk)
+        if request.worker.backend == "kiro":
+            observer = None  # Ralph's stream may include provider text or prompt fragments.
         public_filter: ClaudePublicOutputFilter | None = None
         is_claude = request.worker.backend == "claude_code"
         if observer is not None and is_claude:
@@ -1262,6 +1349,8 @@ class RalphExecutionEngine:
         )
 
         runtime_dir = Path(tempfile.mkdtemp(prefix=f"ralph-exec-{request.execution_id}-"))
+        launch_time = time.time()
+        kiro_evidence: bytes | None = None
         identity_ctx = (
             scoped_worker_git_identity(request.workspace, request.worker)
             if is_real_runner
@@ -1375,6 +1464,13 @@ class RalphExecutionEngine:
                     self._execution_store.mark_failed(request.execution_id, finished_at=self._clock())
                     raise
         finally:
+            evidence_path = runtime_dir / "kiro-acp.jsonl"
+            if request.worker.backend == "kiro":
+                try:
+                    if evidence_path.is_file() and evidence_path.stat().st_size <= 4096:
+                        kiro_evidence = evidence_path.read_bytes()
+                except OSError:
+                    pass
             shutil.rmtree(runtime_dir, ignore_errors=True)
 
         if public_filter is not None:
@@ -1415,6 +1511,10 @@ class RalphExecutionEngine:
             stale=stale_events,
         )
 
+        kiro_acp_ok = request.worker.backend == "kiro" and _valid_kiro_evidence(
+            kiro_evidence, request, events, launch_time)
+        if request.worker.backend == "kiro" and (exit_code != 0 or not kiro_acp_ok):
+            verdict = False
         if verdict is True:
             updated = self._execution_store.mark_succeeded(
                 request.execution_id, exit_code=exit_code, git_sha_after=git_sha_after,
@@ -1430,7 +1530,15 @@ class RalphExecutionEngine:
                 ralph_loop_id=ralph_loop_id, finished_at=self._clock(),
             )
 
-        if is_claude:
+        if request.worker.backend == "kiro":
+            exhausted = b"kiro.acp: credits_exhausted" in stderr.splitlines()
+            verified_success = verdict is True
+            stdout = b"kiro.acp: success\n" if verified_success else b""
+            stderr = b"kiro.acp: credits_exhausted\n" if exhausted else b""
+            last_output = "kiro.acp: credits_exhausted" if exhausted else (
+                "kiro.acp: success" if verified_success else "kiro.acp: unverified")
+            last_output_stream = "stderr" if exhausted else "stdout"
+        elif is_claude:
             # P21.1: raw Claude stdout/stderr may hold private data; the
             # public diagnostic excerpt is the allowlisted projection only.
             public_stdout = public_text_from_capture(stdout).encode()
@@ -1452,7 +1560,8 @@ class RalphExecutionEngine:
 
     def _build_ralph_args(self, runtime_dir: Path, request: ExecutionRequest) -> list[str]:
         config_path, hats_path, prompt_path = _write_runtime_config(
-            runtime_dir, request, self._permission_mode
+            runtime_dir, request, self._permission_mode,
+            kiro_cli=self._kiro_cli, kiro_trust_all_tools=self._kiro_trust_all_tools,
         )
         args = [self._ralph_binary, "run", "-a", "-q", "-c", str(config_path)]
         if hats_path is not None:

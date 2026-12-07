@@ -1843,6 +1843,28 @@ def _status(stack, work_item_id: str = "wi-1") -> WorkItemStatus:
 
 
 class TestRecoverableStopsAreNotTerminal:
+    def test_kiro_business_success_reaches_independent_review_qa_and_git(self, tmp_path: Path) -> None:
+        kiro = _worker("kiro", provider="kiro", backend="kiro")
+        alice = _worker("alice")
+        stack = _stop_stack(tmp_path, workers=[kiro, alice],
+            script=[("ok", _commit_action("feature.py", "x = 1\n", "Kiro DEV A")), "ok"],
+            selector=ScriptedWorkerSelector([kiro, alice]))
+        result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        assert result.work_item.status is WorkItemStatus.COMPLETED
+        assert [request.worker.worker_id for request in stack["engine"].requests] == ["kiro", "alice"]
+        assert len(stack["qa_engine"].requests) == 1
+        assert stack["git_store"].get("wi-1").status is GitWorkItemStatus.MERGED
+
+    def test_kiro_transient_failure_gets_at_most_one_recovery(self, tmp_path: Path) -> None:
+        kiro = _worker("kiro", provider="kiro", backend="kiro")
+        stack = _stop_stack(tmp_path, workers=[kiro], script=["silent", "silent"],
+                            selector=ScriptedWorkerSelector([kiro, kiro]))
+        manager = stack["manager"]
+
+        assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.RECOVERY_REQUIRED
+        assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.FAILED
+        assert len(stack["engine"].requests) == 2
+
     def test_max_iterations_after_useful_commits_resumes_dev_b_only_with_another_worker(
         self, tmp_path: Path,
     ) -> None:

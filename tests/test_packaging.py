@@ -57,7 +57,7 @@ def built_wheel(tmp_path_factory) -> Path:
 
 def test_wheel_builds_with_correct_metadata(built_wheel):
     wheel_path = built_wheel
-    assert wheel_path.name.startswith("ai_dev_orchestrator-0.2.5-")
+    assert wheel_path.name.startswith("ai_dev_orchestrator-0.2.6-")
 
     with zipfile.ZipFile(wheel_path) as z:
         metadata_name = next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
@@ -70,7 +70,7 @@ def test_wheel_builds_with_correct_metadata(built_wheel):
         entry_points = z.read(entry_points_names[0]).decode() if entry_points_names else ""
 
     assert metadata["Name"] == "ai-dev-orchestrator"
-    assert metadata["Version"] == "0.2.5"
+    assert metadata["Version"] == "0.2.6"
     assert set(metadata["Requires-Python"].split(",")) == {">=3.14", "<3.15"}
     for dependency in metadata.get_all("Requires-Dist", []):
         assert not dependency.lower().startswith("orchestrator")
