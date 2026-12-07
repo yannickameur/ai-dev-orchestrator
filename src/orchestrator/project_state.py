@@ -790,6 +790,22 @@ class ProjectStateStore:
         _require_non_empty_str(reason, field_name="reason")
         return self._transition_work_item(work_item_id, WorkItemStatus.BLOCKED, reason=reason)
 
+    def authorize_human_review_qa_retry(self, work_item_id: str) -> WorkItem:
+        """The audited operator exception for one narrowly proven QA retry."""
+        current = self.get_work_item(work_item_id)
+        if current.status is not WorkItemStatus.BLOCKED or not (current.blocked_reason or "").startswith(
+            "HUMAN_REVIEW_REQUIRED:"
+        ):
+            raise InvalidWorkItemTransitionError(work_item_id, current.status, WorkItemStatus.RECOVERY_REQUIRED)
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE work_items SET status = ?, blocked_reason = NULL WHERE work_item_id = ? AND status = ?",
+                (WorkItemStatus.RECOVERY_REQUIRED.value, work_item_id, WorkItemStatus.BLOCKED.value),
+            )
+            if cursor.rowcount != 1:
+                raise InvalidWorkItemTransitionError(work_item_id, current.status, WorkItemStatus.RECOVERY_REQUIRED)
+        return self.get_work_item(work_item_id)
+
     def _transition_work_item(
         self, work_item_id: str, new_status: WorkItemStatus, *, reason: str | None = None
     ) -> WorkItem:

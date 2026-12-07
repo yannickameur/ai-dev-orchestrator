@@ -710,6 +710,120 @@ class TestPendingMergeResume:
 
 
 class TestWorkItemQAFailBoundedRetry:
+    def test_operator_retries_only_the_original_sha_after_exact_review_marker(self, tmp_path: Path) -> None:
+        validation_store = ValidationStore(tmp_path / "validation.sqlite3", clock=lambda: UTC_NOW)
+        validation_store.set_project_commands("proj-1", [ValidationCommand(
+            validation_id="qa-check", kind=ValidationKind.UNIT_TEST, argv=("qa-check",),
+        )])
+
+        class IncidentQA(DynamicQAEngine):
+            def run(self, request):
+                self.requests.append(request)
+                if len(self.requests) <= 3:
+                    run_id = f"incident-{len(self.requests)}"
+                    validation_store.record_result(
+                        run_id, "proj-1", ValidationResult(
+                            validation_run_id=run_id, validation_id="qa-check", kind=ValidationKind.UNIT_TEST,
+                            required=True, argv=("qa-check",), status=ValidationStatus.FAILED,
+                            started_at=UTC_NOW, finished_at=UTC_NOW, exit_code=127,
+                            stderr="qa-check: command not found", git_sha=request.head_sha,
+                        ), mvp_id=request.mvp_id, work_item_id=request.work_item_id, git_sha=request.head_sha,
+                    )
+                    return replace(
+                        _qa_result(head_sha=request.head_sha, regressions=("qa-check missing",)),
+                        engine_run_id=run_id,
+                        failure_classifications=(FailureClassification.ENVIRONMENT_FAILURE,),
+                    )
+                return _qa_result(head_sha=request.head_sha)
+
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex"),
+                               _worker("wendy", provider="anthropic", backend="claude_code")],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None, None, None],
+            qa_engine=IncidentQA(),
+            execution_store=ExecutionStore(tmp_path / "executions.sqlite3", clock=lambda: UTC_NOW),
+            qa_policy=QAPolicy(max_qa_cycles=3, required_invariant_ids=("workitem-qa-check",)),
+        )
+        manager = stack["manager"]
+        manager._validation_store = validation_store
+        for _ in range(3):
+            result = asyncio.run(manager.run_next_work_item("mvp-1"))
+        assert result.work_item.status is WorkItemStatus.BLOCKED
+        failed = stack["qa_run_store"].list_for_work_item("wi-1")[-1]
+        candidate_sha = failed.expected_head_sha
+        marker_sha = _run_git(stack["repo"], "rev-parse", "work/wi-1").stdout.strip()
+        assert marker_sha != candidate_sha
+        for handoff in stack["handoff_store"].list_for_work_item("wi-1"):
+            if handoff.next_action and ("DEV A succeeded" in handoff.next_action or "DEV B corrective" in handoff.next_action):
+                execution_store = stack["manager"]._execution_store
+                execution_store.create(
+                    execution_id=handoff.execution_id, task_id="wi-1", worker_id=handoff.worker_id,
+                    provider="anthropic", backend="claude_code", model="test", role="developer",
+                    started_at=UTC_NOW,
+                )
+                execution_store.mark_succeeded(handoff.execution_id, git_sha_after=handoff.git_sha_after)
+
+        with pytest.raises(ValueError, match="confirmation"):
+            asyncio.run(manager.retry_human_review_qa(
+                "wi-1", candidate_sha=candidate_sha, reason="repair", confirmed=False,
+            ))
+        with pytest.raises(ValueError, match="nonblank"):
+            asyncio.run(manager.retry_human_review_qa(
+                "wi-1", candidate_sha=candidate_sha, reason="  ", confirmed=True,
+            ))
+        with pytest.raises(ValueError, match="full lowercase Git SHA"):
+            asyncio.run(manager.retry_human_review_qa(
+                "wi-1", candidate_sha=candidate_sha[:12], reason="repair", confirmed=True,
+            ))
+        with pytest.raises(ValueError, match="environment-only failure on candidate_sha"):
+            asyncio.run(manager.retry_human_review_qa(
+                "wi-1", candidate_sha="0" * 40, reason="repair", confirmed=True,
+            ))
+
+        stack["project_store"].create_work_item(work_item_id="wi-ready", mvp_id="mvp-1", title="Not blocked")
+        with pytest.raises(ValueError, match="not HUMAN_REVIEW_REQUIRED"):
+            asyncio.run(manager.retry_human_review_qa(
+                "wi-ready", candidate_sha=candidate_sha, reason="repair", confirmed=True,
+            ))
+
+        engine_run_id = stack["qa_run_store"].get_result(failed.run_id).engine_run_id
+        validation_store.record_result(
+            engine_run_id, "proj-1", ValidationResult(
+                validation_run_id=engine_run_id,
+                validation_id="unexpected-failure", kind=ValidationKind.UNIT_TEST, required=True,
+                argv=("unexpected-failure",), status=ValidationStatus.FAILED,
+                started_at=UTC_NOW, finished_at=UTC_NOW, exit_code=1, stderr="assertion failed",
+                git_sha=candidate_sha,
+            ), mvp_id="mvp-1", work_item_id="wi-1", git_sha=candidate_sha,
+        )
+        with pytest.raises(ValueError, match="corroborated missing-executable"):
+            asyncio.run(manager.retry_human_review_qa(
+                "wi-1", candidate_sha=candidate_sha, reason="repair", confirmed=True,
+            ))
+        validation_store._conn.execute("DELETE FROM validation_results WHERE validation_id = ?", ("unexpected-failure",))
+
+        manager._validation_store = None
+        with pytest.raises(ValueError, match="validation evidence"):
+            asyncio.run(manager.retry_human_review_qa(
+                "wi-1", candidate_sha=candidate_sha, reason="repair", confirmed=True,
+            ))
+        manager._validation_store = validation_store
+
+        retried = asyncio.run(manager.retry_human_review_qa(
+            "wi-1", candidate_sha=candidate_sha, reason="installed missing QA command", confirmed=True,
+        ))
+        assert retried.work_item.status is WorkItemStatus.COMPLETED
+        assert stack["qa_engine"].requests[-1].head_sha == candidate_sha
+        assert stack["qa_run_store"].operator_retry_used("wi-1")
+        subjects = _run_git(stack["repo"], "log", "--format=%s", "work/wi-1").stdout.splitlines()
+        assert subjects.count("chore: flag wi-1 for human review") == 1
+        assert subjects.count('Revert "chore: flag wi-1 for human review"') == 1
+        assert stack["git_store"].get("wi-1").status is GitWorkItemStatus.MERGED
+        with pytest.raises(ValueError, match="already used"):
+            asyncio.run(manager.retry_human_review_qa(
+                "wi-1", candidate_sha=candidate_sha, reason="again", confirmed=True,
+            ))
+
     def test_three_qa_fails_exhaust_attempts_then_human_review_required(self, tmp_path: Path) -> None:
         alice, victor, wendy = (
             _worker("alice"), _worker("victor", provider="openai", backend="codex"),

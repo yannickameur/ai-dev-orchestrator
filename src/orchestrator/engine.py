@@ -709,6 +709,33 @@ class OrchestratorEngine:
         finally:
             runtime.close()
 
+    def retry_human_review_qa(
+        self, work_item_id: str, *, candidate_sha: str, reason: str, confirm: bool = False,
+    ) -> WorkItemSnapshot:
+        """Authorize one audited final-QA retry for an environment-only incident.
+
+        Public operator action. ``confirm=True`` is deliberately explicit;
+        the reason and full candidate SHA are persisted before QA starts.
+        """
+        try:
+            runtime = ProjectRuntime.open(
+                self._config, worker_registry=self._worker_registry,
+                provider_adapters=self._provider_adapters, subprocess_runner=self._subprocess_runner,
+            )
+        except ProjectRuntimeError as exc:
+            raise EngineError(str(exc)) from exc
+        try:
+            runtime.bootstrap()
+            result = asyncio.run(runtime.manager.retry_human_review_qa(
+                work_item_id, candidate_sha=candidate_sha, reason=reason, confirmed=confirm,
+            ))
+            item = result.work_item
+            return WorkItemSnapshot(item.work_item_id, item.status.value, item.blocked_reason)
+        except (ConfigRuntimeConflictError, ValueError, GitGovernanceError) as exc:
+            raise EngineError(str(exc)) from exc
+        finally:
+            runtime.close()
+
     def _drive(
         self, runtime: ProjectRuntime, *, max_cycles: int,
         on_event: Callable[[EngineEvent], None] | None = None,

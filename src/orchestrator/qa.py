@@ -477,6 +477,13 @@ CREATE TABLE IF NOT EXISTS qa_run_events (
     detail TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS operator_qa_retries (
+    work_item_id TEXT PRIMARY KEY,
+    handoff_id TEXT NOT NULL,
+    candidate_sha TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL
+);
 """
 
 
@@ -642,6 +649,27 @@ class QARunStore:
             "SELECT * FROM qa_runs WHERE work_item_id = ? ORDER BY created_at DESC LIMIT 1", (work_item_id,)
         ).fetchone()
         return None if row is None else _decode_row(row)
+
+    def claim_operator_retry(
+        self, *, work_item_id: str, handoff_id: str, candidate_sha: str, reason: str,
+    ) -> None:
+        """Append a single durable operator authorization, atomically."""
+        for field, value in (("work_item_id", work_item_id), ("handoff_id", handoff_id),
+                             ("candidate_sha", candidate_sha), ("reason", reason)):
+            _require_non_empty_str(value, field_name=field)
+        try:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO operator_qa_retries VALUES (?, ?, ?, ?, ?)",
+                    (work_item_id, handoff_id, candidate_sha, reason, self._now().isoformat()),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise QAError(f"operator QA retry already used for {work_item_id!r}") from exc
+
+    def operator_retry_used(self, work_item_id: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM operator_qa_retries WHERE work_item_id = ?", (work_item_id,),
+        ).fetchone() is not None
 
     def update_status(self, run_id: str, new_status: QARunStatus) -> QARun:
         current = self.get(run_id)
