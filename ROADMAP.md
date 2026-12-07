@@ -345,6 +345,39 @@ Status: APPROVED
 
 ### ID
 
+failed-review-running-fix
+
+### Objective
+
+Extend the existing recovery action to a stranded running item.
+
+### WorkItems
+
+#### WI-ENGINE-FAILED-EXECUTION-RECOVERY-02 — Recover RUNNING with audited failed DEV B
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Begin with a failing test that models WI-QA-ENV-RECOVERY-01: WorkItem RUNNING after DEV A success and DEV B persisted FAILED for identity mismatch, governed current SHA still the DEV A SHA and work branch ahead at the refused SHA stored on the failed execution. Historical prior DEV B interruptions may intervene. Inspect only read-only evidence if necessary. Accept the exact proven case, preserve refused commit, enforce no active worker, restore the approved SHA and resume only independent DEV B without accepting the failed verdict.
+- Reuse the PR #89 transaction and audit, preserve concurrency/idempotence, existing FAILED recovery and schema compatibility. No direct state edits or modifications to the real candidates. Write and execute refusal tests first and keep changes minimal. Document standalone public API invocation with a separate supported engine environment, leaving AIDO Code 0.2.6 pinned; legacy ProjectConfig and typed bridge must produce equivalent plan. Keep existing unreleased engine version 0.2.7.
+
+### QA
+
+#### QA-RUNNING-RECOVERY — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone failed DEV B recovery
+
+Status: APPROVED
+
+### ID
+
 failed-execution-recovery
 
 ### Objective
