@@ -5,3 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ai-dev-orchestrator"
 version = "0.2.8"
+description = "AI Dev Orchestrator — governance/quota/selection layer above Ralph Orchestrator"
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+dependencies = ["PyYAML>=6.0.3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=9"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+orchestrator = ["resources/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
