@@ -58,8 +58,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import IntEnum
-from typing import Iterable, Sequence
+from enum import Enum, IntEnum
+from typing import Callable, Iterable, Sequence
 
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
 from orchestrator.providers.contracts import QuotaWindow
@@ -116,6 +116,7 @@ class ExecutionProfile:
     model: str
     reasoning_effort: str | None = None
     cost_rank: int = 0
+    local_qualification: "LocalQualification | None" = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.profile_id, field_name="ExecutionProfile.profile_id")
@@ -128,6 +129,39 @@ class ExecutionProfile:
             raise ValueError(f"ExecutionProfile.cost_rank must be a non-negative int, got {self.cost_rank!r}")
         if self.reasoning_effort is not None:
             _require_non_empty_str(self.reasoning_effort, field_name="ExecutionProfile.reasoning_effort")
+
+
+class WorkerResponsibility(str, Enum):
+    """Role of one worker in one WorkItem execution (DEV A/FIX vs DEV B).
+
+    Kept separate from ``Worker.capabilities``: a worker may be capable of
+    both development and review, but ``WorkerResponsibility`` is the role
+    *assigned* for one specific selection — the engine never lets the same
+    worker_id fill DEV A and DEV B for one WorkItem.
+    """
+
+    DEV = "dev"
+    REVIEW = "review"
+
+
+@dataclass(frozen=True, slots=True)
+class LocalQualification:
+    """Outcome of one local-admission probe (WI-ROUTING-02).
+
+    Records what one host proved about one model: digest, context window,
+    memory headroom, and the roles/tools it is qualified for. Stale or
+    missing data keeps a worker non-executable locally until re-probed.
+    """
+
+    name: str
+    digest: str
+    source: str
+    roles: frozenset[WorkerResponsibility]
+    tools: frozenset[str]
+    capabilities: frozenset[str]
+    context_window: int
+    headroom_bytes: int
+    timeout_seconds: int
 
 
 class UnknownExecutionProfileError(ValueError):
@@ -340,6 +374,7 @@ class WorkerSelectionRequest:
     author_worker_id: str | None = None
     excluded_worker_ids: frozenset[str] = field(default_factory=frozenset)
     minimum_quality_tier: QualityTier | None = None
+    complexity_assessment: str = "UNKNOWN"
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -452,6 +487,8 @@ class WorkerSelector:
         workers: Sequence[Worker],
         quota_manager: QuotaManager,
         policy: WorkerSelectionPolicy | None = None,
+        clock: Clock | None = None,
+        local_supervisor: object | None = None,
     ) -> None:
         self._workers = list(workers)
         self._by_id: dict[str, Worker] = {}
@@ -461,6 +498,8 @@ class WorkerSelector:
             self._by_id[worker.worker_id] = worker
         self._quota_manager = quota_manager
         self._policy = policy or WorkerSelectionPolicy()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._local_supervisor = local_supervisor
 
     async def select(self, request: WorkerSelectionRequest) -> Worker:
         author = self._resolve_author(request.author_worker_id)
@@ -469,6 +508,13 @@ class WorkerSelector:
         diagnostics = await self._diagnose_candidate_providers(candidates)
         available_by_provider = {d.provider: d.available for d in diagnostics}
         eligible = [w for w in candidates if available_by_provider.get(w.provider, False)]
+
+        if self._local_supervisor is not None:
+            eligible = [
+                w for w in eligible
+                if self._local_supervisor.permits(w.profile())
+                and (w.provider != "ollama" or w.profile().local_qualification is not None)
+            ]
 
         if not eligible:
             raise NoEligibleWorkerError(request, diagnostics=diagnostics)

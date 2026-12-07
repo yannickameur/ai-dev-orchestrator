@@ -81,6 +81,7 @@ class OllamaAdapter(ProviderAdapter):
         required_models: frozenset[str] = frozenset(),
         http_get: HttpGet | None = None,
         clock: Clock | None = None,
+        telemetry_url: str | None = None,
     ) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
@@ -89,6 +90,7 @@ class OllamaAdapter(ProviderAdapter):
         self._required_models = required_models
         self._http_get = http_get or _default_http_get
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._telemetry_url = telemetry_url
 
     async def probe(self) -> ProviderState:
         try:
@@ -99,6 +101,13 @@ class OllamaAdapter(ProviderAdapter):
         except (asyncio.TimeoutError, OSError, ValueError, TypeError, UnicodeError):
             available = False
         observed_at = self._clock()
+        if self._telemetry_url is not None:
+            try:
+                await asyncio.wait_for(
+                    self._http_get(self._telemetry_url, self._timeout), timeout=self._timeout
+                )
+            except (asyncio.TimeoutError, OSError, ValueError, TypeError, UnicodeError):
+                pass
         return ProviderState(
             provider="ollama",
             availability=ProviderAvailability(

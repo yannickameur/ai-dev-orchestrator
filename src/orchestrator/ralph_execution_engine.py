@@ -508,6 +508,10 @@ class ExecutionResult:
     #: run) or ``conflicting_terminal_events``; ``None`` when attributable.
     event_anomaly: str | None = None
     interruption_reason: str | None = None
+    #: P21-03 — cleanup of unverified local processes could not be confirmed
+    #: (e.g. orphaned inference units). Observational only, never a failure
+    #: reason by itself.
+    cleanup_unverified: bool = False
 
 
 def parse_ralph_events(lines: Sequence[str]) -> list[RalphEvent]:
