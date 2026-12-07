@@ -345,6 +345,52 @@ Status: APPROVED
 
 ### ID
 
+kiro-acceptance
+
+### Objective
+
+Complete the engine and frontend Kiro contracts at the existing integration points and qualify the combined result. The integrated engine WorkItems 01/02/05 are prerequisites. Combined release qualification additionally requires AIDO Code WI-KIRO-03.
+
+### Acceptance criteria
+
+- QA exercises the actual Kiro worker invocation and routing contracts with offline doubles and preserves Git, existing workers and deterministic QA.
+- The operator separately verifies real execution against the existing Kiro Free session in a disposable workspace before publishing or deploying.
+
+### WorkItems
+
+#### WI-KIRO-04 — Qualify and complete the end-to-end Kiro contract offline
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Correct the existing Kiro registry profiles against the observed CLI 3.8.2 inventory: one worker, Qwen3 Coder Next default and all eight model IDs in issue #87. The observed complex-capable Sonnet profile is `claude-sonnet-4.5`, not the unavailable `claude-sonnet-4-6`. Keep live inventory authoritative and preserve complex-only and budget guards. Verify the actual model override through the existing typed mission or task path and use a focused extension only if that behavior is missing.
+- Use existing mocked WorkItem Flow fixtures to demonstrate a Kiro developer or reviewer, an independent counterpart, deterministic QA and Git only after positive business evidence. Exercise standard policy refusal, missing CLI, model retirement, authentication/quota errors and approved fallback without adding a parallel execution path or synthetic provider calls.
+- Fix the real pilot failure: on Ralph 2.12 and Kiro CLI 3.8.2, Kiro DEV A (Qwen3 Coder Next) committed `1a63ee85d50e7fc2504121c66d0b65396dedf5f2` and Ralph emitted both an attributed `work.completed` and `loop.terminate` completed with exit code 0, yet AIDO returned RECOVERY_REQUIRED because Ralph does not relay the custom backend’s standalone stdout marker to AIDO. Preserve both mandatory positive ACP and Ralph business evidence. Use the existing per-execution private runtime directory to convey an allowlisted ACP result from the actual bridge before cleanup. Scope it to the request, require fresh evidence, reject missing, stale, malformed, contradictory or failure evidence, prevent a failed later backend iteration inheriting earlier success, and keep public diagnostics free of raw prompts, provider output or auth. Capture bounded, verifiable usage when the native event exposes it and preserve explicit unknown. Exercise a realistic runner stream that omits raw backend stdout, plus negative cases. Do not waive Git, QA, outcome or account gates.
+- Verify exact model and permission flags, `runFinished` success, nonzero process failure even with optimistic output, `runError`, pending interaction, unknown observations, and no inferred credit or euro cost. A real verification against the existing Free session is an operator release gate, not a QA command.
+- Prepare the engine release candidate version 0.2.6 using the existing packaging contract, updating package version, packaging assertions and the README wheel reference consistently. No release publication from a worker.
+- Run focused tests with `env PYTHONPATH=src .venv/bin/python -m pytest`, then rely on the governed full offline QA suite. Do not invoke live Kiro, change the roadmap, publish, push, install, or modify services or runtime configuration.
+
+### QA
+
+#### QA-KIRO-PILOT — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+### Out of scope
+
+- Paid spending, fake billing attestations, automatic installations, alternate routing, direct SQLite modifications and deployed runtime changes by workers.
+
+## Archived milestone Kiro credit pacing
+
+Status: APPROVED
+
+### ID
+
 kiro-credit-pacing
 
 ### Objective
