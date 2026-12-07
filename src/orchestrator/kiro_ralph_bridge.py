@@ -128,8 +128,8 @@ def parse_kiro_stream(stdout: bytes | str) -> ACPResult:
             if isinstance(metering, list):
                 credits = [item["value"] for item in metering if isinstance(item, dict)
                            and item.get("unit") == "credit" and isinstance(item.get("value"), (int, float))
-                           and not isinstance(item["value"], bool) and math.isfinite(item["value"])
-                           and 0 <= item["value"] <= 1000]
+                           and not isinstance(item["value"], bool) and 0 <= item["value"] <= 1000
+                           and math.isfinite(item["value"])]
                 if credits and len(credits) == len(metering):
                     total = sum(credits)
                     usage = float(total) if total <= 1000 else None

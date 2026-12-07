@@ -2494,7 +2494,8 @@ def test_kiro_requires_acp_and_business_event(tmp_path: Path, evidence: bool, st
 
 @pytest.mark.parametrize("record", [
     {"execution_id": "other"}, {"model": "other"}, {"successful": False, "error": "runError"},
-    {"successful": True, "error": "runError"}, {"usage": -1}, {"time": 0},
+    {"successful": True, "error": "runError"}, {"usage": -1},
+    {"usage": 10**1000}, {"time": 0}, {"time": 10**1000},
 ])
 def test_kiro_rejects_bad_private_evidence(tmp_path: Path, record: dict) -> None:
     runner = _make_fake_runner(events_lines=[_event_line("work.completed")],

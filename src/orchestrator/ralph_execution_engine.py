@@ -1217,11 +1217,12 @@ def _valid_kiro_evidence(raw: bytes | None, request: ExecutionRequest,
                     or type(item["successful"]) is not bool
                     or (item["error"] is not None and not isinstance(item["error"], str))
                     or not isinstance(item["time"], (int, float)) or isinstance(item["time"], bool)
-                    or not math.isfinite(item["time"]) or not launch_time <= item["time"] <= time.time() + 1):
+                    or not launch_time <= item["time"] <= time.time() + 1
+                    or not math.isfinite(item["time"])):
                 return False
             usage = item["usage"]
             if usage is not None and (not isinstance(usage, (int, float)) or isinstance(usage, bool)
-                                      or not math.isfinite(usage) or not 0 <= usage <= 1000):
+                                      or not 0 <= usage <= 1000 or not math.isfinite(usage)):
                 return False
             if item["successful"] == (item["error"] is not None):
                 return False

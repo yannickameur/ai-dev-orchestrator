@@ -78,6 +78,7 @@ def test_native_model_selection_and_unknown_usage() -> None:
 def test_native_metering_rejects_unbounded_or_non_credit_values() -> None:
     for metering in ([{"unit": "credit", "value": -1}],
                      [{"unit": "credit", "value": 1001}],
+                     [{"unit": "credit", "value": 10**1000}],
                      [{"unit": "credit", "value": 600}, {"unit": "credit", "value": 600}],
                      [{"unit": "EUR", "value": 0.1}]):
         stream = _jsonl({"type": "metadata", "data": {"meteringUsage": metering}}, _finished())
