@@ -713,3 +713,16 @@ Argv: [".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 ### Out of scope
 
 - HA-AI, service changes, parallel model execution and PyPI.
+
+## HUMAN REVIEW REQUIRED — WI-OPENCODE-01
+
+QA attempts: 4/3
+
+Last SHA:
+b1658c98ad1dab81e90d05d7e2db1b798414c9d0
+
+Failures:
+- QAResult.observed_head_sha 'f38f1543320cd57f6b46c676de93dca6a324efbe' != expected 'b1658c98ad1dab81e90d05d7e2db1b798414c9d0'
+
+Action:
+Human review required before resuming.
