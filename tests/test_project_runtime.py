@@ -131,6 +131,16 @@ def _write_project(
     return ProjectConfig.load(config_path)
 
 
+class TestQAEvidenceStoreComposition:
+    def test_manager_and_qa_engine_share_the_runtime_validation_store(self, tmp_path: Path) -> None:
+        config = _write_project(tmp_path)
+        with ProjectRuntime.open(config, clock=lambda: UTC_T0, provider_adapters={"anthropic": _FakeAdapter()}) as rt:
+            assert rt.manager._qa_evidence_store is rt.validation_store
+            assert rt.manager._qa_engine._validation_store is rt.validation_store
+            # Legacy quality-gate store stays omitted: no duplicate QA / drift lookups.
+            assert rt.manager._validation_store is None
+
+
 class TestOpenAndClose:
     def test_open_creates_state_dir(self, tmp_path: Path) -> None:
         config = _write_project(tmp_path, state_dir="state")

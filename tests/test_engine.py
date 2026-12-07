@@ -1821,3 +1821,33 @@ class TestReopenFailedWorkItem:
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: engine.recover_failed_dev_b("wi-1", **kwargs), range(2)))
         assert [result.status for result in results] == ["recovery_required", "recovery_required"]
+
+
+class TestRetryHumanReviewQAProduction:
+    def test_production_composition_retries_missing_executable_once(self, tmp_path: Path) -> None:
+        cfg = _write_config(tmp_path)
+        cfg.write_text(cfg.read_text().replace(
+            f'["{sys.executable}", "-c", "pass"]',
+            '["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]'))
+        repo = tmp_path / "proj"
+        (repo / ".git" / "info" / "exclude").write_text(".venv\n")
+        engine = OrchestratorEngine.open(
+            str(cfg), provider_adapters={"anthropic": _FakeAdapter(available=True)},
+            subprocess_runner=_StreamingRalphRunner([
+                {"topic": "work.completed",
+                 "mutate": _commit_action("test_ok.py", "def test_ok():\n    assert True\n", "DEV A")},
+                {"topic": "work.completed", "mutate": _commit_action("b.py", "b = 1\n", "DEV B")},
+                {"topic": "work.completed"}, {"topic": "work.completed"},
+            ]))
+        blocked = engine.run().work_items[0]
+        assert blocked.status == "blocked" and blocked.blocked_reason.startswith("HUMAN_REVIEW_REQUIRED:")
+        candidate = LocalGitWorkspace(repo).head_sha("work/wi-1")
+
+        # Operator restores the missing executable; live state is only touched via the public action.
+        (repo / ".venv" / "bin").mkdir(parents=True)
+        (repo / ".venv" / "bin" / "python").symlink_to(sys.executable)
+        retried = engine.retry_human_review_qa(
+            "wi-1", candidate_sha=candidate, reason="restored .venv", confirm=True)
+        assert retried.status == "completed"
+        with pytest.raises(EngineError, match="already used"):
+            engine.retry_human_review_qa("wi-1", candidate_sha=candidate, reason="again", confirm=True)

@@ -308,6 +308,7 @@ class ProjectRuntime:
                 wait_store=wait_store, execution_store=execution_store, git_governance_service=git_service,
                 qa_engine=qa_engine, qa_policy=QAPolicy(), qa_run_store=qa_run_store,
                 qa_protected_paths=config.qa_protected_paths,
+                qa_evidence_store=validation_store,
                 clock=clock,
             )
         except Exception:

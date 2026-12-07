@@ -452,6 +452,7 @@ class MVPManager:
         qa_policy: QAPolicy | None = None,
         qa_run_store: QARunStore | None = None,
         qa_protected_paths: tuple[str, ...] = (),
+        qa_evidence_store: ValidationStore | None = None,
         clock: Clock | None = None,
         id_factory: IdFactory | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
@@ -496,6 +497,9 @@ class MVPManager:
         self._qa_policy = qa_policy or QAPolicy()
         self._qa_run_store = qa_run_store
         self._qa_protected_paths = tuple(qa_protected_paths)
+        # Read-only durable QA evidence for the audited retry only; unlike
+        # ``validation_store`` it never enables the legacy quality gate or drift checks.
+        self._qa_evidence_store = qa_evidence_store
 
     @property
     def _qa_enabled(self) -> bool:
@@ -2032,15 +2036,16 @@ class MVPManager:
                 or result is None or result.observed_head_sha != candidate_sha
                 or (result.failure_classifications != (FailureClassification.ENVIRONMENT_FAILURE,) and not legacy)):
             raise ValueError("final QA evidence is not an environment-only failure on candidate_sha")
-        if self._validation_store is None or not result.engine_run_id:
+        evidence_store = self._qa_evidence_store or self._validation_store
+        if evidence_store is None or not result.engine_run_id:
             raise ValueError("durable validation evidence is missing")
-        validation = self._validation_store.get_gate_result(result.engine_run_id)
+        validation = evidence_store.get_gate_result(result.engine_run_id)
         failures = [r for r in validation.results if r.status is not ValidationStatus.PASSED]
         if legacy:
             # Legacy UNKNOWN verdicts predate environment classification: admit them only when
             # every failed command is the exact configured command and stopped in GNU env
             # before executing, with its precise stderr, exit 127 and empty stdout.
-            configured = self._validation_store.get_manifest_for_run(result.engine_run_id)
+            configured = evidence_store.get_manifest_for_run(result.engine_run_id)
             known = {c.validation_id: c.argv for c in configured or ()}
             recorded = {r.validation_id: r for r in validation.results}
             if (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
