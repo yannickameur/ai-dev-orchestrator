@@ -1895,6 +1895,40 @@ class MVPManager:
         )
         return self._project_state_store.reopen_failed_work_item(work_item_id)
 
+    def reopen_blocked_work_item(self, work_item_id: str, *, reason: str) -> list[WorkItem]:
+        """Audited recovery of a terminal BLOCKED WorkItem (e.g. HUMAN_REVIEW_REQUIRED
+        after exhausted QA cycles): keeps its commits/history, grants a fresh
+        recovery budget and releases dependents blocked only by it. The next
+        ``run()`` resumes it with a new execution. Raises if it is not BLOCKED."""
+        if not reason or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        work_item = self._project_state_store.get_work_item(work_item_id)
+        if work_item.status is not WorkItemStatus.BLOCKED:
+            raise InvalidWorkItemTransitionError(
+                work_item_id, work_item.status, WorkItemStatus.RECOVERY_REQUIRED
+            )
+        mvp = self._project_state_store.get_mvp(work_item.mvp_id)
+        previous = self._handoff_store.latest_for_work_item(work_item_id)
+        last_dev = None
+        if self._execution_store is not None:
+            developer_runs = [
+                e for e in self._execution_store.list_for_task(work_item_id) if e.role == DEFAULT_WORK_ITEM_ROLE
+            ]
+            last_dev = developer_runs[-1] if developer_runs else None
+        self._handoff_store.create(
+            handoff_id=self._id_factory(), project_id=mvp.project_id, mvp_id=mvp.mvp_id,
+            work_item_id=work_item_id, objective=work_item.title,
+            execution_id=last_dev.execution_id if last_dev else None,
+            worker_id=last_dev.worker_id if last_dev else None,
+            completed_work=previous.completed_work if previous else None,
+            decisions=previous.decisions if previous else None,
+            open_issues=f"reopened after terminal BLOCKED: {reason.strip()}",
+            next_action=REOPEN_NEXT_ACTION,
+            git_sha_after=(last_dev.git_sha_after if last_dev else None) or (previous.git_sha_after if previous else None),
+            created_at=self._clock(),
+        )
+        return self._project_state_store.reopen_blocked_work_item(work_item_id)
+
     @staticmethod
     def _failed_count(records: list[ExecutionRecord]) -> int:
         return sum(1 for e in records if e.status is not ExecutionStatus.SUCCEEDED)
@@ -2003,6 +2037,7 @@ class MVPManager:
         if self._git_governance_service is not None:
             record = self._reconcile_governed_head(work_item.work_item_id, project.workspace)
             base_sha = record.base_sha
+            head_sha = record.current_head_sha
         work_item = self._project_state_store.mark_work_item_running(work_item.work_item_id)
         if on_event is not None:
             on_event(EngineEvent(

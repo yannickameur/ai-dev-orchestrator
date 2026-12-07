@@ -12,6 +12,7 @@ Développer un orchestrateur multi-agents IA fiable, modulaire,
 - Maintenir une séparation stricte Developer / Reviewer.
 - Préserver le support des modèles locaux Ollama/Qwen.
 - Ne jamais coder de secrets ou de tokens en dur.
+- **REUSE CONTEXT FIRST** : réutiliser les informations, références, preuves et décisions déjà disponibles avant toute nouvelle recherche ou lecture.
 
 ## Méthode de développement
 - Examiner les fichiers concernés avant modification.

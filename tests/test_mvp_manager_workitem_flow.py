@@ -2185,6 +2185,49 @@ class TestAuditedReopenOfFailedWorkItem:
             stack["manager"].reopen_failed_work_item("wi-1", reason="  ")
         assert _status(stack) is WorkItemStatus.FAILED
 
+    def test_reopen_blocked_grants_fresh_recovery_budget(self, tmp_path: Path) -> None:
+        repo = _git_repo(tmp_path)
+        project_store, handoff_store = _stores(tmp_path, repo)
+        project_store.create_project(project_id="proj-blocked", name="Demo", workspace=repo)
+        project_store.create_mvp(mvp_id="mvp-blocked", project_id="proj-blocked", objective="Ship it")
+        project_store.create_work_item(work_item_id="wi-blocked", mvp_id="mvp-blocked", title="A")
+        manager = MVPManager(
+            project_store, handoff_store, None, None,
+            clock=lambda: UTC_NOW, id_factory=_counting_id_factory(),
+        )
+        store = project_store
+        store.mark_work_item_blocked("wi-blocked", reason="QA cycles exhausted")
+        assert store.get_work_item("wi-blocked").status is WorkItemStatus.BLOCKED
+
+        changed = manager.reopen_blocked_work_item("wi-blocked", reason="commands now configured")
+
+        assert {w.work_item_id for w in changed} == {"wi-blocked"}
+        assert store.get_work_item("wi-blocked").status is WorkItemStatus.RECOVERY_REQUIRED
+        audit = handoff_store.latest_for_work_item("wi-blocked")
+        assert "commands now configured" in audit.open_issues
+
+    def test_only_blocked_work_items_can_be_reopened_as_blocked(self, tmp_path: Path) -> None:
+        from orchestrator.project_state import InvalidWorkItemTransitionError
+
+        repo = _git_repo(tmp_path)
+        project_store, handoff_store = _stores(tmp_path, repo)
+        project_store.create_project(project_id="proj-blocked2", name="Demo", workspace=repo)
+        project_store.create_mvp(mvp_id="mvp-blocked2", project_id="proj-blocked2", objective="Ship it")
+        project_store.create_work_item(work_item_id="wi-blocked2", mvp_id="mvp-blocked2", title="A")
+        manager = MVPManager(
+            project_store, handoff_store, None, None,
+            clock=lambda: UTC_NOW, id_factory=_counting_id_factory(),
+        )
+        store = project_store
+        store.mark_work_item_ready("wi-blocked2")
+        store.mark_work_item_running("wi-blocked2")
+        store.mark_work_item_completed("wi-blocked2")
+
+        with pytest.raises(InvalidWorkItemTransitionError):
+            manager.reopen_blocked_work_item("wi-blocked2", reason="why")
+
+        assert store.get_work_item("wi-blocked2").status is WorkItemStatus.COMPLETED
+
 
 def _qa_fail_as(*classifications: FailureClassification):
     from dataclasses import replace

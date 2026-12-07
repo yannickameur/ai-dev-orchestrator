@@ -674,6 +674,29 @@ class OrchestratorEngine:
         finally:
             runtime.close()
 
+    def reopen_blocked_work_item(self, work_item_id: str, *, reason: str) -> WorkItemSnapshot:
+        """Audited recovery of a terminal BLOCKED WorkItem: keeps its
+        commits/history, grants a fresh recovery budget and releases
+        dependents blocked only by it. The next ``run()`` resumes it with a
+        new execution. Raises ``EngineError`` if it is not BLOCKED."""
+        try:
+            runtime = ProjectRuntime.open(
+                self._config, worker_registry=self._worker_registry,
+                provider_adapters=self._provider_adapters, subprocess_runner=self._subprocess_runner,
+            )
+        except ProjectRuntimeError as exc:
+            raise EngineError(str(exc)) from exc
+        try:
+            try:
+                runtime.bootstrap()
+                runtime.manager.reopen_blocked_work_item(work_item_id, reason=reason)
+            except (ConfigRuntimeConflictError, ProjectStateError, ValueError) as exc:
+                raise EngineError(str(exc)) from exc
+            wi = runtime.project_store.get_work_item(work_item_id)
+            return WorkItemSnapshot(work_item_id=wi.work_item_id, status=wi.status.value, blocked_reason=wi.blocked_reason)
+        finally:
+            runtime.close()
+
     def _drive(
         self, runtime: ProjectRuntime, *, max_cycles: int,
         on_event: Callable[[EngineEvent], None] | None = None,

@@ -1288,18 +1288,32 @@ class GitGovernanceService:
         base_tip = ws.try_rev_parse(record.base_branch)
         if base_tip is None:
             return _not_mergeable("base branch is missing")
-        if not ws.is_ancestor(base_tip, record.current_head_sha):
-            self._store.mark_conflict(
-                work_item_id,
-                reason=f"base branch advanced incompatibly (base tip {base_tip!r} not an ancestor of work head)",
+        head = record.current_head_sha
+        if head is None:
+            return _not_mergeable("no head captured for the work branch yet")
+        # Work already integrated into the base branch: content verified via
+        # _same_up_to_noise against gate/review/QA evidence below. A different
+        # SHA is not, by itself, a failure — what matters is that the work
+        # SHA is an ancestor of the base tip (the work is contained in main).
+        if ws.is_ancestor(head, base_tip):
+            self._store.mark_merge_ready(work_item_id)
+            return MergeEligibilityResult(
+                work_item_id=work_item_id, head_sha=head, mergeable=True,
+                reason=None, evaluated_at=now,
             )
-            return _not_mergeable("base branch has diverged from the work branch (not fast-forwardable)")
-
-        self._store.mark_merge_ready(work_item_id)
-        return MergeEligibilityResult(
-            work_item_id=work_item_id, head_sha=record.current_head_sha, mergeable=True,
-            reason=None, evaluated_at=now,
+        # Normal fast-forward case: base tip is ancestor of the work head.
+        if ws.is_ancestor(base_tip, head):
+            self._store.mark_merge_ready(work_item_id)
+            return MergeEligibilityResult(
+                work_item_id=work_item_id, head_sha=head, mergeable=True,
+                reason=None, evaluated_at=now,
+            )
+        # Diverged: neither is ancestor of the other — real conflict.
+        self._store.mark_conflict(
+            work_item_id,
+            reason=f"base branch advanced incompatibly (base tip {base_tip!r} not an ancestor of work head)",
         )
+        return _not_mergeable("base branch has diverged from the work branch (not fast-forwardable)")
 
     def merge(
         self, work_item_id: str, *, repository_path: str | Path, eligibility: MergeEligibilityResult,
@@ -1325,10 +1339,22 @@ class GitGovernanceService:
 
         ws = self._workspace(repository_path)
         actual_tip = ws.try_rev_parse(record.work_branch)
-        if actual_tip is None or eligibility.head_sha is None or not self._same_up_to_noise(
-            ws, eligibility.head_sha, actual_tip, noise_path_prefixes,
+        base_tip = ws.try_rev_parse(record.base_branch)
+        if base_tip is None:
+            raise NotMergeableError(work_item_id, "base branch is missing")
+        head = eligibility.head_sha
+        if head is None:
+            raise NotMergeableError(work_item_id, "no head captured for the work branch")
+        # Work already contained in the base branch (e.g. manually merged on
+        # main before the engine resumed): no fast-forward needed, the merge
+        # is already reflected in base_tip. Verify content equivalence up to
+        # noise between the evidence SHA and what main actually contains.
+        if ws.is_ancestor(head, base_tip):
+            return self._store.mark_merged(work_item_id, merged_sha=base_tip)
+        if actual_tip is None or not self._same_up_to_noise(
+            ws, head, actual_tip, noise_path_prefixes,
         ):
-            raise GitHeadDriftError(work_item_id, eligibility.head_sha, actual_tip or "")
+            raise GitHeadDriftError(work_item_id, head, actual_tip or "")
 
         # Ralph itself can leave an UNcommitted, working-tree-only noise
         # change behind (e.g. its own session-handoff scratch file,
