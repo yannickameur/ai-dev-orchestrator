@@ -825,6 +825,158 @@ class TestWorkItemQAFailBoundedRetry:
             ))
 
     @staticmethod
+    def _sha_mismatch_incident(tmp_path: Path):
+        """Original candidate, marker, revert (same tree), observed-vs-expected mismatch, 2nd marker."""
+        validation_store = ValidationStore(tmp_path / "validation.sqlite3", clock=lambda: UTC_NOW)
+        argv = ("qa-check",)
+        validation_store.set_project_commands("proj-1", [ValidationCommand(
+            validation_id="qa-check", kind=ValidationKind.UNIT_TEST, argv=argv,
+        )])
+        repo_ref: dict = {}
+
+        class MismatchQA(DynamicQAEngine):
+            def run(self, request):
+                self.requests.append(request)
+                n = len(self.requests)
+                if n > 4:
+                    return _qa_result(head_sha=request.head_sha)
+                run_id = f"sha-{n}"
+                real = _run_git(repo_ref["repo"], "rev-parse", "HEAD").stdout.strip()
+                observed = real if n == 4 else request.head_sha
+                passed = n == 4
+                validation_store.record_manifest(run_id, "proj-1", [ValidationCommand(
+                    validation_id="qa-check", kind=ValidationKind.UNIT_TEST, argv=argv)])
+                validation_store.record_result(
+                    run_id, "proj-1", ValidationResult(
+                        validation_run_id=run_id, validation_id="qa-check", kind=ValidationKind.UNIT_TEST,
+                        required=True, argv=argv,
+                        status=ValidationStatus.PASSED if passed else ValidationStatus.FAILED,
+                        started_at=UTC_NOW, finished_at=UTC_NOW, exit_code=0 if passed else 127,
+                        stderr="" if passed else "qa-check: command not found", git_sha=observed,
+                    ), mvp_id=request.mvp_id, work_item_id=request.work_item_id, git_sha=observed,
+                )
+                if passed:
+                    return replace(_qa_result(head_sha=observed), engine_run_id=run_id,
+                                   engine_reported_status="PASS")
+                return replace(
+                    _qa_result(head_sha=observed, regressions=("qa-check missing",)), engine_run_id=run_id,
+                    failure_classifications=(FailureClassification.ENVIRONMENT_FAILURE,),
+                )
+
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex"),
+                               _worker("wendy", provider="anthropic", backend="claude_code")],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None, None, None],
+            qa_engine=MismatchQA(),
+            execution_store=ExecutionStore(tmp_path / "executions.sqlite3", clock=lambda: UTC_NOW),
+            qa_policy=QAPolicy(max_qa_cycles=3, required_invariant_ids=("workitem-qa-check",)),
+        )
+        repo_ref["repo"] = stack["repo"]
+        manager = stack["manager"]
+        manager._validation_store = validation_store
+        for _ in range(3):
+            asyncio.run(manager.run_next_work_item("mvp-1"))
+        candidate = stack["qa_run_store"].list_for_work_item("wi-1")[-1].expected_head_sha
+        for handoff in stack["handoff_store"].list_for_work_item("wi-1"):
+            if handoff.next_action and ("DEV A succeeded" in handoff.next_action or "DEV B corrective" in handoff.next_action):
+                manager._execution_store.create(
+                    execution_id=handoff.execution_id, task_id="wi-1", worker_id=handoff.worker_id,
+                    provider="anthropic", backend="claude_code", model="test", role="developer",
+                    started_at=UTC_NOW,
+                )
+                manager._execution_store.mark_succeeded(handoff.execution_id, git_sha_after=handoff.git_sha_after)
+        # Prior retry: QA observes the reverted tip (!= candidate) although the commands pass.
+        asyncio.run(manager.retry_human_review_qa(
+            "wi-1", candidate_sha=candidate, reason="first", confirmed=True,
+        ))
+        stack["validation_store"] = validation_store
+        return stack, candidate
+
+    def test_technical_sha_mismatch_gets_one_extra_attempt_on_the_actual_tip(self, tmp_path: Path) -> None:
+        stack, candidate = self._sha_mismatch_incident(tmp_path)
+        manager, repo = stack["manager"], stack["repo"]
+        item = stack["project_store"].get_work_item("wi-1")
+        assert item.status is WorkItemStatus.BLOCKED
+        assert stack["qa_run_store"].operator_retry_used("wi-1")
+        observed = stack["qa_run_store"].get_result(
+            stack["qa_run_store"].list_for_work_item("wi-1")[-1].run_id).observed_head_sha
+        assert observed != candidate
+        tree = lambda r: _run_git(repo, "rev-parse", f"{r}^{{tree}}").stdout.strip()
+        assert tree(observed) == tree(candidate)
+        branch = _run_git(repo, "rev-parse", "work/wi-1").stdout.strip()
+        first_revert = _run_git(repo, "rev-parse", f"{branch}^").stdout.strip()
+        first_marker = _run_git(repo, "rev-parse", f"{first_revert}^").stdout.strip()
+        assert _run_git(repo, "rev-parse", f"{first_marker}^").stdout.strip() == candidate
+        assert _run_git(repo, "rev-parse", f"{first_revert}^").stdout.strip() == first_marker
+        assert _run_git(repo, "rev-parse", f"{branch}^").stdout.strip() == observed
+        assert _run_git(repo, "show", "-s", "--format=%s", first_marker).stdout.strip() == (
+            "chore: flag wi-1 for human review")
+        assert _run_git(repo, "show", "-s", "--format=%s", first_revert).stdout.strip() == (
+            'Revert "chore: flag wi-1 for human review"')
+        assert _run_git(repo, "show", "-s", "--format=%s", branch).stdout.strip() == (
+            "chore: flag wi-1 for human review")
+        assert stack["qa_run_store"].get_operator_retry("wi-1")[1] == candidate
+        before_log = _run_git(repo, "log", "--format=%H", "work/wi-1").stdout.split()
+
+        with pytest.raises(ValueError, match="confirmation"):
+            asyncio.run(manager.retry_human_review_qa("wi-1", candidate_sha=candidate, reason="r", confirmed=False))
+        with pytest.raises(ValueError):  # SHA drift: the observed SHA is not the audited candidate
+            asyncio.run(manager.retry_human_review_qa("wi-1", candidate_sha=observed, reason="r", confirmed=True))
+        assert not stack["qa_run_store"].technical_sha_retry_used("wi-1")
+
+        retried = asyncio.run(manager.retry_human_review_qa(
+            "wi-1", candidate_sha=candidate, reason="bind QA to the actual tip", confirmed=True,
+        ))
+        assert retried.work_item.status is WorkItemStatus.COMPLETED
+        final_request = stack["qa_engine"].requests[-1]
+        assert final_request.head_sha not in (candidate, observed)
+        final_run = stack["qa_run_store"].list_for_work_item("wi-1")[-1]
+        assert final_run.expected_head_sha == final_request.head_sha
+        assert stack["qa_run_store"].get_result(final_run.run_id).observed_head_sha == final_request.head_sha
+        assert tree(final_request.head_sha) == tree(candidate)
+        assert stack["git_store"].get("wi-1").status is GitWorkItemStatus.MERGED
+        assert stack["qa_run_store"].get_operator_retry("wi-1")[1] == candidate
+        assert stack["qa_run_store"].technical_sha_retry_used("wi-1")
+        after_log = _run_git(repo, "log", "--format=%H", "work/wi-1").stdout.split()
+        assert set(before_log) <= set(after_log) and {candidate, observed} <= set(after_log)
+        assert len(stack["qa_run_store"].list_for_work_item("wi-1")) == 5
+        with pytest.raises(ValueError, match="already used"):
+            asyncio.run(manager.retry_human_review_qa("wi-1", candidate_sha=candidate, reason="again", confirmed=True))
+
+    def test_technical_sha_retry_fails_closed_on_tampered_lineage(self, tmp_path: Path) -> None:
+        stack, candidate = self._sha_mismatch_incident(tmp_path)
+        repo = stack["repo"]
+        (repo / "ROADMAP.md").write_text((repo / "ROADMAP.md").read_text() + "\nextra\n")
+        _run_git(repo, "commit", "-am", "chore: flag wi-1 for human review")
+        tip = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        with pytest.raises(ValueError, match="marker"):
+            asyncio.run(stack["manager"].retry_human_review_qa(
+                "wi-1", candidate_sha=candidate, reason="r", confirmed=True))
+        assert not stack["qa_run_store"].technical_sha_retry_used("wi-1")
+        assert _run_git(repo, "rev-parse", "HEAD").stdout.strip() == tip
+
+    def test_technical_sha_retry_refuses_failing_commands(self, tmp_path: Path) -> None:
+        stack, candidate = self._sha_mismatch_incident(tmp_path)
+        run = stack["qa_run_store"].list_for_work_item("wi-1")[-1]
+        stack["validation_store"]._conn.execute("UPDATE validation_results SET status = 'failed'")
+        with pytest.raises(ValueError, match="validation evidence"):
+            asyncio.run(stack["manager"].retry_human_review_qa(
+                "wi-1", candidate_sha=candidate, reason="r", confirmed=True))
+        assert not stack["qa_run_store"].technical_sha_retry_used("wi-1")
+
+    def test_technical_sha_retry_refuses_incomplete_validation_manifest(self, tmp_path: Path) -> None:
+        stack, candidate = self._sha_mismatch_incident(tmp_path)
+        run = stack["qa_run_store"].list_for_work_item("wi-1")[-1]
+        engine_run_id = stack["qa_run_store"].get_result(run.run_id).engine_run_id
+        stack["validation_store"]._conn.execute(
+            "DELETE FROM validation_results WHERE validation_id = ?", ("qa-check",),
+        )
+        with pytest.raises(ValueError, match="validation evidence"):
+            asyncio.run(stack["manager"].retry_human_review_qa(
+                "wi-1", candidate_sha=candidate, reason="r", confirmed=True))
+        assert not stack["qa_run_store"].technical_sha_retry_used("wi-1")
+
+    @staticmethod
     def _legacy_incident(tmp_path: Path, *, stderr: str, stdout: str = "", exit_code: int = 127,
                          argv=(".venv/bin/python", "-m", "pytest"), extra_failure=None,
                          recorded_argv=None, classes=(FailureClassification.UNKNOWN,), drift=False,

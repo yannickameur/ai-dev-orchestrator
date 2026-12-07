@@ -29,6 +29,14 @@ exit 127, empty stdout and GNU env stderr
 exit 127, incidental text, mixed or application failures and SHA drift are refused;
 the historical verdict is never rewritten.
 
+After that retry is consumed, the same action admits exactly one more confirmed, reasoned
+attempt for a durable SHA-mismatch case: the final QA run expected the audited candidate, observed
+another SHA, every QA command passed on the observed SHA, and the branch is exactly
+candidate -> engine marker -> marker revert (same tree, observed SHA) -> second engine marker.
+It reverts the second marker with a new commit (all SHAs and records kept) and QA runs and
+integrates on that actual tip; observed and expected must match. Ambiguous evidence, drift,
+or reuse is refused.
+
 **Current, still-implemented core:** `src/orchestrator/qa.py`,
 `src/orchestrator/qa_knowledge.py`, `src/orchestrator/qa_protection.py`
 (Slice 22 — provider-independent contracts/persistence/knowledge base)

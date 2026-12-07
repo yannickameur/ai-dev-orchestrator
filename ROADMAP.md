@@ -345,6 +345,40 @@ Status: APPROVED
 
 ### ID
 
+qa-technical-commit-retry
+
+### Objective
+
+Recover once from the exact technical SHA mismatch incurred by the audited QA retry.
+
+### WorkItems
+
+#### WI-QA-TECHNICAL-SHA-01 — Bind authorized final QA to the actual verified commit
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- TDD first: reproduce original b1658c9, exact engine human-review roadmap marker, engine marker revert f38f154 whose tree equals the original, observed f38f154 vs expected b1658c9 mismatch, and second exact engine marker. Prior operator retry is consumed and original evidence remains. Inspect only read-only evidence if necessary.
+- Extend the existing audited action to permit one explicitly confirmed and reasoned additional attempt only for that durable SHA-mismatch/QA-PASS-on-commands technical case. Verify exact Git lineage and marker contents, old audit claim and final QA/validation evidence binding. Keep both SHAs and all historical records; fail closed on ambiguous evidence or concurrent/repeated use. No reset of history or manual state edits.
+- QA must execute completely on the actual final candidate SHA, with exact observed/expected match and governed integration on that SHA after PASS. Tree equality only proves the restricted marker/revert changed no candidate content. Reuse existing Git recovery/preservation and QA mechanisms; don't normalize a different observed HEAD. Test real Git and production runtime including rejection of SHA drift. Only this narrow scope, no provider inference or production changes by workers. Keep unreleased 0.2.8.
+
+### QA
+
+#### QA-TECHNICAL-SHA — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone legacy QA production wiring
+
+Status: APPROVED
+
+### ID
+
 qa-legacy-runtime-store
 
 ### Objective
