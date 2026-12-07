@@ -57,6 +57,107 @@ documentaire ne déclenche ni développement, ni fusion, ni déploiement.
   qualité des résultats avant toute intégration. Aucune installation globale
   par défaut ni injection permanente dans les prompts.
 
+## Routage dynamique — APPROUVÉ, en attente de clôture du cycle 1
+
+Ordre d’exécution : clôturer le cycle 1 avec #77 et #27, puis
+WI-ROUTING-01, puis WI-ROUTING-02. Réutiliser l’inventaire par modèle de #77.
+La PR #78 reste dans le cycle distinct de supervision.
+
+### WI-ROUTING-01 — Estimation déterministe
+
+- Réutiliser `complexity_estimation.py`, `adaptive_execution.py` et
+  `MVPManager`. À partir des données existantes du WorkItem et du projet,
+  produire SIMPLE, MEDIUM, COMPLEX ou UNKNOWN, avec des raisons et un budget
+  prudent de contexte. Borner explicitement les entrées et le travail, sans
+  scan intégral, appel LLM ni appel provider pour l’estimation.
+- Évaluer séparément l’étendue et la criticité. Prendre en compte la logique,
+  les dépendances, les risques de régression, la gouvernance, l’autonomie et
+  les outils nécessaires. UNKNOWN impose un seuil de qualification prudent.
+- Tester les quatre niveaux, une petite modification à fort risque, les
+  bornes d’analyse et l’absence d’appel provider.
+
+### WI-ROUTING-02 — Profils éligibles et budget mémoire dynamique
+
+- Réutiliser `WorkerSelector`, `WorkerRegistry`, `QuotaManager` et les
+  adaptateurs. Avant de choisir le worker, comparer les profils admissibles
+  selon l’inventaire réel, la disponibilité, les capacités et outils
+  qualifiés, le backend, le contexte effectif, la mémoire et la gouvernance.
+  Classer par adéquation à la tâche, coût relatif, priorités et identifiants
+  stables. Un modèle découvert reste non exécutable jusqu’à qualification.
+  Le routage ne charge ni n’installe de modèle et n’encode aucun nom.
+- Calculer le budget sur l’hôte qui exécute Ollama. Partir de la plus
+  petite marge entre `MemAvailable` et la marge restante sous les limites
+  cgroup applicables, puis déduire une réserve système adaptative.
+  Justifier cette réserve par la variabilité de la charge des autres
+  services et la pression observée, avec un plancher de sécurité validé.
+  Tenir compte de la consommation déjà reflétée dans les mesures sans
+  la déduire deux fois. Borne inférieure du budget : zéro. Le swap sert
+  d’indicateur de pression et n’augmente jamais le budget.
+- Estimer le besoin complet avant tout chargement : poids et quantification,
+  contexte et cache KV, buffers et allocations du runner, modèles
+  auxiliaires et surcharge des outils. Le besoin doit tenir dans le budget
+  recalculé immédiatement avant le lancement. Un dépassement rend le
+  profil INELIGIBLE et une donnée indispensable manquante ou périmée donne
+  UNKNOWN. Pour un endpoint distant, utiliser la télémétrie de cet hôte.
+  La mémoire du client ne remplace jamais une mesure distante. Aucun
+  plafond fixe en Gio ni seuil d’admission fondé sur la taille du modèle.
+- Réutiliser la mesure `MemAvailable` et l’arrêt contrôlé du harnais
+  existant. Pendant l’exécution, surveiller aussi l’activité du swap,
+  la pression mémoire et la marge sous les limites cgroup applicables.
+  En cas de pression dangereuse, arrêter proprement le worker, enregistrer
+  un échec et appliquer le repli cloud autorisé via la reprise existante.
+  Les gros modèles s’exécutent séquentiellement. Garder la protection
+  actuelle de 6 Gio jusqu’à qualification du budget dynamique dans le
+  harnais isolé. Après qualification, le runtime pourra reprendre cette
+  politique avec son plancher validé, sans réserve universelle.
+- En l’absence de local éligible, utiliser le repli cloud existant. Après un
+  refus mémoire ou contexte, écarter les répétitions à conditions inchangées.
+  Préserver les preuves, commits, budgets de reprise, DEV B distinct, QA
+  liée au SHA et Git gouverné. Porter les raisons et mesures observées dans
+  les événements existants, sans nouveau stockage.
+- Tester de façon déterministe plusieurs niveaux de mémoire disponible,
+  de pression et d’activité de swap, les cgroups limités ou sans limite,
+  les profils aux besoins différents, la télémétrie distante manquante ou
+  périmée, le dépassement avant chargement et l’arrêt propre en cours
+  d’exécution. Conserver les cas complexité, modèle absent ou non qualifié,
+  contexte insuffisant, repli, départage stable et invariants DEV B, QA et
+  Git. Réutiliser les fixtures. CI Python 3.14 et revue indépendante
+  avant livraison.
+
+### Qualification du budget dynamique sur Jarvis
+
+Utiliser un processus Ollama jetable avec une seule inférence, un seul modèle
+chargé, un contexte de 4096 et un batch de 128. Préparer les seuils d’arrêt
+avant la recette. Relever `MemAvailable`, swap, pression et marge cgroup
+avant, pendant et après le chargement. Comparer les besoins estimés au pic
+observé et vérifier le refus avant chargement ainsi que l’arrêt contrôlé
+et le repli sous pression.
+
+Commencer en observant les décisions du budget dynamique sous le garde-fou
+actuel. Le remplacement de ce garde-fou exige des mesures qui justifient le
+plancher, les seuils et la marge restante, ainsi qu’une validation de l’arrêt.
+La qualification laisse intacts HA-AI, le service Ollama partagé, les
+paramètres GPU globaux et les protections OOM de Linux. Aucun essai mémoire
+pendant la préparation.
+
+## Consignes multi-rôles — APPROUVÉ POUR RÉALISATION
+
+Le cycle est approuvé pour le WorkItem Flow. L’activation utilise des
+checkouts de réalisation séparés, un contrôleur stable et des jalons propres.
+Le jalon courant de ce checkout reste le contrat actif.
+
+[Dossier et référentiels](docs/MULTI_ROLE_GUIDANCE.md).
+
+| WorkItem proposé | Dépendances | Critères d’acceptation |
+|---|---|---|
+| WI-ROLES-01 — Sélection et chargement côté moteur | Base moteur livrée et contrôleur stable séparé | Porter le périmètre optionnel `backend`/`frontend` dans le contrat moteur. Charger au SHA de base uniquement les guides fixes de la phase, via les prompts existants. Préserver l’omission, les reprises, les choix du WorkerSelector et la QA/Git existants. Tester les variantes et une erreur de chargement hors ligne. |
+| WI-ROLES-04 — Adoption pilote | WI-ROLES-01, 02 et 03 intégrés | Compléter la régression hors ligne du parcours backend et frontend, y compris revue distincte, QA déterministe liée au SHA, protection des chemins déclarés et compatibilité sans périmètre. Réutiliser les fixtures et les commandes de QA existantes. Relever les résultats et les SHA observés. |
+
+Conserver DEV A → DEV B → QA déterministe dans le chemin nominal.
+UX et UI précisent les consignes des phases existantes. La QA documentaire
+aide à préparer les scénarios. Le verdict reste produit par les commandes
+exécutées et les preuves liées au SHA.
+
 ## Current milestone
 
 Status: APPROVED
