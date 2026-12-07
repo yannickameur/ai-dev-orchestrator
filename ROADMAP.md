@@ -345,6 +345,40 @@ Status: APPROVED
 
 ### ID
 
+qa-legacy-launch-evidence
+
+### Objective
+
+Recover a historically unclassified QA launch failure from exact original evidence.
+
+### WorkItems
+
+#### WI-QA-LEGACY-LAUNCH-01 — Admit proven legacy missing-executable QA incidents
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- TDD first: admit a legacy UNKNOWN-only final QA verdict only with complete original evidence, same candidate SHA, and exact matching commands whose failed executions all stopped before test execution because their executable was absent. The observed legacy GNU env stderr is "env: '.venv/bin/python': No such file or directory" followed by its -S hint, exit 127, empty stdout. Verify actual stored outputs and command identity read-only if needed. Reject generic exit 127, incidental text, partial or ambiguous evidence, mixed/application failures, and SHA drift.
+- Preserve historical verdicts verbatim. Record the precise legacy exception in the existing one-time operator retry audit. Reuse the current action and requirements. Verify that QA's restored exact candidate SHA and governed integration work with the existing roadmap marker; do not broaden Git trust or add a new mechanism. No live OpenCode, provider calls, or SQLite edits.
+- Preserve normal environment retry and tests; prepare engine 0.2.8 using existing packaging. Run focused tests and governed QA.
+
+### QA
+
+#### QA-LEGACY-LAUNCH — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone RUNNING failed DEV B recovery
+
+Status: APPROVED
+
+### ID
+
 failed-review-running-fix
 
 ### Objective
