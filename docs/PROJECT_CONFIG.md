@@ -384,6 +384,10 @@ applies capability, governance, availability, and quality requirements.
 ```
 
 The OpenCode invocation is `opencode run --format json --model MODEL PROMPT`.
+With an explicit UNRESTRICTED execution permission mode the bridge adds the
+native `--auto` flag (OpenCode 1.19.6: auto-approves permissions that are not
+explicitly denied, so native deny rules still apply). STANDARD is refused
+before launch, and an unconfigured (legacy) mode never adds the flag.
 Only assistant text events leave the bridge; diagnostics and tool output are
 suppressed, and the configured API key is redacted before text is forwarded.
 No live inference is part of installation or provider probing. This engine

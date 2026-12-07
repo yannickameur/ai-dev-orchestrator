@@ -345,6 +345,39 @@ Status: APPROVED
 
 ### ID
 
+opencode-unrestricted
+
+### Objective
+
+Run the existing OpenCode NVIDIA backend when a project explicitly requests unrestricted execution.
+
+### WorkItems
+
+#### WI-OPENCODE-YOLO-01 — Support explicit unrestricted OpenCode runs
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- TDD offline before implementation. Installed OpenCode 1.19.6 `run --help` confirms `--auto` auto-approves permissions that are not explicitly denied. Map UNRESTRICTED to that native flag via the existing custom bridge; keep STANDARD refused, preserve legacy None without the flag, and preserve native deny rules, workspace, Git identity, shutdown and NVIDIA key routing. Quality tier STANDARD stays unchanged.
+- Verify unit and wheel tests for argument propagation and explicit refusal. Update the existing docs and prepare engine 0.2.9 packaging. No provider inference, global config change, release or deployments by workers. User's operator acceptance is one narrow governed synthetic WorkItem against the existing local OpenCode configuration.
+
+### QA
+
+#### QA-OPENCODE-YOLO — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone technical SHA retry
+
+Status: APPROVED
+
+### ID
+
 qa-technical-commit-retry
 
 ### Objective
