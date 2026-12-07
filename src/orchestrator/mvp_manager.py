@@ -136,6 +136,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -397,6 +398,35 @@ class WorkItemRunResult:
     wait: WaitRecord | None = None
     #: P21-02 — set only when a development execution failed this call.
     failure_diagnostic: FailureDiagnostic | None = None
+
+
+
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[^\x00]*")
+_GNU_ENV_HINTS = (
+    "env: use -[v]S to pass options in shell scripts",
+    "env: use -[v]S to pass options in shebang lines",
+)
+
+
+def _legacy_inner_executable(argv: tuple[str, ...]) -> str | None:
+    """Inner command of a narrow ``env [NAME=VALUE ...] COMMAND ...`` wrapper, else ``None``."""
+    if not argv or argv[0] != "env":
+        return None
+    rest = list(argv[1:])
+    while rest and _ENV_ASSIGNMENT.fullmatch(rest[0]):
+        rest.pop(0)
+    if not rest or rest[0].startswith("-") or "=" in rest[0]:
+        return None
+    return rest[0]
+
+
+def _is_legacy_missing_executable(result) -> bool:
+    """True only for GNU ``env`` failing to find the command's own executable."""
+    inner = _legacy_inner_executable(tuple(result.argv))
+    if inner is None or result.exit_code != 127 or result.stdout != "":
+        return False
+    head = f"env: '{inner}': No such file or directory\n"
+    return any(result.stderr in (head + h + "\n", head + h) for h in _GNU_ENV_HINTS)
 
 
 class MVPManagerError(Exception):
@@ -1997,15 +2027,30 @@ class MVPManager:
         if failed is None or failed.status is not QARunStatus.COMPLETED or failed.verdict is None:
             raise ValueError("durable final QA failure evidence is missing")
         result = self._qa_run_store.get_result(failed.run_id)
+        legacy = result is not None and result.failure_classifications == (FailureClassification.UNKNOWN,)
         if (failed.verdict.status is not QAVerdictStatus.FAIL or failed.expected_head_sha != candidate_sha
                 or result is None or result.observed_head_sha != candidate_sha
-                or result.failure_classifications != (FailureClassification.ENVIRONMENT_FAILURE,)):
+                or (result.failure_classifications != (FailureClassification.ENVIRONMENT_FAILURE,) and not legacy)):
             raise ValueError("final QA evidence is not an environment-only failure on candidate_sha")
         if self._validation_store is None or not result.engine_run_id:
             raise ValueError("durable validation evidence is missing")
         validation = self._validation_store.get_gate_result(result.engine_run_id)
         failures = [r for r in validation.results if r.status is not ValidationStatus.PASSED]
-        if (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
+        if legacy:
+            # Legacy UNKNOWN verdicts predate environment classification: admit them only when
+            # every failed command is the exact configured command and stopped in GNU env
+            # before executing, with its precise stderr, exit 127 and empty stdout.
+            configured = self._validation_store.get_manifest_for_run(result.engine_run_id)
+            known = {c.validation_id: c.argv for c in configured or ()}
+            recorded = {r.validation_id: r for r in validation.results}
+            if (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
+                    or configured is None or len(recorded) != len(validation.results) or not failures
+                    or any(c.required and c.validation_id not in recorded for c in configured)
+                    or any(r.git_sha != candidate_sha or known.get(r.validation_id) != r.argv
+                           for r in validation.results)
+                    or not all(_is_legacy_missing_executable(r) for r in failures)):
+                raise ValueError("legacy QA failure lacks exact missing-executable evidence")
+        elif (validation.git_sha != candidate_sha or validation.work_item_id != work_item_id
                 or not failures or any(r.exit_code != 127 or not any(
             marker in (r.stderr + " " + r.stdout).lower()
             for marker in ("not found", "no such file", "executable not found", "command not found")
@@ -2058,7 +2103,9 @@ class MVPManager:
         # row arbitrates concurrent calls, and interruption consumes the authorization.
         self._qa_run_store.claim_operator_retry(
             work_item_id=work_item_id, handoff_id=handoff.handoff_id,
-            candidate_sha=candidate_sha, reason=reason.strip(),
+            candidate_sha=candidate_sha,
+            reason=("legacy UNKNOWN verdict; exact configured-command GNU env missing-executable evidence; "
+                    if legacy else "") + reason.strip(),
         )
         if marker_tip:
             # Keep the marker and its revert in history while restoring the exact candidate tree.

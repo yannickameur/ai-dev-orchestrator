@@ -21,6 +21,14 @@ engine's exact committed ROADMAP marker follows the candidate, it creates a
 governed revert commit so both marker commits remain auditable and QA sees
 only the original candidate tree. Any additional drift is refused.
 
+A legacy final-QA verdict classified only `UNKNOWN` (recorded before environment
+classification existed) is admitted by the same action and one-time audit only when
+every failed command is exactly a configured command on the candidate SHA, with
+exit 127, empty stdout and GNU env stderr
+`env: '<argv0>': No such file or directory` followed by its `-[v]S` hint. Generic
+exit 127, incidental text, mixed or application failures and SHA drift are refused;
+the historical verdict is never rewritten.
+
 **Current, still-implemented core:** `src/orchestrator/qa.py`,
 `src/orchestrator/qa_knowledge.py`, `src/orchestrator/qa_protection.py`
 (Slice 22 — provider-independent contracts/persistence/knowledge base)

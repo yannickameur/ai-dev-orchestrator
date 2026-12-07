@@ -345,6 +345,73 @@ Status: APPROVED
 
 ### ID
 
+qa-legacy-env-wrapper
+
+### Objective
+
+Match the exact persisted GNU env wrapper evidence before the one-time OpenCode retry.
+
+### WorkItems
+
+#### WI-QA-LEGACY-LAUNCH-02 — Recognize the original GNU env diagnostic
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- TDD first: persisted argv is ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"], exit 127, stdout empty, stderr exactly "env: '.venv/bin/python': No such file or directory\nenv: use -[v]S to pass options in shebang lines\n". Match inner executable using only a narrow env-wrapper grammar, and accept exact recognized GNU hint variants. Reject mismatched executable, ambiguous env options and arbitrary text. Retain the same evidence/manifest and audit checks.
+- Review historical run manifest and ensure the test exercises the real work-item flow with the marker, exact SHA and actual deterministic QA/merge path. No production state changes, provider inference or SQLite edits. Keep 0.2.8 and focused scope.
+
+### QA
+
+#### QA-LEGACY-ENV-WRAPPER — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone legacy QA launch evidence
+
+Status: APPROVED
+
+### ID
+
+qa-legacy-launch-evidence
+
+### Objective
+
+Recover a historically unclassified QA launch failure from exact original evidence.
+
+### WorkItems
+
+#### WI-QA-LEGACY-LAUNCH-01 — Admit proven legacy missing-executable QA incidents
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- TDD first: admit a legacy UNKNOWN-only final QA verdict only with complete original evidence, same candidate SHA, and exact matching commands whose failed executions all stopped before test execution because their executable was absent. The observed legacy GNU env stderr is "env: '.venv/bin/python': No such file or directory" followed by its -S hint, exit 127, empty stdout. Verify actual stored outputs and command identity read-only if needed. Reject generic exit 127, incidental text, partial or ambiguous evidence, mixed/application failures, and SHA drift.
+- Preserve historical verdicts verbatim. Record the precise legacy exception in the existing one-time operator retry audit. Reuse the current action and requirements. Verify that QA's restored exact candidate SHA and governed integration work with the existing roadmap marker; do not broaden Git trust or add a new mechanism. No live OpenCode, provider calls, or SQLite edits.
+- Preserve normal environment retry and tests; prepare engine 0.2.8 using existing packaging. Run focused tests and governed QA.
+
+### QA
+
+#### QA-LEGACY-LAUNCH — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone RUNNING failed DEV B recovery
+
+Status: APPROVED
+
+### ID
+
 failed-review-running-fix
 
 ### Objective
