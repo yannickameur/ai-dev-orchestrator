@@ -328,3 +328,20 @@ workers:
         quality_tier: COMPLEX
         model: claude-sonnet-4.5
         cost_rank: 30
+
+  # OpenCode through NVIDIA is opt-in. The provider key stays in the
+  # process environment; profile models remain operator-configurable.
+  - worker_id: nvidia_opencode
+    display_name: NVIDIA OpenCode
+    enabled: false
+    provider: nvidia
+    backend: opencode
+    priority: 60
+    capabilities: [development]
+    default_profile_id: standard
+    estimator_profile_id: standard
+    profiles:
+      standard:
+        quality_tier: STANDARD
+        model: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
+        cost_rank: 20
