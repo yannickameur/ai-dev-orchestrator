@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 from orchestrator.opencode_nvidia_ralph_bridge import _assistant_text, build_opencode_command, main
 
@@ -20,18 +21,19 @@ def test_bridge_only_publishes_assistant_text_and_redacts_key(monkeypatch, tmp_p
         {"type": "tool", "part": {"text": "private tool output"}},
     ]
 
-    class Completed:
-        returncode = 0
-        stdout = "\n".join(map(json.dumps, records)).encode()
-
     class Process:
         returncode = 0
 
-        def __init__(self, *_args, **_kwargs):
-            pass
+        def __init__(self, command, **kwargs):
+            assert command == [
+                "opencode", "run", "--format", "json", "--model", "some-configured-model", "Do work",
+            ]
+            assert kwargs["stderr"] == subprocess.DEVNULL
+            assert "start_new_session" not in kwargs
+            self.stdout = iter((record.encode() + b"\n" for record in map(json.dumps, records)))
 
-        def communicate(self):
-            return Completed.stdout, b"private diagnostic"
+        def wait(self):
+            return self.returncode
 
     monkeypatch.setattr("orchestrator.opencode_nvidia_ralph_bridge.subprocess.Popen", Process)
     assert main(["--model", "some-configured-model", f"Please read {prompt}"]) == 0

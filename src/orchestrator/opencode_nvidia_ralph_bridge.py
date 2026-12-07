@@ -54,24 +54,21 @@ def main(argv: list[str]) -> int:
             prompt = prompt_file.read()
         process = subprocess.Popen(
             build_opencode_command(model=args.model, prompt=prompt),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
-        try:
-            stdout, _stderr = process.communicate()
-        except BaseException:
-            process.terminate()
-            process.wait()
-            raise
+        assert process.stdout is not None
+        for line in process.stdout:
+            for text in _assistant_text(line):
+                # Emit progress while OpenCode runs so Ralph's inactivity
+                # timeout and output observers keep their existing meaning.
+                print(re.sub(re.escape(key), "[REDACTED]", text), flush=True)
+        returncode = process.wait()
     except (OSError, ValueError):
         print("opencode: launch_failed", file=sys.stderr)
         return 2
-    for text in _assistant_text(stdout):
-        # A model may repeat prompt content; never let the configured key
-        # cross the bridge's public-output boundary.
-        print(re.sub(re.escape(key), "[REDACTED]", text), flush=True)
-    if process.returncode:
+    if returncode:
         print("opencode: failed", file=sys.stderr)
-    return process.returncode
+    return returncode
 
 
 if __name__ == "__main__":
