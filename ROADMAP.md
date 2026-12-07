@@ -345,6 +345,40 @@ Status: APPROVED
 
 ### ID
 
+opencode-nvidia
+
+### Objective
+
+Integrate the installed OpenCode 1.19.6 CLI for configured NVIDIA models.
+
+### WorkItems
+
+#### WI-OPENCODE-01 — Route and execute OpenCode NVIDIA tasks
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Distinguish provider NVIDIA from backend OpenCode and keep one opt-in worker with configurable existing profiles. Use the validated command `opencode run --format json --model nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b PROMPT`, existing secured NVIDIA_API_KEY handling, and capability and quality gates. Prefer eligible free configured models without inferring pricing or quotas. Never fetch, log or echo credentials.
+- Reuse the provider, Ralph, selector, fallback, cooldown, timeout, cancellation and public-output contracts. Verify native terminal evidence as well as Ralph business evidence. Treat unknown limits as unknown and preserve independent DEV B and deterministic SHA-bound QA. No live OpenCode inference, reinstall, new paid route or new service.
+- Add focused offline regressions and minimal documented configuration. Verify if the frontend registry or views need a targeted change and document it for the operator. Prepare engine 0.2.7 package metadata consistently.
+
+### QA
+
+#### QA-OPENCODE — Offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+## Archived milestone Kiro native negotiation
+
+Status: APPROVED
+
+### ID
+
 kiro-native-model-transition
 
 ### Objective
