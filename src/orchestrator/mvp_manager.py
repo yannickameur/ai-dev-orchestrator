@@ -2142,7 +2142,7 @@ class MVPManager:
         mismatch although every QA command passed. QA then runs on the actual restored tip."""
         from orchestrator.git_governance import LocalGitWorkspace
         from orchestrator.internal_qa_engine import changed_files_since
-        from orchestrator.validation import ValidationStatus
+        from orchestrator.validation import UnknownValidationRunError, ValidationStatus
 
         work_item_id = work_item.work_item_id
         if self._qa_run_store.technical_sha_retry_used(work_item_id):
@@ -2177,13 +2177,16 @@ class MVPManager:
         evidence_store = self._qa_evidence_store or self._validation_store
         if evidence_store is None or not result.engine_run_id:
             raise ValueError("durable validation evidence is missing")
-        validation = evidence_store.get_gate_result(result.engine_run_id)
+        try:
+            validation = evidence_store.get_gate_result(result.engine_run_id)
+        except UnknownValidationRunError as exc:
+            raise ValueError("validation evidence does not bind passing commands to the observed SHA") from exc
         configured = evidence_store.get_manifest_for_run(result.engine_run_id)
         known = {c.validation_id: c.argv for c in configured or ()}
         recorded = {r.validation_id for r in validation.results}
         if (validation.git_sha != observed or validation.work_item_id != work_item_id or configured is None
-                or not validation.results or len(recorded) != len(validation.results)
-                or any(c.required and c.validation_id not in recorded for c in configured)
+                or not validation.results or not any(c.required for c in configured)
+                or len(recorded) != len(validation.results) or recorded != set(known)
                 or any(r.status is not ValidationStatus.PASSED or r.git_sha != observed
                        or known.get(r.validation_id) != r.argv for r in validation.results)):
             raise ValueError("validation evidence does not bind passing commands to the observed SHA")

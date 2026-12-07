@@ -903,6 +903,19 @@ class TestWorkItemQAFailBoundedRetry:
         assert observed != candidate
         tree = lambda r: _run_git(repo, "rev-parse", f"{r}^{{tree}}").stdout.strip()
         assert tree(observed) == tree(candidate)
+        branch = _run_git(repo, "rev-parse", "work/wi-1").stdout.strip()
+        first_revert = _run_git(repo, "rev-parse", f"{branch}^").stdout.strip()
+        first_marker = _run_git(repo, "rev-parse", f"{first_revert}^").stdout.strip()
+        assert _run_git(repo, "rev-parse", f"{first_marker}^").stdout.strip() == candidate
+        assert _run_git(repo, "rev-parse", f"{first_revert}^").stdout.strip() == first_marker
+        assert _run_git(repo, "rev-parse", f"{branch}^").stdout.strip() == observed
+        assert _run_git(repo, "show", "-s", "--format=%s", first_marker).stdout.strip() == (
+            "chore: flag wi-1 for human review")
+        assert _run_git(repo, "show", "-s", "--format=%s", first_revert).stdout.strip() == (
+            'Revert "chore: flag wi-1 for human review"')
+        assert _run_git(repo, "show", "-s", "--format=%s", branch).stdout.strip() == (
+            "chore: flag wi-1 for human review")
+        assert stack["qa_run_store"].get_operator_retry("wi-1")[1] == candidate
         before_log = _run_git(repo, "log", "--format=%H", "work/wi-1").stdout.split()
 
         with pytest.raises(ValueError, match="confirmation"):
@@ -922,6 +935,8 @@ class TestWorkItemQAFailBoundedRetry:
         assert stack["qa_run_store"].get_result(final_run.run_id).observed_head_sha == final_request.head_sha
         assert tree(final_request.head_sha) == tree(candidate)
         assert stack["git_store"].get("wi-1").status is GitWorkItemStatus.MERGED
+        assert stack["qa_run_store"].get_operator_retry("wi-1")[1] == candidate
+        assert stack["qa_run_store"].technical_sha_retry_used("wi-1")
         after_log = _run_git(repo, "log", "--format=%H", "work/wi-1").stdout.split()
         assert set(before_log) <= set(after_log) and {candidate, observed} <= set(after_log)
         assert len(stack["qa_run_store"].list_for_work_item("wi-1")) == 5
@@ -944,6 +959,18 @@ class TestWorkItemQAFailBoundedRetry:
         stack, candidate = self._sha_mismatch_incident(tmp_path)
         run = stack["qa_run_store"].list_for_work_item("wi-1")[-1]
         stack["validation_store"]._conn.execute("UPDATE validation_results SET status = 'failed'")
+        with pytest.raises(ValueError, match="validation evidence"):
+            asyncio.run(stack["manager"].retry_human_review_qa(
+                "wi-1", candidate_sha=candidate, reason="r", confirmed=True))
+        assert not stack["qa_run_store"].technical_sha_retry_used("wi-1")
+
+    def test_technical_sha_retry_refuses_incomplete_validation_manifest(self, tmp_path: Path) -> None:
+        stack, candidate = self._sha_mismatch_incident(tmp_path)
+        run = stack["qa_run_store"].list_for_work_item("wi-1")[-1]
+        engine_run_id = stack["qa_run_store"].get_result(run.run_id).engine_run_id
+        stack["validation_store"]._conn.execute(
+            "DELETE FROM validation_results WHERE validation_id = ?", ("qa-check",),
+        )
         with pytest.raises(ValueError, match="validation evidence"):
             asyncio.run(stack["manager"].retry_human_review_qa(
                 "wi-1", candidate_sha=candidate, reason="r", confirmed=True))
