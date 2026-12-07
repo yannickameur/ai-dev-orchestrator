@@ -395,9 +395,15 @@ def _build_backend_args(
     if backend == "opencode":
         if reasoning_effort:
             raise UnsupportedProfileOptionError(backend, "reasoning_effort", reasoning_effort)
-        if permission_mode is not None:
+        if permission_mode is ExecutionPermissionMode.STANDARD or (
+            permission_mode is not None and permission_mode is not ExecutionPermissionMode.UNRESTRICTED
+        ):
             raise UnsupportedPermissionModeError(backend, permission_mode)
-        return ["--model", model]
+        args = ["--model", model]
+        if permission_mode is ExecutionPermissionMode.UNRESTRICTED:
+            # Bridge maps this to OpenCode's native `run --auto`.
+            args += ["--permission-mode", permission_mode.value]
+        return args
     raise UnsupportedBackendError(backend)
 
 

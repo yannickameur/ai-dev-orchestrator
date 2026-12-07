@@ -591,6 +591,29 @@ class TestOpenCodeBackendMapping:
         assert captured["prompt"] == "Do the thing."
 
 
+class TestOpenCodePermissionMode:
+    def _config(self, tmp_path: Path, mode) -> str:
+        captured = {}
+
+        def _on_call(args, cwd, timeout):
+            captured["config"] = Path(args[args.index("-c") + 1]).read_text()
+
+        runner = _make_fake_runner(events_lines=[_event_line("work.completed")], on_call=_on_call)
+        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner, clock=lambda: UTC_NOW, permission_mode=mode)
+        asyncio.run(engine.execute(_request(tmp_path, worker=_opencode())))
+        return captured["config"]
+
+    def test_unrestricted_is_forwarded_to_bridge(self, tmp_path: Path) -> None:
+        assert '"--permission-mode", "unrestricted"' in self._config(tmp_path, ExecutionPermissionMode.UNRESTRICTED)
+
+    def test_legacy_none_has_no_permission_arg(self, tmp_path: Path) -> None:
+        assert "--permission-mode" not in self._config(tmp_path, None)
+
+    def test_standard_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(UnsupportedPermissionModeError):
+            self._config(tmp_path, ExecutionPermissionMode.STANDARD)
+
+
 class TestVibeBackendMapping:
     """Vibe (post-MVP 0.1, see the Vibe spike (Git history)) is the first backend
     that cannot use Ralph's hats mechanism at all (VERIFIED by the spike:
