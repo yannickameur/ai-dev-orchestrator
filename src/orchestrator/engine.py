@@ -43,14 +43,18 @@ load_worker_registry()`` path for a config that still declares a
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import hashlib
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from orchestrator.worker_selector import WorkerSelectionRequest, WorkerSelector
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
-from orchestrator.git_governance import GitGovernanceError, GitWorkItemStatus, GitWorkItemStore
-from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE
+from orchestrator.git_governance import GitGovernanceError, GitWorkItemStatus, GitWorkItemStore, LocalGitWorkspace
+from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE, REOPEN_NEXT_ACTION
+from orchestrator.qa import QAError
 from orchestrator.project_config import ProjectConfig, ProjectConfigError
 from orchestrator.project_runtime import (
     ConfigRuntimeConflictError,
@@ -172,7 +176,12 @@ class ProviderSnapshot:
     quota, see ``ROADMAP.md``): empty tuples by default, so any existing
     caller ignoring them is unaffected. ``reset_at`` is kept for backward
     compatibility (the reset timestamps of every quota window, flattened);
-    a new caller should prefer ``quota_windows`` for the full picture."""
+    a new caller should prefer ``quota_windows`` for the full picture.
+
+    For Ollama, ``available`` means the installed inventory was observable.
+    ``installed_models`` and ``loaded_models`` report independent inventories.
+    ``None`` means no observation. An empty tuple is an observed empty list.
+    """
 
     provider: str
     available: bool
@@ -180,6 +189,9 @@ class ProviderSnapshot:
     reset_at: tuple[str, ...] = ()
     quota_windows: tuple[QuotaWindowSnapshot, ...] = ()
     reset_credits: tuple[ResetCreditSnapshot, ...] = ()
+    installed_models: tuple[str, ...] | None = None
+    loaded_models: tuple[str, ...] | None = None
+    workers_with_installed_profiles: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,7 +425,7 @@ class OrchestratorEngine:
             adapters = {p: a for p, a in self._provider_adapters.items() if p in providers}
         else:
             try:
-                adapters = resolve_provider_adapters(providers, workers=enabled_workers)
+                adapters = resolve_provider_adapters(providers)
             except ProjectRuntimeError as exc:
                 raise EngineConfigError(str(exc)) from exc
 
@@ -464,6 +476,21 @@ class OrchestratorEngine:
                 ProviderSnapshot(
                     provider=provider, available=state.availability.available, reason=reason,
                     reset_at=reset_at, quota_windows=quota_windows, reset_credits=reset_credits,
+                    installed_models=(
+                        tuple(sorted(state.installed_models)) if state.installed_models is not None else None
+                    ),
+                    workers_with_installed_profiles=(
+                        tuple(sorted(
+                            worker.worker_id for worker in enabled_workers
+                            if worker.provider == provider and WorkerSelector.with_installed_profiles(
+                                worker, WorkerSelectionRequest(), state.installed_models,
+                            ) is not None
+                        ))
+                        if provider == "ollama" and state.installed_models is not None else None
+                    ),
+                    loaded_models=(
+                        tuple(sorted(state.loaded_models)) if state.loaded_models is not None else None
+                    ),
                 )
             )
         return tuple(snapshots)
@@ -671,6 +698,132 @@ class OrchestratorEngine:
                 raise EngineError(str(exc)) from exc
             wi = runtime.project_store.get_work_item(work_item_id)
             return WorkItemSnapshot(work_item_id=wi.work_item_id, status=wi.status.value, blocked_reason=wi.blocked_reason)
+        finally:
+            runtime.close()
+
+    def recover_failed_dev_b(
+        self, work_item_id: str, *, confirmed: bool, reason: str, approved_dev_a_sha: str,
+    ) -> WorkItemSnapshot:
+        """Audited recovery for a terminal failure of DEV B after successful DEV A."""
+        if confirmed is not True:
+            raise EngineError("operator confirmation is required")
+        if not reason.strip():
+            raise EngineError("reason must be a non-empty string")
+        if len(approved_dev_a_sha) != 40 or any(c not in "0123456789abcdef" for c in approved_dev_a_sha):
+            raise EngineError("approved_dev_a_sha must be an exact lowercase Git SHA")
+        identity = hashlib.sha256(work_item_id.encode()).hexdigest()
+        lock_path = self._config.project.state_dir / f"recovery-{identity}.lock"
+        runtime = None
+        try:
+            runtime = ProjectRuntime.open(
+                self._config, worker_registry=self._worker_registry,
+                provider_adapters=self._provider_adapters, subprocess_runner=self._subprocess_runner,
+            )
+            with lock_path.open("a") as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                runtime.bootstrap()
+                item = runtime.project_store.get_work_item(work_item_id)
+                mvp = runtime.project_store.get_mvp(item.mvp_id)
+                records = [e for e in runtime.execution_store.list_for_task(work_item_id) if e.role == DEFAULT_WORK_ITEM_ROLE]
+                handoffs = runtime.handoff_store.list_for_work_item(work_item_id)
+                dev_b = next((e for e in reversed(records) if e.status.value == "failed"), None)
+                approved = next((h for h in reversed(handoffs) if h.execution_id and h.next_action.startswith("DEV A succeeded")), None)
+                dev_a = next((e for e in records if approved is not None and e.execution_id == approved.execution_id), None)
+                running = any(e.status.value == "running" for e in runtime.execution_store.list_for_task(work_item_id))
+                if (
+                    item.status not in (WorkItemStatus.RUNNING, WorkItemStatus.FAILED, WorkItemStatus.RECOVERY_REQUIRED)
+                    or dev_a is None or dev_b is None or running
+                    or dev_a.status.value != "succeeded"
+                    or records.index(dev_a) >= records.index(dev_b)
+                    or records.index(dev_b) != len(records) - 1
+                    or any(e.status.value not in ("interrupted", "recovery_required") for e in records[records.index(dev_a) + 1:records.index(dev_b)])
+                ):
+                    raise EngineError("recovery requires DEV A success, failed DEV B, no active execution, and only prior DEV B interruptions")
+                if (
+                    approved is None or approved.worker_id != dev_a.worker_id
+                    or approved.git_sha_after != approved_dev_a_sha
+                    or dev_a.git_sha_after != approved_dev_a_sha
+                    or dev_b.git_sha_before != approved_dev_a_sha
+                    or dev_a.worker_id == dev_b.worker_id
+                ):
+                    raise EngineError("approved SHA does not match the durable successful DEV A handoff")
+                governed = runtime.git_store.try_get(work_item_id)
+                if governed is None:
+                    raise EngineError("work item has no governed Git identity record")
+                ws = LocalGitWorkspace(governed.repository_path)
+                ref = f"refs/aido/recovery/{identity}/{dev_b.execution_id}"
+                preserved_sha = ws.try_rev_parse(ref)
+                refused_sha = preserved_sha or dev_b.git_sha_after or governed.current_head_sha
+                branch_sha = ws.head_sha(governed.work_branch)
+                if refused_sha is None or branch_sha not in (refused_sha, approved_dev_a_sha):
+                    raise EngineError("governed branch head is ambiguous; refusing audited recovery")
+                if governed.current_head_sha not in (refused_sha, approved_dev_a_sha):
+                    raise EngineError("last governed Git SHA is ambiguous; refusing audited recovery")
+                if item.status is WorkItemStatus.RECOVERY_REQUIRED:
+                    audit = next((h for h in handoffs if h.handoff_id == f"recovery-{dev_b.execution_id}"), None)
+                    if (
+                        audit is None or audit.git_sha_after != approved_dev_a_sha
+                        or audit.execution_id != dev_a.execution_id or branch_sha != approved_dev_a_sha
+                        or governed.current_head_sha != approved_dev_a_sha
+                    ):
+                        raise EngineError("recovery state has no matching durable audit handoff")
+                    return WorkItemSnapshot(work_item_id, item.status.value, item.blocked_reason)
+                if item.status is WorkItemStatus.RUNNING and (
+                    governed.current_head_sha != approved_dev_a_sha or dev_b.git_sha_after is None
+                    or dev_b.git_sha_after == approved_dev_a_sha
+                    or (branch_sha != dev_b.git_sha_after and preserved_sha != dev_b.git_sha_after)
+                ):
+                    raise EngineError("RUNNING recovery requires the approved governed SHA and the failed DEV B refused SHA")
+                ws.preserve_and_restore(governed.work_branch, refused_sha=refused_sha, approved_sha=approved_dev_a_sha, ref=ref)
+                runtime.git_store.update_head(work_item_id, approved_dev_a_sha)
+                if not any(h.handoff_id == f"recovery-{dev_b.execution_id}" for h in handoffs):
+                    runtime.handoff_store.create(
+                        handoff_id=f"recovery-{dev_b.execution_id}", project_id=mvp.project_id,
+                        mvp_id=item.mvp_id, work_item_id=work_item_id, objective=item.title,
+                        execution_id=dev_a.execution_id, worker_id=dev_a.worker_id,
+                        completed_work=approved.completed_work, decisions=approved.decisions,
+                        open_issues=f"audited DEV B recovery: {reason.strip()}",
+                        next_action=REOPEN_NEXT_ACTION,
+                        git_sha_after=approved_dev_a_sha,
+                    )
+                if item.status is WorkItemStatus.RUNNING:
+                    runtime.project_store.mark_work_item_recovery_required(work_item_id)
+                else:
+                    runtime.project_store.reopen_failed_work_item(work_item_id)
+                updated = runtime.project_store.get_work_item(work_item_id)
+                return WorkItemSnapshot(work_item_id, updated.status.value, updated.blocked_reason)
+        except (ConfigRuntimeConflictError, ProjectStateError, ValueError, GitGovernanceError) as exc:
+            raise EngineError(str(exc)) from exc
+        except ProjectRuntimeError as exc:
+            raise EngineError(str(exc)) from exc
+        finally:
+            if runtime is not None:
+                runtime.close()
+
+    def retry_human_review_qa(
+        self, work_item_id: str, *, candidate_sha: str, reason: str, confirm: bool = False,
+    ) -> WorkItemSnapshot:
+        """Authorize one audited final-QA retry for an environment-only incident.
+
+        Public operator action. ``confirm=True`` is deliberately explicit;
+        the reason and full candidate SHA are persisted before QA starts.
+        """
+        try:
+            runtime = ProjectRuntime.open(
+                self._config, worker_registry=self._worker_registry,
+                provider_adapters=self._provider_adapters, subprocess_runner=self._subprocess_runner,
+            )
+        except ProjectRuntimeError as exc:
+            raise EngineError(str(exc)) from exc
+        try:
+            runtime.bootstrap()
+            result = asyncio.run(runtime.manager.retry_human_review_qa(
+                work_item_id, candidate_sha=candidate_sha, reason=reason, confirmed=confirm,
+            ))
+            item = result.work_item
+            return WorkItemSnapshot(item.work_item_id, item.status.value, item.blocked_reason)
+        except (ConfigRuntimeConflictError, ValueError, GitGovernanceError, QAError) as exc:
+            raise EngineError(str(exc)) from exc
         finally:
             runtime.close()
 

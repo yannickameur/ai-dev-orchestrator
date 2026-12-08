@@ -48,6 +48,7 @@ from orchestrator.ralph_execution_engine import (
     _codex_permission_args,
     _default_subprocess_runner,
     _worker_git_identity_env,
+    _worker_subprocess_env,
     parse_ralph_events,
     scoped_worker_git_identity,
 )
@@ -62,16 +63,6 @@ def _alice(**overrides) -> Worker:
     fields = dict(
         worker_id="claude_dev_01", display_name="Alice", provider="anthropic",
         backend="claude_code", model="sonnet", capabilities=frozenset({"developer"}),
-    )
-    fields.update(overrides)
-    return Worker.with_single_profile(**fields)
-
-
-def _opencode(**overrides) -> Worker:
-    fields = dict(
-        worker_id="nvidia_dev", display_name="NVIDIA", provider="nvidia",
-        backend="opencode", model="nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
-        capabilities=frozenset({"developer"}),
     )
     fields.update(overrides)
     return Worker.with_single_profile(**fields)
@@ -103,6 +94,13 @@ def _gravity(**overrides) -> Worker:
     )
     fields.update(overrides)
     return Worker.with_single_profile(**fields)
+
+
+def _opencode() -> Worker:
+    return Worker.with_single_profile(
+        worker_id="nvidia_dev", display_name="NVIDIA", provider="nvidia", backend="opencode",
+        model="nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", capabilities=frozenset({"development"}),
+    )
 
 
 def _request(tmp_path: Path, **overrides) -> ExecutionRequest:
@@ -313,6 +311,17 @@ class TestWorkerSnapshotAndTranslation:
         assert result.record.provider == "ollama"
         assert result.record.model == "qwen3.5:9b"
         assert result.record.status is ExecutionStatus.SUCCEEDED
+
+    def test_ollama_rejects_non_codex_backend_before_launch(self, tmp_path: Path) -> None:
+        async def runner(args, cwd, timeout):
+            pytest.fail("incompatible Ollama worker reached the subprocess runner")
+
+        request = _request(tmp_path, worker=_alice(provider="ollama"))
+        store = _store(tmp_path)
+        engine = RalphExecutionEngine(store, subprocess_runner=runner)
+        with pytest.raises(RalphLaunchError, match="Ollama workers require the Codex backend"):
+            asyncio.run(engine.execute(request))
+        assert store.get(request.execution_id).status is ExecutionStatus.FAILED
 
     def test_openai_codex_route_has_no_ollama_overrides(self, tmp_path: Path) -> None:
         captured = {}
@@ -531,6 +540,51 @@ class TestWorkerSnapshotAndTranslation:
         asyncio.run(engine.execute(_request(tmp_path)))
 
         assert captured["cwd"] == tmp_path
+
+
+class TestOpenCodeBackendMapping:
+    def test_opencode_uses_solo_bridge_and_keeps_business_verdict_with_ralph(self, tmp_path: Path) -> None:
+        captured = {}
+
+        def _on_call(args, cwd, timeout):
+            config_path = Path(args[args.index("-c") + 1])
+            captured["config"] = config_path.read_text()
+            captured["prompt"] = Path(args[args.index("-P") + 1]).read_text()
+
+        runner = _make_fake_runner(events_lines=[_event_line("work.completed")], on_call=_on_call)
+        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner, clock=lambda: UTC_NOW)
+        result = asyncio.run(engine.execute(_request(tmp_path, worker=_opencode())))
+
+        assert result.record.provider == "nvidia"
+        assert result.record.backend == "opencode"
+        assert result.record.status.value == "succeeded"
+        assert 'backend: "custom"' in captured["config"]
+        assert "opencode_nvidia_ralph_bridge.py" in captured["config"]
+        assert '"--model", "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"' in captured["config"]
+        assert captured["prompt"] == "Do the thing."
+
+
+class TestOpenCodePermissionMode:
+    def _config(self, tmp_path: Path, mode) -> str:
+        captured = {}
+
+        def _on_call(args, cwd, timeout):
+            captured["config"] = Path(args[args.index("-c") + 1]).read_text()
+
+        runner = _make_fake_runner(events_lines=[_event_line("work.completed")], on_call=_on_call)
+        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner, clock=lambda: UTC_NOW, permission_mode=mode)
+        asyncio.run(engine.execute(_request(tmp_path, worker=_opencode())))
+        return captured["config"]
+
+    def test_unrestricted_is_forwarded_to_bridge(self, tmp_path: Path) -> None:
+        assert '"--permission-mode", "unrestricted"' in self._config(tmp_path, ExecutionPermissionMode.UNRESTRICTED)
+
+    def test_legacy_none_has_no_permission_arg(self, tmp_path: Path) -> None:
+        assert "--permission-mode" not in self._config(tmp_path, None)
+
+    def test_standard_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(UnsupportedPermissionModeError):
+            self._config(tmp_path, ExecutionPermissionMode.STANDARD)
 
 
 class TestVibeBackendMapping:
@@ -1025,6 +1079,24 @@ class TestWorkerGitIdentity:
         env = _worker_git_identity_env(_victor())
         assert env["GIT_AUTHOR_NAME"] == "Victor"
         assert env["GIT_COMMITTER_NAME"] == "Victor"
+
+    def test_local_codex_home_override_is_scoped(self, monkeypatch, tmp_path) -> None:
+        local = _victor(provider="ollama", reasoning_effort=None)
+        monkeypatch.delenv("AIDO_OLLAMA_CODEX_HOME", raising=False)
+        assert _worker_subprocess_env(local) == _worker_git_identity_env(local)
+
+        monkeypatch.setenv("AIDO_OLLAMA_CODEX_HOME", str(tmp_path))
+        assert _worker_subprocess_env(local) == {
+            **_worker_git_identity_env(local), "CODEX_HOME": str(tmp_path),
+        }
+        assert _worker_subprocess_env(_victor()) == _worker_git_identity_env(_victor())
+        assert _worker_subprocess_env(_alice()) == _worker_git_identity_env(_alice())
+
+    def test_local_codex_home_must_be_absolute(self, monkeypatch) -> None:
+        monkeypatch.setenv("AIDO_OLLAMA_CODEX_HOME", ".codex")
+        with pytest.raises(RalphLaunchError, match="must be an absolute path"):
+            _worker_subprocess_env(_victor(provider="ollama"))
+        assert _worker_subprocess_env(_victor()) == _worker_git_identity_env(_victor())
 
     def test_email_is_deterministic_and_technical(self) -> None:
         env = _worker_git_identity_env(_alice())
@@ -1953,6 +2025,21 @@ class TestWorkerCommitIdentityEndToEnd:
     network, fully offline, proving both the regression (section 4) and
     the fix through the actual code path new production runs use."""
 
+    def test_direct_local_launch_without_selection_never_spawns(self, tmp_path: Path) -> None:
+        _init_git_workspace(tmp_path)
+        script = _write_fake_ralph(tmp_path)
+        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path)
+        engine = RalphExecutionEngine(
+            _store(tmp_path), ralph_binary=str(script), permission_mode=ExecutionPermissionMode.STANDARD,
+        )
+
+        worker = _victor(provider="ollama", model="local:latest", reasoning_effort=None)
+        result = asyncio.run(engine.execute(_request(tmp_path, worker=worker)))
+        assert result.record.status is ExecutionStatus.INTERRUPTED
+        assert result.interruption_reason == "local_admission"
+        assert not result.events
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path) == before
+
     def test_nested_commit_with_stripped_env_still_gets_worker_identity(self, tmp_path: Path) -> None:
         _init_git_workspace(tmp_path)
         script = _write_fake_ralph(tmp_path)
@@ -2399,25 +2486,3 @@ class TestRalph212Contract:
         assert all(event.iteration is None for event in result.events if event.topic in {"work.completed", "work.failed"})
         if stop_cause is not None:
             assert classify_stop(result) is stop_cause
-
-
-class TestOpenCodeBackendMapping:
-    def test_opencode_uses_solo_bridge_and_keeps_business_verdict_with_ralph(self, tmp_path: Path) -> None:
-        captured = {}
-
-        def _on_call(args, cwd, timeout):
-            config_path = Path(args[args.index("-c") + 1])
-            captured["config"] = config_path.read_text()
-            captured["prompt"] = Path(args[args.index("-P") + 1]).read_text()
-
-        runner = _make_fake_runner(events_lines=[_event_line("work.completed")], on_call=_on_call)
-        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner, clock=lambda: UTC_NOW)
-        result = asyncio.run(engine.execute(_request(tmp_path, worker=_opencode())))
-
-        assert result.record.provider == "nvidia"
-        assert result.record.backend == "opencode"
-        assert result.record.status.value == "succeeded"
-        assert 'backend: "custom"' in captured["config"]
-        assert "opencode_nvidia_ralph_bridge.py" in captured["config"]
-        assert '"--model", "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"' in captured["config"]
-        assert captured["prompt"] == "Do the thing."

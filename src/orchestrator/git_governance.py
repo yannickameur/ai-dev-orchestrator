@@ -250,6 +250,9 @@ class LocalGitWorkspace:
             return None
         return result.stdout.strip() or None
 
+    def parent_sha(self, ref: str) -> str | None:
+        return self.try_rev_parse(f"{ref}^")
+
     def changed_files(self, from_ref: str, to_ref: str) -> tuple[str, ...]:
         """Read-only ``git diff --name-only`` between two refs — used to
         independently verify *what* actually changed across an unexpected
@@ -257,6 +260,17 @@ class LocalGitWorkspace:
         self._require_repository()
         result = self._run(["diff", "--name-only", from_ref, to_ref])
         return tuple(line for line in result.stdout.splitlines() if line)
+
+    def restore_marker_commit(self, marker_sha: str, candidate_sha: str, *, work_item_id: str) -> str:
+        """Revert a verified marker-only commit, retaining both commits in history."""
+        self._require_repository()
+        if self.head_sha() != marker_sha or self.changed_files(candidate_sha, marker_sha) != ("ROADMAP.md",):
+            raise GitGovernanceError("human-review marker is no longer the branch tip")
+        self._run(["revert", "--no-edit", marker_sha])
+        restored = self.head_sha()
+        if self.changed_files(candidate_sha, restored):
+            raise GitGovernanceError("marker revert did not restore the candidate tree")
+        return restored
 
     def branch_exists(self, name: str) -> bool:
         self._require_repository()
@@ -290,6 +304,27 @@ class LocalGitWorkspace:
     def switch(self, name: str) -> None:
         self._require_repository()
         self._run(["switch", name])
+
+    def preserve_and_restore(self, branch: str, *, refused_sha: str, approved_sha: str, ref: str) -> None:
+        """Preserve a stranded tip before restoring its branch to approved evidence."""
+        self._require_repository()
+        status = self.working_tree_status()
+        if status.tracked_dirty or status.untracked:
+            raise DirtyWorkingTreeError((*status.tracked_dirty, *status.untracked))
+        branch_sha = self.head_sha(branch)
+        if branch_sha not in (refused_sha, approved_sha) or not self.is_ancestor(approved_sha, refused_sha):
+            raise GitGovernanceError("branch head or recovery lineage changed; refusing audited recovery")
+        existing = self.try_rev_parse(ref)
+        if existing not in (None, refused_sha):
+            raise GitGovernanceError(f"recovery ref already points elsewhere: {ref}")
+        if existing is None:
+            self._run(["update-ref", ref, refused_sha, "0" * 40])
+        if branch_sha == refused_sha:
+            self._run(["switch", "--detach", refused_sha])
+            self._run(["update-ref", f"refs/heads/{branch}", approved_sha, refused_sha])
+            self.switch(branch)
+        elif self.current_branch() != branch:
+            self.switch(branch)
 
     def discard_tracked_changes(self, paths: Sequence[str]) -> None:
         """``git checkout -- <paths>`` — reverts specific TRACKED, modified
@@ -1018,9 +1053,13 @@ class GitGovernanceService:
         if from_sha == to_sha:
             return True
         if not noise_path_prefixes:
-            return False
+            return (
+                ws.try_rev_parse(from_sha) is not None
+                and ws.try_rev_parse(to_sha) is not None
+                and not ws.changed_files(from_sha, to_sha)
+            )
         changed = ws.changed_files(from_sha, to_sha)
-        return bool(changed) and all(f.startswith(noise_path_prefixes) for f in changed)
+        return all(f.startswith(noise_path_prefixes) for f in changed)
 
     @property
     def policy(self) -> GitGovernancePolicy:

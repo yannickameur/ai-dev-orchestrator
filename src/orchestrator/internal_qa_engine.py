@@ -542,6 +542,12 @@ class InternalQAEngine:
         ]
 
         classifications = list(dict.fromkeys(classify_validation_status(r.status) for r in failed_results))
+        missing_executable = lambda r: r.exit_code == 127 and any(
+                marker in (r.stderr + " " + r.stdout).lower()
+                for marker in ("not found", "no such file", "executable not found", "command not found")
+            )
+        if failed_results and all(missing_executable(r) for r in failed_results):
+            classifications = [FailureClassification.ENVIRONMENT_FAILURE]
         if flaky_ids:
             classifications.append(FailureClassification.FLAKY_TEST)
         classifications = tuple(dict.fromkeys(classifications))

@@ -316,6 +316,42 @@ This preserves the application's virtual environment and works even when
 installed Python files have no execute permission. The bridge then invokes
 the provider CLI with the model and permission arguments described below.
 
+OpenCode NVIDIA uses that same solo bridge. The packaged `nvidia_opencode`
+worker is disabled by default; enable it in the worker registry to opt in.
+Its provider is `nvidia`, its execution backend is `opencode`, and its
+profile model is configurable. The default profile uses the model named in
+the validated command below. Set `NVIDIA_API_KEY` in the environment that
+starts AIDO; the engine passes it only to this worker's OpenCode process and
+never stores or prints its value. OpenCode exposes no quota or pricing
+observation through this integration, so both remain unknown. Configure
+`cost_rank` only as an explicit relative preference; the engine does not
+infer free access or quota from a model name. The existing selector still
+applies capability, governance, availability, and quality requirements.
+
+```yaml
+- worker_id: nvidia_opencode
+  enabled: true
+  provider: nvidia
+  backend: opencode
+  capabilities: [development]
+  profiles:
+    standard:
+      quality_tier: STANDARD
+      model: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
+      cost_rank: 20
+```
+
+The OpenCode invocation is `opencode run --format json --model MODEL PROMPT`.
+With an explicit UNRESTRICTED execution permission mode the bridge adds the
+native `--auto` flag (OpenCode 1.19.6: auto-approves permissions that are not
+explicitly denied, so native deny rules still apply). STANDARD is refused
+before launch, and an unconfigured (legacy) mode never adds the flag.
+Only assistant text events leave the bridge; diagnostics and tool output are
+suppressed, and the configured API key is redacted before text is forwarded.
+No live inference is part of installation or provider probing. This engine
+repository has no frontend registry or views, so no UI change is required;
+the operator enables the worker through the existing YAML registry.
+
 The generic mode is translated into real CLI arguments exclusively at the
 execution/backend boundary (`orchestrator.ralph_execution_engine`) —
 `MVPManager`/`WorkerSelector` know nothing about any of this. Verified
@@ -358,7 +394,8 @@ concern, exactly like `config/workers.yaml`. Loading rejects a handful of
 obviously-wrong key names (`api_key`, `token`, `secret`, `password`,
 `credential`, ...) anywhere in the file as a cheap guard-rail.
 
-All four active providers (Claude Code, Codex, Vibe, Gravity) are
-authenticated entirely outside this project: no secret is ever handled
-here. (The API-key-based DeepSeek/Kimi providers were removed in P20, see
+Claude Code, Codex, Vibe, and Gravity are authenticated entirely outside
+this project. The NVIDIA/OpenCode bridge receives `NVIDIA_API_KEY` only as
+a subprocess environment variable, never stores or prints it. (The
+API-key-based DeepSeek/Kimi providers were removed in P20, see
 `ROADMAP.md`.)

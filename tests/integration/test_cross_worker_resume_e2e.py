@@ -403,7 +403,6 @@ def _run_phase_two(facts: PhaseOneFacts) -> PhaseTwoResult:
         _git_commit_all(cwd, "Worker B: fix add() to actually add")
 
     runner = _ScriptedFileMutatingRunner([
-        {"topic": "execution.profile_recommended", "payload": _STANDARD_TIER_PAYLOAD},
         {"topic": "work.completed", "payload": "done", "mutate": _mutate_fix},
         # WorkItem Flow's own DEV B corrective review (Worker C) —
         # the fix Worker B already committed is genuinely fine, so DEV B
@@ -434,10 +433,9 @@ def _run_phase_two(facts: PhaseOneFacts) -> PhaseTwoResult:
     result = asyncio.run(manager.run_next_work_item(MVP_ID))
     assert result is not None
 
-    # The second scripted RalphExecutionEngine call in this phase is
-    # Worker B's (resumed) development attempt (the first is the
-    # estimator's, the third is DEV B/Worker C's corrective review).
-    dev_b_instructions = runner.calls[1][3]
+    # Resume runs development and corrective review, with no estimator execution.
+    assert len(runner.calls) == 2
+    dev_b_instructions = runner.calls[0][3]
 
     decisions = decision_store.list_for_work_item(WORK_ITEM_ID)
     decision_b = next(d for d in decisions if d.decision_id != facts.decision_id_a)
@@ -499,10 +497,8 @@ class TestCrossWorkerColdResumeE2E:
         # --- handoff durable, readable after restart ---------------------
         assert len(result.handoff_ids) >= 1  # at least the recovery handoff
 
-        # --- a fresh recommendation was produced on resume (the recovery
-        # handoff is a new fact the fingerprint didn't have in Phase 1) —
-        # never a cache hit silently reusing Worker A's own recommendation.
-        assert result.recommendation_b_id != facts.recommendation_id_a
+        # --- the resumed decision records local provenance ---
+        assert result.recommendation_b_id == "local:decision-b"
 
         # --- Worker B's prompt is grounded in the persisted handoff, never
         # in anything Worker A "remembers" ----------------------------------
