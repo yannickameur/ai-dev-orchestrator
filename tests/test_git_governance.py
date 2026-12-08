@@ -151,22 +151,6 @@ class TestLocalGitWorkspace:
         after = ws.head_sha()
         assert before != after
 
-    def test_preserves_refused_tip_then_restores_approved_sha_idempotently(self, tmp_path: Path) -> None:
-        repo = _init_repo(tmp_path)
-        ws = LocalGitWorkspace(repo)
-        approved = ws.head_sha()
-        ws.create_branch("work/wi-recovery", from_ref=approved)
-        ws.switch("work/wi-recovery")
-        refused = _commit_file(repo, "partial.txt", "partial\n", "partial DEV B")
-        recovery_ref = "refs/aido/recovery/wi/recovered"
-
-        ws.preserve_and_restore("work/wi-recovery", refused_sha=refused, approved_sha=approved, ref=recovery_ref)
-        assert ws.head_sha("work/wi-recovery") == approved
-        assert ws.head_sha(recovery_ref) == refused
-        assert ws.is_ancestor(approved, recovery_ref)
-        ws.preserve_and_restore("work/wi-recovery", refused_sha=refused, approved_sha=approved, ref=recovery_ref)
-        assert ws.head_sha("work/wi-recovery") == approved
-
     def test_missing_branch_detected(self, tmp_path: Path) -> None:
         repo = _init_repo(tmp_path)
         ws = LocalGitWorkspace(repo)

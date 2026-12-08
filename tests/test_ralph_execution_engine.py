@@ -23,7 +23,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -36,7 +36,6 @@ from orchestrator.ralph_execution_engine import (
     RalphEventParseError,
     RalphExecutionEngine,
     RalphLaunchError,
-    RalphTimeoutError,
     ReservedEventTopicError,
     UnsupportedBackendError,
     UnsupportedPermissionModeError,
@@ -49,7 +48,6 @@ from orchestrator.ralph_execution_engine import (
     _codex_permission_args,
     _default_subprocess_runner,
     _worker_git_identity_env,
-    _worker_subprocess_env,
     parse_ralph_events,
     scoped_worker_git_identity,
 )
@@ -64,6 +62,16 @@ def _alice(**overrides) -> Worker:
     fields = dict(
         worker_id="claude_dev_01", display_name="Alice", provider="anthropic",
         backend="claude_code", model="sonnet", capabilities=frozenset({"developer"}),
+    )
+    fields.update(overrides)
+    return Worker.with_single_profile(**fields)
+
+
+def _opencode(**overrides) -> Worker:
+    fields = dict(
+        worker_id="nvidia_dev", display_name="NVIDIA", provider="nvidia",
+        backend="opencode", model="nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+        capabilities=frozenset({"developer"}),
     )
     fields.update(overrides)
     return Worker.with_single_profile(**fields)
@@ -95,39 +103,6 @@ def _gravity(**overrides) -> Worker:
     )
     fields.update(overrides)
     return Worker.with_single_profile(**fields)
-
-
-def _kiro() -> Worker:
-    return Worker.with_single_profile(
-        worker_id="kiro_dev_01", display_name="Kiro", provider="kiro", backend="kiro",
-        model="qwen3-coder-next", capabilities=frozenset({"developer"}),
-    )
-
-
-def _opencode() -> Worker:
-    return Worker.with_single_profile(
-        worker_id="nvidia_dev", display_name="NVIDIA", provider="nvidia", backend="opencode",
-        model="nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", capabilities=frozenset({"development"}),
-    )
-
-
-class _KiroProbe:
-    def __init__(self, models=frozenset({"qwen3-coder-next", "override"})):
-        self.models = models
-
-    async def probe(self):
-        return _kiro_state(self.models)
-
-
-def _kiro_state(models):
-    from orchestrator.providers.contracts import MonthlyCredits, ProviderAvailability, ProviderState, UnavailabilityReason
-    return ProviderState(provider="kiro", observed_at=UTC_NOW,
-                         availability=ProviderAvailability(bool(models), UTC_NOW,
-                             None if models else UnavailabilityReason.UNKNOWN),
-                         installed_models=frozenset(models),
-                         monthly_credits=MonthlyCredits("account", 26, UTC_NOW + timedelta(days=26),
-                             UTC_NOW, UTC_NOW + timedelta(hours=1), 26),
-                         model_credit_bounds=(("qwen3-coder-next", 0.1), ("override", 0.1)))
 
 
 def _request(tmp_path: Path, **overrides) -> ExecutionRequest:
@@ -338,17 +313,6 @@ class TestWorkerSnapshotAndTranslation:
         assert result.record.provider == "ollama"
         assert result.record.model == "qwen3.5:9b"
         assert result.record.status is ExecutionStatus.SUCCEEDED
-
-    def test_ollama_rejects_non_codex_backend_before_launch(self, tmp_path: Path) -> None:
-        async def runner(args, cwd, timeout):
-            pytest.fail("incompatible Ollama worker reached the subprocess runner")
-
-        request = _request(tmp_path, worker=_alice(provider="ollama"))
-        store = _store(tmp_path)
-        engine = RalphExecutionEngine(store, subprocess_runner=runner)
-        with pytest.raises(RalphLaunchError, match="Ollama workers require the Codex backend"):
-            asyncio.run(engine.execute(request))
-        assert store.get(request.execution_id).status is ExecutionStatus.FAILED
 
     def test_openai_codex_route_has_no_ollama_overrides(self, tmp_path: Path) -> None:
         captured = {}
@@ -567,51 +531,6 @@ class TestWorkerSnapshotAndTranslation:
         asyncio.run(engine.execute(_request(tmp_path)))
 
         assert captured["cwd"] == tmp_path
-
-
-class TestOpenCodeBackendMapping:
-    def test_opencode_uses_solo_bridge_and_keeps_business_verdict_with_ralph(self, tmp_path: Path) -> None:
-        captured = {}
-
-        def _on_call(args, cwd, timeout):
-            config_path = Path(args[args.index("-c") + 1])
-            captured["config"] = config_path.read_text()
-            captured["prompt"] = Path(args[args.index("-P") + 1]).read_text()
-
-        runner = _make_fake_runner(events_lines=[_event_line("work.completed")], on_call=_on_call)
-        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner, clock=lambda: UTC_NOW)
-        result = asyncio.run(engine.execute(_request(tmp_path, worker=_opencode())))
-
-        assert result.record.provider == "nvidia"
-        assert result.record.backend == "opencode"
-        assert result.record.status.value == "succeeded"
-        assert 'backend: "custom"' in captured["config"]
-        assert "opencode_nvidia_ralph_bridge.py" in captured["config"]
-        assert '"--model", "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"' in captured["config"]
-        assert captured["prompt"] == "Do the thing."
-
-
-class TestOpenCodePermissionMode:
-    def _config(self, tmp_path: Path, mode) -> str:
-        captured = {}
-
-        def _on_call(args, cwd, timeout):
-            captured["config"] = Path(args[args.index("-c") + 1]).read_text()
-
-        runner = _make_fake_runner(events_lines=[_event_line("work.completed")], on_call=_on_call)
-        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner, clock=lambda: UTC_NOW, permission_mode=mode)
-        asyncio.run(engine.execute(_request(tmp_path, worker=_opencode())))
-        return captured["config"]
-
-    def test_unrestricted_is_forwarded_to_bridge(self, tmp_path: Path) -> None:
-        assert '"--permission-mode", "unrestricted"' in self._config(tmp_path, ExecutionPermissionMode.UNRESTRICTED)
-
-    def test_legacy_none_has_no_permission_arg(self, tmp_path: Path) -> None:
-        assert "--permission-mode" not in self._config(tmp_path, None)
-
-    def test_standard_is_refused(self, tmp_path: Path) -> None:
-        with pytest.raises(UnsupportedPermissionModeError):
-            self._config(tmp_path, ExecutionPermissionMode.STANDARD)
 
 
 class TestVibeBackendMapping:
@@ -1106,24 +1025,6 @@ class TestWorkerGitIdentity:
         env = _worker_git_identity_env(_victor())
         assert env["GIT_AUTHOR_NAME"] == "Victor"
         assert env["GIT_COMMITTER_NAME"] == "Victor"
-
-    def test_local_codex_home_override_is_scoped(self, monkeypatch, tmp_path) -> None:
-        local = _victor(provider="ollama", reasoning_effort=None)
-        monkeypatch.delenv("AIDO_OLLAMA_CODEX_HOME", raising=False)
-        assert _worker_subprocess_env(local) == _worker_git_identity_env(local)
-
-        monkeypatch.setenv("AIDO_OLLAMA_CODEX_HOME", str(tmp_path))
-        assert _worker_subprocess_env(local) == {
-            **_worker_git_identity_env(local), "CODEX_HOME": str(tmp_path),
-        }
-        assert _worker_subprocess_env(_victor()) == _worker_git_identity_env(_victor())
-        assert _worker_subprocess_env(_alice()) == _worker_git_identity_env(_alice())
-
-    def test_local_codex_home_must_be_absolute(self, monkeypatch) -> None:
-        monkeypatch.setenv("AIDO_OLLAMA_CODEX_HOME", ".codex")
-        with pytest.raises(RalphLaunchError, match="must be an absolute path"):
-            _worker_subprocess_env(_victor(provider="ollama"))
-        assert _worker_subprocess_env(_victor()) == _worker_git_identity_env(_victor())
 
     def test_email_is_deterministic_and_technical(self) -> None:
         env = _worker_git_identity_env(_alice())
@@ -2052,21 +1953,6 @@ class TestWorkerCommitIdentityEndToEnd:
     network, fully offline, proving both the regression (section 4) and
     the fix through the actual code path new production runs use."""
 
-    def test_direct_local_launch_without_selection_never_spawns(self, tmp_path: Path) -> None:
-        _init_git_workspace(tmp_path)
-        script = _write_fake_ralph(tmp_path)
-        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path)
-        engine = RalphExecutionEngine(
-            _store(tmp_path), ralph_binary=str(script), permission_mode=ExecutionPermissionMode.STANDARD,
-        )
-
-        worker = _victor(provider="ollama", model="local:latest", reasoning_effort=None)
-        result = asyncio.run(engine.execute(_request(tmp_path, worker=worker)))
-        assert result.record.status is ExecutionStatus.INTERRUPTED
-        assert result.interruption_reason == "local_admission"
-        assert not result.events
-        assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path) == before
-
     def test_nested_commit_with_stripped_env_still_gets_worker_identity(self, tmp_path: Path) -> None:
         _init_git_workspace(tmp_path)
         script = _write_fake_ralph(tmp_path)
@@ -2513,187 +2399,25 @@ class TestRalph212Contract:
         assert all(event.iteration is None for event in result.events if event.topic in {"work.completed", "work.failed"})
         if stop_cause is not None:
             assert classify_stop(result) is stop_cause
-def _kiro_evidence(args, cwd, timeout, *, records=None):
-    import time
-    config = yaml.safe_load(Path(args[args.index("-c") + 1]).read_text())
-    bridge_args = config["cli"]["args"]
-    path = Path(bridge_args[bridge_args.index("--result-file") + 1])
-    execution_id = bridge_args[bridge_args.index("--execution-id") + 1]
-    if records is None:
-        records = [{}]
-    path.write_text("".join(json.dumps({
-        "execution_id": execution_id, "model": "qwen3-coder-next", "successful": True,
-        "error": None, "usage": None, "time": time.time(), **record,
-    }) + "\n" for record in records))
 
 
-@pytest.mark.parametrize("evidence,stdout,exit_code,expected", [
-    (True, b"Ralph completed without backend stdout\n", 0, ExecutionStatus.SUCCEEDED),
-    (False, b"kiro.acp: success\n", 0, ExecutionStatus.FAILED),
-    (True, b"kiro.acp: success\n", 1, ExecutionStatus.FAILED),
-])
-def test_kiro_requires_acp_and_business_event(tmp_path: Path, evidence: bool, stdout: bytes,
-                                               exit_code: int, expected: ExecutionStatus) -> None:
-    runner = _make_fake_runner(events_lines=[_event_line("work.completed")],
-                               stdout=stdout, exit_code=exit_code,
-                               on_call=_kiro_evidence if evidence else None)
-    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                                  kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW)
-    result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
-    assert result.record.status is expected
-    assert result.stdout == ("kiro.acp: success\n" if expected is ExecutionStatus.SUCCEEDED else "")
+class TestOpenCodeBackendMapping:
+    def test_opencode_uses_solo_bridge_and_keeps_business_verdict_with_ralph(self, tmp_path: Path) -> None:
+        captured = {}
 
+        def _on_call(args, cwd, timeout):
+            config_path = Path(args[args.index("-c") + 1])
+            captured["config"] = config_path.read_text()
+            captured["prompt"] = Path(args[args.index("-P") + 1]).read_text()
 
-@pytest.mark.parametrize("record", [
-    {"execution_id": "other"}, {"model": "other"}, {"successful": False, "error": "runError"},
-    {"successful": True, "error": "runError"}, {"usage": -1},
-    {"usage": 10**1000}, {"time": 0}, {"time": 10**1000},
-])
-def test_kiro_rejects_bad_private_evidence(tmp_path: Path, record: dict) -> None:
-    runner = _make_fake_runner(events_lines=[_event_line("work.completed")],
-                               on_call=lambda *args: _kiro_evidence(*args, records=[record]))
-    result = asyncio.run(RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                         kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW).execute(
-                             _request(tmp_path, worker=_kiro())))
-    assert result.record.status is ExecutionStatus.FAILED
+        runner = _make_fake_runner(events_lines=[_event_line("work.completed")], on_call=_on_call)
+        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner, clock=lambda: UTC_NOW)
+        result = asyncio.run(engine.execute(_request(tmp_path, worker=_opencode())))
 
-
-def test_kiro_later_iteration_failure_cannot_inherit_success(tmp_path: Path) -> None:
-    runner = _make_fake_runner(events_lines=[_event_line("work.completed"),
-        _event_line("loop.terminate", iteration=2, payload="completion_promise")],
-        on_call=lambda *args: _kiro_evidence(*args, records=[{},
-            {"successful": False, "error": "runError"}]))
-    result = asyncio.run(RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                         kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW).execute(
-                             _request(tmp_path, worker=_kiro())))
-    assert result.record.status is ExecutionStatus.FAILED
-
-
-def test_kiro_realistic_five_iteration_stream_without_backend_stdout(tmp_path: Path) -> None:
-    runner = _make_fake_runner(events_from_fixture="ralph_212_final_iteration.jsonl",
-        stdout=b"Ralph loop terminated: completed\n",
-        on_call=lambda *args: _kiro_evidence(*args, records=[{}, {}, {}, {}, {}]))
-    result = asyncio.run(RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                         kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW).execute(
-                             _request(tmp_path, worker=_kiro())))
-    assert result.record.status is ExecutionStatus.SUCCEEDED
-
-
-def test_kiro_runtime_config_gates_trust_and_uses_selected_model(tmp_path: Path) -> None:
-    seen = []
-
-    def inspect(args, cwd, timeout):
-        config = yaml.safe_load(Path(args[args.index("-c") + 1]).read_text())
-        seen.append(config["cli"]["args"])
-
-    for index, (mode, trust) in enumerate(((ExecutionPermissionMode.STANDARD, True),
-                                           (ExecutionPermissionMode.UNRESTRICTED, True))):
-        runner = _make_fake_runner(events_lines=[_event_line("work.completed")],
-                                   on_call=inspect)
-        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                                      permission_mode=mode, kiro_cli="/opt/kiro-cli",
-                                      kiro_trust_all_tools=trust, kiro_adapter=_KiroProbe(),
-                                      clock=lambda: UTC_NOW)
-        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro(), model="override",
-                                            execution_id=f"exec-{index}")))
-    assert "--trust-all-tools" in seen[1] and "--trust-all-tools" not in seen[0]
-    assert all("/opt/kiro-cli" in args and "override" in args for args in seen)
-
-
-def test_kiro_timeout_and_cancellation_remain_interrupted(tmp_path: Path) -> None:
-    timeout_runner = _make_fake_runner(raise_exc=RalphTimeoutError("timeout"))
-    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=timeout_runner,
-                                  kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW)
-    result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
-    assert result.record.status is ExecutionStatus.INTERRUPTED
-    assert result.interruption_reason == "timeout"
-
-    async def cancel_runner(args, cwd, timeout):
-        raise asyncio.CancelledError
-
-    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=cancel_runner,
-                                  kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW)
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro(), execution_id="exec-002")))
-
-
-def test_kiro_real_launch_requires_fresh_eligibility_and_exact_model(tmp_path: Path, monkeypatch) -> None:
-    from orchestrator.providers.contracts import ProviderAvailability, ProviderState, UnavailabilityReason
-    from orchestrator.ralph_execution_engine import RalphLaunchError
-
-    class Probe:
-        def __init__(self, models):
-            self.models = models
-
-        async def probe(self):
-            return _kiro_state(self.models)
-
-    probe = Probe({"qwen3-coder-next"})
-    engine = RalphExecutionEngine(_store(tmp_path), kiro_adapter=probe, clock=lambda: UTC_NOW)
-    seen = []
-
-    async def execute(request):
-        seen.append(request.model)
-        return "launched"
-
-    monkeypatch.setattr(engine, "_execute", execute)
-    assert asyncio.run(engine.execute(_request(tmp_path, worker=_kiro()))) == "launched"
-    with pytest.raises(RalphLaunchError):
-        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro(), model="retired")))
-    probe.models = set()
-    with pytest.raises(RalphLaunchError):
-        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
-    assert seen == ["qwen3-coder-next"]
-
-
-def test_kiro_credit_exhaustion_is_not_recoverable(tmp_path: Path) -> None:
-    from orchestrator.stop_cause import StopCause, classify_stop
-
-    runner = _make_fake_runner(stdout=b"", stderr=b"kiro.acp: credits_exhausted\n")
-    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                                  kiro_adapter=_KiroProbe(), clock=lambda: UTC_NOW)
-    result = asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
-    assert classify_stop(result) is StopCause.KIRO_CREDITS_EXHAUSTED
-    assert not classify_stop(result).recoverable
-
-
-def test_kiro_injected_runner_cannot_bypass_launch_gate(tmp_path: Path) -> None:
-    async def runner(*_):
-        raise AssertionError("Kiro must not launch")
-
-    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                                  clock=lambda: UTC_NOW)
-    with pytest.raises(RalphLaunchError, match="safety probe is missing"):
-        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
-
-    engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner,
-                                  kiro_adapter=_KiroProbe(models=()), clock=lambda: UTC_NOW)
-    with pytest.raises(RalphLaunchError, match="eligibility"):
-        asyncio.run(engine.execute(_request(tmp_path, worker=_kiro())))
-
-
-def test_kiro_launches_are_serialized(tmp_path: Path, monkeypatch) -> None:
-    from orchestrator.providers.contracts import ProviderAvailability, ProviderState
-
-    class Probe:
-        async def probe(self):
-            return _kiro_state({"qwen3-coder-next"})
-
-    engine = RalphExecutionEngine(_store(tmp_path), kiro_adapter=Probe(), clock=lambda: UTC_NOW)
-    active = peak = 0
-
-    async def execute(_request):
-        nonlocal active, peak
-        active += 1
-        peak = max(peak, active)
-        await asyncio.sleep(0)
-        active -= 1
-
-    monkeypatch.setattr(engine, "_execute", execute)
-
-    async def run():
-        await asyncio.gather(engine.execute(_request(tmp_path, worker=_kiro())),
-                             engine.execute(_request(tmp_path, worker=_kiro(), execution_id="exec-002")))
-
-    asyncio.run(run())
-    assert peak == 1
+        assert result.record.provider == "nvidia"
+        assert result.record.backend == "opencode"
+        assert result.record.status.value == "succeeded"
+        assert 'backend: "custom"' in captured["config"]
+        assert "opencode_nvidia_ralph_bridge.py" in captured["config"]
+        assert '"--model", "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"' in captured["config"]
+        assert captured["prompt"] == "Do the thing."

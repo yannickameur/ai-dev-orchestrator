@@ -147,59 +147,6 @@ lock. See `tests/test_git_governance.py::TestMergeHeadDriftHardening`.
 
 ## Restart recovery
 
-For a stranded DEV B identity failure after successful DEV A, callers may
-use `OrchestratorEngine.recover_failed_dev_b(work_item_id, confirmed=True,
-reason=..., approved_dev_a_sha=...)`. It accepts a terminal FAILED item, or the
-audited crash window where the item is still RUNNING, DEV B is durably FAILED,
-the governed SHA still equals DEV A, and the work branch is at DEV B's recorded
-refused SHA. Earlier interrupted DEV B records may remain between A and the
-failed attempt. It refuses any active execution, unproven lineage, dirty or
-diverged repositories. It preserves the refused commit under
-`refs/aido/recovery/<work-item-hash>/<execution-id>`, restores the exact
-approved DEV A SHA, and serializes calls with a per-item state-directory lock.
-The failed DEV B record remains FAILED; the ordinary recovery path runs only a
-new independent DEV B and then QA. The failed verdict is never review evidence.
-
-Run the public API from a separate Python 3.14 environment containing engine
-0.2.7. This keeps AIDO Code's engine pin at 0.2.6. Both supported construction
-paths below use the same `aido.yaml` and worker registry, so they produce the
-same typed plan:
-
-```python
-# Legacy, file-backed ProjectConfig path
-from orchestrator.engine import OrchestratorEngine
-
-engine = OrchestratorEngine.open("/path/to/project/aido.yaml")
-snapshot = engine.recover_failed_dev_b(
-    "wi-42", confirmed=True, reason="audited DEV B identity mismatch",
-    approved_dev_a_sha=dev_a_sha,
-)
-result = engine.run() if snapshot.status == "recovery_required" else None
-```
-
-```python
-# Typed library bridge; loads the same plan and registry explicitly
-from orchestrator.engine import OrchestratorEngine
-from orchestrator.project_config import ProjectConfig
-from orchestrator.worker_registry import WorkerRegistry
-
-config = ProjectConfig.load("/path/to/project/aido.yaml")
-registry = WorkerRegistry.load(config.workers_registry_path)
-engine = OrchestratorEngine(config, worker_registry=registry)
-snapshot = engine.recover_failed_dev_b(
-    "wi-42", confirmed=True, reason="audited DEV B identity mismatch",
-    approved_dev_a_sha=dev_a_sha,
-)
-result = engine.run() if snapshot.status == "recovery_required" else None
-```
-
-```python
-snapshot = engine.recover_failed_dev_b(
-    "wi-42", confirmed=True, reason="audited failed DEV B identity",
-    approved_dev_a_sha=dev_a_sha,  # exact full SHA from the DEV A audit
-)
-```
-
 `GitGovernanceService.reconcile(...)` reconstructs state from
 `GitWorkItemStore` **plus the real repository** — never from "whichever
 branch happens to be checked out right now" (that is explicitly not

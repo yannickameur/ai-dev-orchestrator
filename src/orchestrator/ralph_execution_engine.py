@@ -78,13 +78,11 @@ import contextlib
 import inspect
 import json
 import logging
-import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -94,11 +92,8 @@ from typing import Awaitable, Callable, Iterator, Mapping, Sequence
 from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
-from orchestrator.local_inference import LocalAdmissionError, LocalCleanupError, LocalInferenceSupervisor
 from orchestrator.posix_subprocess import HeartbeatObserver, OutputObserver, SubprocessInactivityError, run_in_new_process_group
-from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.qa_protection import hash_file
-from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND
 from orchestrator.worker_selector import Worker
 
 Clock = Callable[[], datetime]
@@ -130,7 +125,6 @@ _RALPH_BACKEND_TYPE: dict[str, str] = {
     "claude_code": "claude",
     "vibe": "custom",
     "gravity": "custom",
-    "kiro": "custom",
     "opencode": "custom",
 }
 
@@ -141,11 +135,10 @@ _RALPH_BACKEND_TYPE: dict[str, str] = {
 # invocation — never a second execution engine, never business-event
 # logic of its own (Ralph's existing `.ralph/events-*.jsonl` reading is
 # unchanged and unaware of this distinction).
-_SOLO_MODE_BACKENDS: frozenset[str] = frozenset({"vibe", "gravity", "kiro", "opencode"})
+_SOLO_MODE_BACKENDS: frozenset[str] = frozenset({"vibe", "gravity", "opencode"})
 _BACKEND_COMMANDS: dict[str, Path] = {
     "vibe": Path(__file__).resolve().parent / "vibe_ralph_bridge.py",
     "gravity": Path(__file__).resolve().parent / "gravity_ralph_bridge.py",
-    "kiro": Path(__file__).resolve().parent / "kiro_ralph_bridge.py",
     "opencode": Path(__file__).resolve().parent / "opencode_nvidia_ralph_bridge.py",
 }
 
@@ -385,25 +378,18 @@ def _build_backend_args(
             # `_SOLO_MODE_BACKENDS`).
             args += ["--permission-mode", permission_mode.value]
         return args
-    if backend == "kiro":
-        if reasoning_effort:
-            raise UnsupportedProfileOptionError(backend, "reasoning_effort", reasoning_effort)
-        args = ["--model", model]
-        if permission_mode is not None:
-            args += ["--permission-mode", permission_mode.value]
-        return args
     if backend == "opencode":
+        # OpenCode/NVIDIA runs through the solo "custom" mechanism as the
+        # opencode_nvidia_ralph_bridge.py bridge script (see
+        # _SOLO_MODE_BACKENDS / _BACKEND_COMMANDS). The bridge receives
+        # --model and forwards it to `opencode run --model`; reasoning
+        # effort and permission mode are honored inside the bridge/OpenCode
+        # rather than as Ralph-transmitted flags.
         if reasoning_effort:
             raise UnsupportedProfileOptionError(backend, "reasoning_effort", reasoning_effort)
-        if permission_mode is ExecutionPermissionMode.STANDARD or (
-            permission_mode is not None and permission_mode is not ExecutionPermissionMode.UNRESTRICTED
-        ):
+        if permission_mode is not None:
             raise UnsupportedPermissionModeError(backend, permission_mode)
-        args = ["--model", model]
-        if permission_mode is ExecutionPermissionMode.UNRESTRICTED:
-            # Bridge maps this to OpenCode's native `run --auto`.
-            args += ["--permission-mode", permission_mode.value]
-        return args
+        return ["--model", model]
     raise UnsupportedBackendError(backend)
 
 
@@ -428,7 +414,6 @@ class ExecutionRequest:
     model: str
     reasoning_effort: str | None = None
     initial_event_payload: str | None = None
-    local_responsibility: str | None = None
     #: Optional per-execution progressive output observer ``(stream, text)``
     #: (P21-02); combined with the engine-wide one, always failure-isolated.
     output_observer: OutputObserver | None = field(default=None, compare=False, repr=False)
@@ -537,6 +522,9 @@ class ExecutionResult:
     #: run) or ``conflicting_terminal_events``; ``None`` when attributable.
     event_anomaly: str | None = None
     interruption_reason: str | None = None
+    #: P21-03 — cleanup of unverified local processes could not be confirmed
+    #: (e.g. orphaned inference units). Observational only, never a failure
+    #: reason by itself.
     cleanup_unverified: bool = False
 
 
@@ -847,12 +835,9 @@ def _render_hats_config(
 
 def _write_runtime_config(
     runtime_dir: Path, request: ExecutionRequest, permission_mode: ExecutionPermissionMode | None,
-    *, kiro_cli: str = "kiro-cli", kiro_trust_all_tools: bool = False,
 ) -> tuple[Path, Path | None, Path]:
     backend = request.worker.backend
-    if request.worker.provider == "ollama" and backend != OLLAMA_BACKEND:
-        raise RalphLaunchError("Ollama workers require the Codex backend")
-    if (request.worker.provider == "nvidia") != (backend == "opencode"):
+    if (getattr(request.worker, "provider", None) == "nvidia") != (backend == "opencode"):
         raise RalphLaunchError("NVIDIA workers require the OpenCode backend, and OpenCode requires NVIDIA")
     backend_type = _ralph_backend_type(backend)
     backend_args = _build_backend_args(
@@ -864,12 +849,6 @@ def _write_runtime_config(
         # Installed wheels need not preserve script execute bits. Use the
         # embedding application's Python, preserving its virtual environment.
         backend_args = [str(_BACKEND_COMMANDS[backend]), *backend_args]
-        if backend == "kiro":
-            backend_args = [backend_args[0], "--cli", kiro_cli, *backend_args[1:]]
-            backend_args[1:1] = ["--result-file", str(runtime_dir / "kiro-acp.jsonl"),
-                                  "--execution-id", request.execution_id]
-            if kiro_trust_all_tools and permission_mode is ExecutionPermissionMode.UNRESTRICTED:
-                backend_args.insert(1, "--trust-all-tools")
 
     prompt_path = runtime_dir / "PROMPT.md"
     prompt_path.write_text(request.instructions)
@@ -950,22 +929,6 @@ def _worker_git_identity_env(worker: Worker) -> dict[str, str]:
         "GIT_COMMITTER_NAME": worker.display_name,
         "GIT_COMMITTER_EMAIL": f"{worker.worker_id}@{_WORKER_GIT_EMAIL_DOMAIN}",
     }
-
-
-def _worker_subprocess_env(worker: Worker) -> dict[str, str]:
-    env = _worker_git_identity_env(worker)
-    local_home = os.environ.get("AIDO_OLLAMA_CODEX_HOME")
-    if local_home and worker.provider == "ollama" and worker.backend == "codex":
-        if not Path(local_home).is_absolute():
-            raise RalphLaunchError("AIDO_OLLAMA_CODEX_HOME must be an absolute path")
-        env["CODEX_HOME"] = local_home
-    if worker.provider == "nvidia" and worker.backend == "opencode":
-        # OpenCode needs its executable lookup and normal per-user config;
-        # only the credential explicitly required by this route is copied.
-        for name in ("PATH", "HOME", "NVIDIA_API_KEY"):
-            if name in os.environ:
-                env[name] = os.environ[name]
-    return env
 
 
 def _worker_git_identity_name_email(worker: Worker) -> tuple[str, str]:
@@ -1222,41 +1185,8 @@ async def _default_subprocess_runner(
         raise RalphTimeoutError(f"ralph run timed out after {timeout}s")
 
 
-def _valid_kiro_evidence(raw: bytes | None, request: ExecutionRequest,
-                         events: Sequence[RalphEvent], launch_time: float) -> bool:
-    if not raw:
-        return False
-    try:
-        records = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
-        iterations = [event.iteration for event in events
-                      if event.topic == "loop.terminate" and event.iteration is not None]
-        if len(records) != (iterations[-1] if iterations else 1):
-            return False
-        for item in records:
-            if (not isinstance(item, dict) or set(item) != {
-                "execution_id", "model", "successful", "error", "usage", "time"
-            } or item["execution_id"] != request.execution_id or item["model"] != request.model
-                    or type(item["successful"]) is not bool
-                    or (item["error"] is not None and not isinstance(item["error"], str))
-                    or not isinstance(item["time"], (int, float)) or isinstance(item["time"], bool)
-                    or not launch_time <= item["time"] <= time.time() + 1
-                    or not math.isfinite(item["time"])):
-                return False
-            usage = item["usage"]
-            if usage is not None and (not isinstance(usage, (int, float)) or isinstance(usage, bool)
-                                      or not 0 <= usage <= 1000 or not math.isfinite(usage)):
-                return False
-            if item["successful"] == (item["error"] is not None):
-                return False
-        return records[-1]["successful"]
-    except (UnicodeError, ValueError, TypeError, KeyError):
-        return False
-
-
 class RalphExecutionEngine:
     """Runs one already-selected Worker via Ralph and finalizes its audit record."""
-
-    _kiro_lock = asyncio.Lock()
 
     def __init__(
         self,
@@ -1267,10 +1197,6 @@ class RalphExecutionEngine:
         subprocess_runner: SubprocessRunner | None = None,
         permission_mode: ExecutionPermissionMode | None = None,
         output_observer: OutputObserver | None = None,
-        local_supervisor: LocalInferenceSupervisor | None = None,
-        kiro_cli: str = "kiro-cli",
-        kiro_trust_all_tools: bool = False,
-        kiro_adapter: ProviderAdapter | None = None,
     ) -> None:
         # Optional progressive observation (P21-01): `(stream, text)`
         # per output line while the worker runs. Absent = old behavior.
@@ -1280,39 +1206,8 @@ class RalphExecutionEngine:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._run_subprocess = subprocess_runner or _default_subprocess_runner
         self._permission_mode = permission_mode
-        self._local_supervisor = local_supervisor
-        if (not isinstance(kiro_cli, str) or not kiro_cli.strip()
-                or any(ord(char) < 32 for char in kiro_cli)
-                or not isinstance(kiro_trust_all_tools, bool)):
-            raise ValueError("invalid Kiro CLI configuration")
-        self._kiro_cli = kiro_cli
-        self._kiro_trust_all_tools = kiro_trust_all_tools
-        self._kiro_adapter = kiro_adapter
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
-        if request.worker.backend == "kiro":
-            async with self._kiro_lock:
-                if self._kiro_adapter is None:
-                    raise RalphLaunchError("Kiro account safety probe is missing")
-                state = await self._kiro_adapter.probe()
-                if not state.availability.available or request.model not in (state.installed_models or ()):
-                    raise RalphLaunchError("Kiro Free eligibility or selected model could not be confirmed")
-                now = self._clock()
-                pacing = state.monthly_credits.pacing(now) if state.monthly_credits else None
-                bound = dict(state.model_credit_bounds).get(request.model)
-                if pacing is None or bound is None or bound > pacing[2]:
-                    raise RalphLaunchError("Kiro daily credit balance or model credit bound could not be confirmed")
-                credits = state.monthly_credits
-                if not self._execution_store.reserve_kiro_credits(
-                    request.execution_id, credits.account, credits.reset_at, now,
-                    credits.observed_at, credits.remaining, credits.day_start_remaining,
-                    bound, pacing[2],
-                ):
-                    raise RalphLaunchError("Kiro daily credit allowance is reserved")
-                return await self._execute(request)
-        return await self._execute(request)
-
-    async def _execute(self, request: ExecutionRequest) -> ExecutionResult:
         """Runs one Worker via Ralph. ``request.worker``'s Git identity
         (see ``_worker_git_identity_env``) is passed to ``_run_subprocess``
         as an ``env`` mapping scoped to this one subprocess only — never
@@ -1342,8 +1237,6 @@ class RalphExecutionEngine:
             def observer(stream: str, chunk: str) -> None:
                 for each in observers:
                     each(stream, chunk)
-        if request.worker.backend == "kiro":
-            observer = None  # Ralph's stream may include provider text or prompt fragments.
         public_filter: ClaudePublicOutputFilter | None = None
         is_claude = request.worker.backend == "claude_code"
         if observer is not None and is_claude:
@@ -1371,8 +1264,6 @@ class RalphExecutionEngine:
         )
 
         runtime_dir = Path(tempfile.mkdtemp(prefix=f"ralph-exec-{request.execution_id}-"))
-        launch_time = time.time()
-        kiro_evidence: bytes | None = None
         identity_ctx = (
             scoped_worker_git_identity(request.workspace, request.worker)
             if is_real_runner
@@ -1387,34 +1278,11 @@ class RalphExecutionEngine:
                         # process and can honor `env=` — a custom/fake
                         # `subprocess_runner` stays a plain 3-arg runner
                         # unless an output observer is explicitly set.
-                        env = _worker_git_identity_env(request.worker)
-                        if request.worker.provider == "ollama":
-                            admission = request.worker.local_admission
-                            supervisor = self._local_supervisor
-                            if (
-                                supervisor is None or admission is None or admission.supervisor is not supervisor
-                                or admission.profile != request.worker.profile()
-                                or admission.work_item_id != request.task_id
-                                or admission.responsibility != request.local_responsibility
-                                or request.role != "developer"
-                                or request.model != admission.profile.model
-                                or request.reasoning_effort != admission.profile.reasoning_effort
-                                or self._permission_mode is not ExecutionPermissionMode.STANDARD
-                            ):
-                                raise LocalAdmissionError("local execution requires a matching supervised selection")
-                            try:
-                                exit_code, stdout, stderr = await supervisor.run(
-                                    admission, args, request.workspace, request.timeout_seconds, env,
-                                    _default_subprocess_runner, runtime_dir,
-                                    on_output=observer, on_heartbeat=heartbeat,
-                                )
-                            except OSError as exc:
-                                raise LocalAdmissionError("inference supervisor could not start") from exc
-                        else:
-                            exit_code, stdout, stderr = await _default_subprocess_runner(
-                                args, request.workspace, request.timeout_seconds, env=env,
-                                on_output=observer, on_heartbeat=heartbeat,
-                            )
+                        exit_code, stdout, stderr = await _default_subprocess_runner(
+                            args, request.workspace, request.timeout_seconds,
+                            env=_worker_git_identity_env(request.worker),
+                            on_output=observer, on_heartbeat=heartbeat,
+                        )
                     elif (observer is not None and _accepts_on_output(self._run_subprocess)) or (
                         heartbeat is not None and _accepts_kwarg(self._run_subprocess, "on_heartbeat")
                     ):
@@ -1430,20 +1298,6 @@ class RalphExecutionEngine:
                         exit_code, stdout, stderr = await self._run_subprocess(
                             args, request.workspace, request.timeout_seconds
                         )
-                except LocalAdmissionError as exc:
-                    updated = self._execution_store.mark_interrupted(
-                        request.execution_id, ralph_loop_id=None, finished_at=self._clock()
-                    )
-                    return ExecutionResult(
-                        record=updated, interruption_reason="local_admission",
-                        stderr=str(exc), last_output=str(exc), last_output_stream="stderr",
-                    )
-                except LocalCleanupError as exc:
-                    updated = self._execution_store.mark_failed(request.execution_id, finished_at=self._clock())
-                    return ExecutionResult(
-                        record=updated, cleanup_unverified=True, stderr=str(exc),
-                        last_output=str(exc), last_output_stream="stderr",
-                    )
                 except RalphTimeoutError as exc:
                     if public_filter is not None:
                         public_filter.finish()
@@ -1486,13 +1340,6 @@ class RalphExecutionEngine:
                     self._execution_store.mark_failed(request.execution_id, finished_at=self._clock())
                     raise
         finally:
-            evidence_path = runtime_dir / "kiro-acp.jsonl"
-            if request.worker.backend == "kiro":
-                try:
-                    if evidence_path.is_file() and evidence_path.stat().st_size <= 4096:
-                        kiro_evidence = evidence_path.read_bytes()
-                except OSError:
-                    pass
             shutil.rmtree(runtime_dir, ignore_errors=True)
 
         if public_filter is not None:
@@ -1533,10 +1380,6 @@ class RalphExecutionEngine:
             stale=stale_events,
         )
 
-        kiro_acp_ok = request.worker.backend == "kiro" and _valid_kiro_evidence(
-            kiro_evidence, request, events, launch_time)
-        if request.worker.backend == "kiro" and (exit_code != 0 or not kiro_acp_ok):
-            verdict = False
         if verdict is True:
             updated = self._execution_store.mark_succeeded(
                 request.execution_id, exit_code=exit_code, git_sha_after=git_sha_after,
@@ -1552,15 +1395,7 @@ class RalphExecutionEngine:
                 ralph_loop_id=ralph_loop_id, finished_at=self._clock(),
             )
 
-        if request.worker.backend == "kiro":
-            exhausted = b"kiro.acp: credits_exhausted" in stderr.splitlines()
-            verified_success = verdict is True
-            stdout = b"kiro.acp: success\n" if verified_success else b""
-            stderr = b"kiro.acp: credits_exhausted\n" if exhausted else b""
-            last_output = "kiro.acp: credits_exhausted" if exhausted else (
-                "kiro.acp: success" if verified_success else "kiro.acp: unverified")
-            last_output_stream = "stderr" if exhausted else "stdout"
-        elif is_claude:
+        if is_claude:
             # P21.1: raw Claude stdout/stderr may hold private data; the
             # public diagnostic excerpt is the allowlisted projection only.
             public_stdout = public_text_from_capture(stdout).encode()
@@ -1582,8 +1417,7 @@ class RalphExecutionEngine:
 
     def _build_ralph_args(self, runtime_dir: Path, request: ExecutionRequest) -> list[str]:
         config_path, hats_path, prompt_path = _write_runtime_config(
-            runtime_dir, request, self._permission_mode,
-            kiro_cli=self._kiro_cli, kiro_trust_all_tools=self._kiro_trust_all_tools,
+            runtime_dir, request, self._permission_mode
         )
         args = [self._ralph_binary, "run", "-a", "-q", "-c", str(config_path)]
         if hats_path is not None:

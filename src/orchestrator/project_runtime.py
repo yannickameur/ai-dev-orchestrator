@@ -61,7 +61,6 @@ from orchestrator.execution_store import ExecutionStore
 from orchestrator.git_governance import GitGovernancePolicy, GitGovernanceService, GitWorkItemStore
 from orchestrator.handoff import HandoffStore
 from orchestrator.internal_qa_engine import InternalQAEngine
-from orchestrator.local_inference import LocalInferenceSupervisor
 from orchestrator.mvp_manager import MVPManager
 from orchestrator.project_config import ProjectConfig
 from orchestrator.project_state import (
@@ -73,10 +72,9 @@ from orchestrator.providers.adapter import ProviderAdapter, ProviderConfigError
 from orchestrator.providers.claude_code_adapter import ClaudeCodeAdapter
 from orchestrator.providers.codex_adapter import CodexAdapter
 from orchestrator.providers.gravity_adapter import GravityAdapter
-from orchestrator.providers.kiro_adapter import KiroAdapter
 from orchestrator.providers.mistral_vibe_adapter import MistralVibeAdapter
-from orchestrator.providers.ollama_adapter import OllamaAdapter
 from orchestrator.providers.opencode_nvidia_adapter import OpenCodeNvidiaAdapter
+from orchestrator.providers.ollama_adapter import OllamaAdapter
 from orchestrator.qa import QAPolicy, QARunStore
 from orchestrator.quota_manager import QuotaManager, QuotaPolicy
 from orchestrator.ralph_execution_engine import RalphExecutionEngine
@@ -101,9 +99,8 @@ _PROVIDER_ADAPTER_FACTORIES: dict[str, Callable[[], ProviderAdapter]] = {
     "openai": CodexAdapter,
     "mistral": MistralVibeAdapter,
     "gravity": GravityAdapter,
-    "kiro": KiroAdapter,
-    "ollama": OllamaAdapter,
     "nvidia": OpenCodeNvidiaAdapter,
+    "ollama": OllamaAdapter,
 }
 
 # Deterministic, stable filenames under ProjectConfig.project.state_dir —
@@ -157,16 +154,14 @@ class ConfigRuntimeConflictError(ProjectRuntimeError):
 
 
 def resolve_provider_adapters(
-    providers: set[str], *, workers: Iterable[Worker] = (),
-    kiro_config: object | None = None,
-    clock: Callable[[], datetime] | None = None,
+    providers: set[str], *, workers: Iterable[Worker] = ()
 ) -> dict[str, ProviderAdapter]:
     """Builds one real provider adapter per name in ``providers`` from the
     explicit factory table above. Public (P13, ROADMAP.md): also the
     primitive ``orchestrator.engine.OrchestratorEngine.probe_workers()``
     reuses for an explicit, on-demand provider probe, never a second,
-    parallel way to resolve a provider adapter. Explicit callers can still
-    opt into the original aggregate probe with ``workers``."""
+    parallel way to resolve a provider adapter. ``workers`` supplies the
+    enabled profiles whose Ollama models must be locally present."""
     adapters: dict[str, ProviderAdapter] = {}
     for provider in sorted(providers):
         factory = _PROVIDER_ADAPTER_FACTORIES.get(provider)
@@ -174,29 +169,16 @@ def resolve_provider_adapters(
             raise UnsupportedProviderError(provider)
         try:
             if provider == "ollama":
+                models = frozenset(
+                    profile.model for worker in workers if worker.provider == "ollama"
+                    for profile in worker.profiles
+                )
                 # Codex speaks to /v1; the probe uses Ollama's native API
                 # on the same host. The endpoint remains machine-local.
                 base_url = os.environ.get("CODEX_OSS_BASE_URL", "http://localhost:11434").rstrip("/")
                 if base_url.endswith("/v1"):
                     base_url = base_url[:-3]
-                required_models = frozenset(
-                    profile.model for worker in workers if worker.provider == "ollama"
-                    for profile in worker.profiles
-                )
-                adapters[provider] = factory(
-                    base_url=base_url, required_models=required_models,
-                    telemetry_url=os.environ.get("AIDO_OLLAMA_TELEMETRY_URL"),
-                )
-            elif provider == "kiro":
-                adapters[provider] = factory(
-                    cli=getattr(kiro_config, "kiro_cli", "kiro-cli"),
-                    free_confirmed=getattr(kiro_config, "kiro_free_confirmed", False),
-                    no_paid_credits_confirmed=getattr(kiro_config, "kiro_no_paid_credits_confirmed", False),
-                    catalogue=getattr(kiro_config, "kiro_model_catalogue", ()),
-                    usage_snapshot=getattr(kiro_config, "kiro_usage_snapshot", None),
-                    credit_bounds=getattr(kiro_config, "kiro_credit_bounds", ()),
-                    **({"clock": clock} if clock is not None else {}),
-                )
+                adapters[provider] = OllamaAdapter(base_url=base_url, required_models=models)
             else:
                 adapters[provider] = factory()
         except ProviderConfigError as exc:
@@ -261,28 +243,19 @@ class ProjectRuntime:
             enabled_workers = list(registry.enabled_workers())
             adapters = (
                 provider_adapters if provider_adapters is not None
-                else resolve_provider_adapters({w.provider for w in enabled_workers},
-                                               workers=enabled_workers, kiro_config=config.execution, clock=clock)
+                else resolve_provider_adapters(
+                    {w.provider for w in enabled_workers}, workers=enabled_workers
+                )
             )
 
             quota_manager = QuotaManager(adapters, QuotaPolicy(state_ttl=timedelta(minutes=2)), clock=clock)
-            supervisor = (
-                LocalInferenceSupervisor.from_environment()
-                if config.execution.permission_mode.value == "standard" else None
-            )
-            worker_selector = WorkerSelector(
-                enabled_workers, quota_manager, registry.selection_policy, clock=clock, local_supervisor=supervisor,
-                execution_store=execution_store,
-            )
+            worker_selector = WorkerSelector(enabled_workers, quota_manager, registry.selection_policy)
             # P12: the project's execution permission policy always reaches
             # RalphExecutionEngine explicitly — never omitted for this path,
             # never inherited from host-global CLI configuration.
             execution_engine = RalphExecutionEngine(
                 execution_store, clock=clock, permission_mode=config.execution.permission_mode,
-                subprocess_runner=subprocess_runner, local_supervisor=supervisor,
-                kiro_cli=config.execution.kiro_cli,
-                kiro_trust_all_tools=config.execution.kiro_trust_all_tools,
-                kiro_adapter=adapters.get("kiro"),
+                subprocess_runner=subprocess_runner,
             )
             gate_runner = QualityGateRunner(validation_store, clock=clock)
             qa_engine = InternalQAEngine(validation_store=validation_store, gate_runner=gate_runner, clock=clock)
@@ -310,7 +283,6 @@ class ProjectRuntime:
                 wait_store=wait_store, execution_store=execution_store, git_governance_service=git_service,
                 qa_engine=qa_engine, qa_policy=QAPolicy(), qa_run_store=qa_run_store,
                 qa_protected_paths=config.qa_protected_paths,
-                qa_evidence_store=validation_store,
                 clock=clock,
             )
         except Exception:
@@ -374,11 +346,12 @@ class ProjectRuntime:
                     existing.title != wi_config.title
                     or existing.required_capabilities != frozenset(wi_config.required_capabilities)
                     or existing.dependencies != frozenset(wi_config.dependencies)
+                    or existing.instruction_scope != wi_config.instruction_scope
                 ):
                     raise ConfigRuntimeConflictError(
                         f"persisted WorkItem {wi_config.id!r} no longer matches "
                         "aido.yaml's definition of it (title/required_capabilities/"
-                        "dependencies changed) — refusing to silently redefine a "
+                        "dependencies/instruction_scope changed) — refusing to silently redefine a "
                         "persisted WorkItem. A future roadmap/application mechanism "
                         "may govern config evolution; for now, edit this WorkItem's "
                         "id instead, or resolve the conflict manually."
@@ -388,6 +361,7 @@ class ProjectRuntime:
                 work_item_id=wi_config.id, mvp_id=cfg.mvp.id, title=wi_config.title,
                 required_capabilities=wi_config.required_capabilities,
                 dependencies=wi_config.dependencies, acceptance_criteria=wi_config.acceptance_criteria,
+                instruction_scope=wi_config.instruction_scope,
             )
 
         self.project_store.refresh_readiness(cfg.mvp.id)

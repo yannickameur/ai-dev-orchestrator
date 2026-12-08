@@ -1242,7 +1242,6 @@ class PlanningCoordinator:
             try:
                 candidate = await self._worker_selector.select(
                     WorkerSelectionRequest(
-                        cloud_only=True,
                         required_capabilities=frozenset({self._planning_capability}),
                         excluded_worker_ids=frozenset(excluded),
                         minimum_quality_tier=minimum_quality_tier,
@@ -1261,7 +1260,6 @@ class PlanningCoordinator:
             return fallback_same_provider
         raise NoEligibleWorkerError(
             WorkerSelectionRequest(
-                cloud_only=True,
                 required_capabilities=frozenset({self._planning_capability}),
                 minimum_quality_tier=minimum_quality_tier,
             )
@@ -1347,7 +1345,6 @@ class PlanningCoordinator:
             try:
                 return await self._worker_selector.select(
                     WorkerSelectionRequest(
-                        cloud_only=True,
                         required_capabilities=frozenset({self._synthesis_capability}),
                         excluded_worker_ids=frozenset(planner_worker_ids),
                         minimum_quality_tier=minimum_quality_tier,
@@ -1357,7 +1354,6 @@ class PlanningCoordinator:
                 pass  # fall through: reusing a planner worker is acceptable, never an absolute block
         return await self._worker_selector.select(
             WorkerSelectionRequest(
-                cloud_only=True,
                 required_capabilities=frozenset({self._synthesis_capability}),
                 minimum_quality_tier=minimum_quality_tier,
             )

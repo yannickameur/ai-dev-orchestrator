@@ -7,6 +7,7 @@ network, no subprocess, no Claude/Codex/Ralph invocation anywhere here.
 from __future__ import annotations
 
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -21,6 +22,8 @@ from orchestrator.project_state import (
     UnknownProjectError,
     UnknownWorkItemError,
     WorkItemStatus,
+    WorkItem,
+    _CREATE_TABLES_SQL,
 )
 
 
@@ -78,6 +81,32 @@ class TestProjectAndMVPCreation:
 
 
 class TestPersistenceAcrossRestart:
+    def test_scoped_item_survives_restart_and_old_rows_migrate(self, tmp_path: Path) -> None:
+        db = tmp_path / "project_state.sqlite3"
+        with sqlite3.connect(db) as conn:
+            conn.executescript(_CREATE_TABLES_SQL.replace("    blocked_reason TEXT,\n    instruction_scope TEXT", "    blocked_reason TEXT"))
+            conn.execute("INSERT INTO projects VALUES (?, ?, ?, ?)", ("proj-1", "Demo", str(tmp_path), None))
+            conn.execute("INSERT INTO mvps VALUES (?, ?, ?, ?, ?)", ("mvp-1", "proj-1", "Ship", "", "planned"))
+            conn.execute(
+                "INSERT INTO work_items VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("old", "mvp-1", "Old", "", "", "", "planned", None),
+            )
+        reader = ProjectStateStore(db, read_only=True)
+        assert reader.get_work_item("old").instruction_scope is None
+        reader.close()
+        store = ProjectStateStore(db)
+        assert store.get_work_item("old").instruction_scope is None
+        store.create_work_item(work_item_id="new", mvp_id="mvp-1", title="New", instruction_scope="frontend")
+        store.close()
+        reopened = ProjectStateStore(db)
+        assert reopened.get_work_item("new").instruction_scope == "frontend"
+        assert reopened.get_work_item("old").instruction_scope is None
+
+    @pytest.mark.parametrize("scope", ["both", "", 1])
+    def test_invalid_scope_rejected(self, scope: object) -> None:
+        with pytest.raises(ValueError, match="instruction_scope"):
+            WorkItem(work_item_id="wi", mvp_id="mvp", title="Do X", instruction_scope=scope)
+
     def test_state_survives_close_and_reopen(self, tmp_path: Path) -> None:
         db_path = tmp_path / "project_state.sqlite3"
         store = ProjectStateStore(db_path)

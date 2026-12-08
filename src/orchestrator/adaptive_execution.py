@@ -71,14 +71,12 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import Callable
 
 from orchestrator.complexity_estimation import (
-    ComplexityAssessment,
     ComplexityEstimationRequest,
     ExecutionRecommendation,
     ExecutionRecommendationService,
-    assess_work_item,
 )
 from orchestrator.worker_selector import (
     ExecutionProfile,
@@ -90,24 +88,6 @@ from orchestrator.worker_selector import (
 
 Clock = Callable[[], datetime]
 IdFactory = Callable[[], str]
-
-
-if TYPE_CHECKING:
-    from orchestrator.project_state import WorkItem
-
-
-def prepare_work_item_selection(
-    work_item: WorkItem, *, author_worker_id: str | None = None,
-    excluded_worker_ids: frozenset[str] = frozenset(), is_rework: bool = False,
-) -> WorkerSelectionRequest:
-    """Attach the local assessment while preserving the deployed selection policy."""
-    return WorkerSelectionRequest(
-        required_capabilities=work_item.required_capabilities,
-        author_worker_id=author_worker_id,
-        excluded_worker_ids=excluded_worker_ids,
-        complexity_assessment=assess_work_item(work_item, is_rework=is_rework),
-        work_item_id=work_item.work_item_id,
-    )
 
 
 def _default_id_factory() -> str:
@@ -363,12 +343,8 @@ class AdaptiveExecutionSelector:
         excluded_worker_ids: frozenset[str] = frozenset(),
         author_worker_id: str | None = None,
         force_refresh: bool = False,
-        assessment: ComplexityAssessment | None = None,
     ) -> AdaptiveSelection:
-        """Use a supplied local assessment, or the legacy recommendation API.
-
-        Local decisions carry a `local:` provenance identifier and their own
-        rationale. They do not refer to an estimator execution or stored recommendation.
+        """Pre-flight, then a real Worker + ExecutionProfile choice, persisted.
 
         ``author_worker_id`` (Slice 19), when supplied, is forwarded as-is
         to ``WorkerSelectionRequest.author_worker_id`` — this is what makes
@@ -388,40 +364,25 @@ class AdaptiveExecutionSelector:
         (this module) must all simply propagate to the caller: "no
         execution happens this attempt".
         """
-        if assessment is None:
-            recommendation = await self._recommendation_service.estimate(
-                estimation_request, force_refresh=force_refresh
-            )
-            minimum_quality_tier = recommendation.minimum_quality_tier
-            recommended_reasoning = recommendation.recommended_reasoning
-            recommendation_id = recommendation.recommendation_id
-        else:
-            minimum_quality_tier = assessment.minimum_quality_tier
-            recommended_reasoning = None
-            recommendation_id = None
+        recommendation = await self._recommendation_service.estimate(
+            estimation_request, force_refresh=force_refresh
+        )
 
         worker = await self._worker_selector.select(
             WorkerSelectionRequest(
                 required_capabilities=required_capabilities,
                 excluded_worker_ids=excluded_worker_ids,
                 author_worker_id=author_worker_id,
-                minimum_quality_tier=minimum_quality_tier,
-                complexity_assessment=assessment,
-                work_item_id=estimation_request.work_item_id,
-                cloud_only=assessment is None,
+                minimum_quality_tier=recommendation.minimum_quality_tier,
             )
         )
         profile, rationale = resolve_profile(
-            worker, minimum_quality_tier=minimum_quality_tier,
-            recommended_reasoning=recommended_reasoning,
+            worker, minimum_quality_tier=recommendation.minimum_quality_tier,
+            recommended_reasoning=recommendation.recommended_reasoning,
         )
 
-        if assessment is not None:
-            rationale = f"local_level={assessment.level.value}. {rationale} " + " ".join(assessment.reasons)
-
-        decision_id = self._id_factory()
         decision = AdaptiveExecutionDecision(
-            decision_id=decision_id, recommendation_id=recommendation_id or f"local:{decision_id}",
+            decision_id=self._id_factory(), recommendation_id=recommendation.recommendation_id,
             project_id=estimation_request.project_id, mvp_id=estimation_request.mvp_id,
             work_item_id=estimation_request.work_item_id, role=estimation_request.role,
             worker_id=worker.worker_id, provider=worker.provider, backend=worker.backend,

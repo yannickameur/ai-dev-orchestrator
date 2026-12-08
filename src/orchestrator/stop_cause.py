@@ -49,23 +49,13 @@ class StopCause(str, Enum):
     INCONSISTENT_EVENTS = "inconsistent_events"
     #: An attributed, valid ``work.failed``: a genuine business failure.
     EXPLICIT_FAILURE = "explicit_failure"
-    LOCAL_CLEANUP_UNVERIFIED = "local_cleanup_unverified"
-    KIRO_CREDITS_EXHAUSTED = "kiro_credits_exhausted"
 
     @property
     def recoverable(self) -> bool:
-        return self not in (StopCause.EXPLICIT_FAILURE, StopCause.LOCAL_CLEANUP_UNVERIFIED,
-                            StopCause.KIRO_CREDITS_EXHAUSTED)
+        return self is not StopCause.EXPLICIT_FAILURE
 
 
 def classify_stop(result: ExecutionResult) -> StopCause:
-    if result.record.provider == "kiro" and any(
-        "kiro.acp: " + marker in (result.last_output or "").lower()
-        for marker in ("credits_exhausted", "credits exhausted", "insufficient credits", "quota_exceeded", "quota exceeded")
-    ):
-        return StopCause.KIRO_CREDITS_EXHAUSTED
-    if result.cleanup_unverified:
-        return StopCause.LOCAL_CLEANUP_UNVERIFIED
     if result.record.status is ExecutionStatus.INTERRUPTED:
         if result.interruption_reason == "inactivity":
             return StopCause.INACTIVITY

@@ -15,13 +15,10 @@ import subprocess
 import sys
 
 
-def build_opencode_command(*, model: str, prompt: str, unrestricted: bool = False) -> list[str]:
+def build_opencode_command(*, model: str, prompt: str) -> list[str]:
     if not model.strip() or not prompt.strip():
         raise ValueError("model and prompt must be non-empty")
-    # `opencode run --auto` auto-approves permissions not explicitly denied
-    # (OpenCode 1.19.6), so native deny rules still apply.
-    auto = ["--auto"] if unrestricted else []
-    return ["opencode", "run", "--format", "json", *auto, "--model", model, prompt]
+    return ["opencode", "run", "--format", "json", "--model", model, prompt]
 
 
 def _assistant_text(stdout: bytes) -> list[str]:
@@ -45,13 +42,8 @@ def _assistant_text(stdout: bytes) -> list[str]:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="opencode_nvidia_ralph_bridge")
     parser.add_argument("--model", required=True)
-    parser.add_argument("--permission-mode")
     parser.add_argument("task")
     args = parser.parse_args(argv)
-    if args.permission_mode not in (None, "unrestricted"):
-        # STANDARD has no verified OpenCode translation: refuse before launch.
-        print("opencode: unsupported_permission_mode", file=sys.stderr)
-        return 2
     key = os.environ.get("NVIDIA_API_KEY")
     if not key:
         print("opencode: unavailable", file=sys.stderr)
@@ -61,9 +53,7 @@ def main(argv: list[str]) -> int:
         with open(prompt_path, encoding="utf-8") as prompt_file:
             prompt = prompt_file.read()
         process = subprocess.Popen(
-            build_opencode_command(
-                model=args.model, prompt=prompt, unrestricted=args.permission_mode == "unrestricted",
-            ),
+            build_opencode_command(model=args.model, prompt=prompt),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         assert process.stdout is not None

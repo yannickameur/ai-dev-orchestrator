@@ -83,14 +83,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import Callable, Sequence
 
 from orchestrator.execution_store import ExecutionStatus
 from orchestrator.handoff import HandoffRecord
@@ -100,122 +98,6 @@ from orchestrator.ralph_execution_engine import (
     RalphExecutionEngineError,
 )
 from orchestrator.worker_selector import QualityTier, Worker, WorkerSelectionRequest, WorkerSelector
-
-if TYPE_CHECKING:
-    from orchestrator.project_state import WorkItem
-
-
-class ComplexityLevel(StrEnum):
-    SIMPLE = "SIMPLE"
-    MEDIUM = "MEDIUM"
-    COMPLEX = "COMPLEX"
-    UNKNOWN = "UNKNOWN"
-
-
-@dataclass(frozen=True, slots=True)
-class ComplexityAssessment:
-    level: ComplexityLevel
-    scope: ComplexityLevel
-    logic: ComplexityLevel
-    risk: ComplexityLevel
-    dependency_count: int
-    required_capabilities: frozenset[str]
-    tools: tuple[str, ...]
-    context_budget_tokens: int | None
-    reasons: tuple[str, ...]
-
-    @property
-    def minimum_quality_tier(self) -> QualityTier:
-        return {
-            ComplexityLevel.SIMPLE: QualityTier.SIMPLE,
-            ComplexityLevel.MEDIUM: QualityTier.STANDARD,
-            ComplexityLevel.COMPLEX: QualityTier.COMPLEX,
-            ComplexityLevel.UNKNOWN: QualityTier.CRITICAL,
-        }[self.level]
-
-
-_CRITICAL = re.compile(
-    r"\b(security|sécurité|auth(?:entication|orization|entification)?|permissions?|unauthori[sz]ed|access control|contrôle d’accès|"
-    r"secrets?|credentials?|privileges?|privilèges?|vulnerabilit\w*|vulnérabilit\w*|"
-    r"delet\w*|purge\w*|wipe\w*|drop|supprim\w*|suppression|migrations?|concurren\w*|rollback|data loss|perte de données|gouvernance|governance)\b"
-)
-_LOGIC = re.compile(
-    r"\b(algorithms?|algorithmes?|validation|parsing|parser|parseur|"
-    r"implement\w*|implément\w*|build|regression|régression|retries|retry|reprise|workflow|refactor\w*|intégration|integration|fallback)\b"
-)
-_NARROW = re.compile(
-    r"\b(typo|orthographe|libellé|labels?|wording|documentation|readme)\b"
-)
-_TOOL_SIGNALS = (
-    ("tests", re.compile(r"\b(tests?|pytest|unittest|qa)\b")),
-    ("git", re.compile(r"\b(git|commits?|merges?|branches?)\b")),
-    ("database", re.compile(r"\b(sql|sqlite|postgres\w*|schema|schéma|migrations?|database|base de données)\b")),
-    ("browser", re.compile(r"\b(browser|navigateur|playwright)\b")),
-)
-
-
-def assess_work_item(work_item: WorkItem, *, is_rework: bool = False) -> ComplexityAssessment:
-    """Estimate from bounded, already loaded metadata. Tool signals are hints."""
-    criteria = work_item.acceptance_criteria
-    dependencies = len(work_item.dependencies)
-    capabilities = work_item.required_capabilities
-    unknown = ComplexityLevel.UNKNOWN
-    if len(criteria) > 32 or len(capabilities) > 32:
-        return ComplexityAssessment(
-            unknown, unknown, unknown, unknown, dependencies, capabilities, (), None,
-            ("The WorkItem exceeds the metadata analysis limit.",),
-        )
-    fields = (work_item.title, *criteria, *capabilities)
-    if sum(map(len, fields)) > 8192:
-        return ComplexityAssessment(
-            unknown, unknown, unknown, unknown, dependencies, capabilities, (), None,
-            ("The WorkItem exceeds the metadata text limit.",),
-        )
-
-    text = "\n".join(fields).casefold()
-    try:
-        text_bytes = len(text.encode("utf-8"))
-    except UnicodeEncodeError:
-        return ComplexityAssessment(
-            unknown, unknown, unknown, unknown, dependencies, capabilities, (), None,
-            ("The WorkItem contains invalid Unicode metadata.",),
-        )
-    critical = bool(_CRITICAL.search(text))
-    logical = bool(_LOGIC.search(text))
-    narrow = bool(_NARROW.search(work_item.title.casefold())) and 1 <= len(criteria) <= 2
-    scope = (
-        ComplexityLevel.COMPLEX if len(criteria) >= 8 or dependencies >= 4
-        else ComplexityLevel.MEDIUM if len(criteria) >= 3 or dependencies
-        else ComplexityLevel.SIMPLE if narrow else unknown
-    )
-    logic = ComplexityLevel.MEDIUM if logical or is_rework else ComplexityLevel.SIMPLE if narrow else unknown
-    risk = ComplexityLevel.COMPLEX if critical else unknown
-
-    if critical or scope is ComplexityLevel.COMPLEX:
-        level = ComplexityLevel.COMPLEX
-    elif ComplexityLevel.MEDIUM in (scope, logic):
-        level = ComplexityLevel.MEDIUM
-    elif narrow and len(text) <= 512 and all(_NARROW.search(criterion.casefold()) for criterion in criteria):
-        level = ComplexityLevel.SIMPLE
-    else:
-        level = unknown
-
-    overhead = {
-        ComplexityLevel.SIMPLE: 4096,
-        ComplexityLevel.MEDIUM: 8192,
-        ComplexityLevel.COMPLEX: 16384,
-    }.get(level)
-    return ComplexityAssessment(
-        level, scope, logic, risk, dependencies, capabilities,
-        tuple(tool for tool, signal in _TOOL_SIGNALS if signal.search(text)),
-        None if overhead is None else overhead + text_bytes,
-        (
-            f"Scope: {scope.value} ({len(criteria)} criteria, {dependencies} dependencies).",
-            f"Logical difficulty: {logic.value}.",
-            "Critical risk signal in the WorkItem." if critical else "No explicit critical risk signal.",
-        ) + (("Insufficient bounded evidence for a confident estimate.",) if level is unknown else ()),
-    )
-
 
 Clock = Callable[[], datetime]
 IdFactory = Callable[[], str]
@@ -756,8 +638,5 @@ class ExecutionRecommendationService:
         # arbitrary other Worker. Capability/governance/quota filtering is
         # entirely WorkerSelector's, never duplicated here.
         return await self._worker_selector.select(
-            WorkerSelectionRequest(
-                required_capabilities=frozenset({self._estimator_capability}),
-                require_installed_estimator_profile=True, cloud_only=True,
-            )
+            WorkerSelectionRequest(required_capabilities=frozenset({self._estimator_capability}))
         )
