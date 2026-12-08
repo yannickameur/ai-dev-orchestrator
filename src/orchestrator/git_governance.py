@@ -258,7 +258,7 @@ class LocalGitWorkspace:
         independently verify *what* actually changed across an unexpected
         HEAD drift, never to trust a claim about it."""
         self._require_repository()
-        result = self._run(["diff", "--name-only", from_ref, to_ref])
+        result = self._run(["diff", "--name-only", "--no-renames", from_ref, to_ref])
         return tuple(line for line in result.stdout.splitlines() if line)
 
     def restore_marker_commit(self, marker_sha: str, candidate_sha: str, *, work_item_id: str) -> str:
