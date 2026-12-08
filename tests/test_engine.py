@@ -1804,7 +1804,9 @@ class TestReopenFailedWorkItem:
 
 
 class TestRetryHumanReviewQAProduction:
-    def test_production_composition_retries_missing_executable_once(self, tmp_path: Path) -> None:
+    def test_production_composition_retries_missing_executable_once(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The legacy classifier matches GNU env's exact English diagnostic.
+        monkeypatch.setenv("LANG", "C")
         cfg = _write_config(tmp_path)
         cfg.write_text(cfg.read_text().replace(
             f'["{sys.executable}", "-c", "pass"]',

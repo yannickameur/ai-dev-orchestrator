@@ -74,8 +74,8 @@ from orchestrator.providers.claude_code_adapter import ClaudeCodeAdapter
 from orchestrator.providers.codex_adapter import CodexAdapter
 from orchestrator.providers.gravity_adapter import GravityAdapter
 from orchestrator.providers.mistral_vibe_adapter import MistralVibeAdapter
-from orchestrator.providers.ollama_adapter import OllamaAdapter
 from orchestrator.providers.opencode_nvidia_adapter import OpenCodeNvidiaAdapter
+from orchestrator.providers.ollama_adapter import OllamaAdapter
 from orchestrator.qa import QAPolicy, QARunStore
 from orchestrator.quota_manager import QuotaManager, QuotaPolicy
 from orchestrator.ralph_execution_engine import RalphExecutionEngine
@@ -100,8 +100,8 @@ _PROVIDER_ADAPTER_FACTORIES: dict[str, Callable[[], ProviderAdapter]] = {
     "openai": CodexAdapter,
     "mistral": MistralVibeAdapter,
     "gravity": GravityAdapter,
-    "ollama": OllamaAdapter,
     "nvidia": OpenCodeNvidiaAdapter,
+    "ollama": OllamaAdapter,
 }
 
 # Deterministic, stable filenames under ProjectConfig.project.state_dir —
@@ -355,11 +355,12 @@ class ProjectRuntime:
                     existing.title != wi_config.title
                     or existing.required_capabilities != frozenset(wi_config.required_capabilities)
                     or existing.dependencies != frozenset(wi_config.dependencies)
+                    or existing.instruction_scope != wi_config.instruction_scope
                 ):
                     raise ConfigRuntimeConflictError(
                         f"persisted WorkItem {wi_config.id!r} no longer matches "
                         "aido.yaml's definition of it (title/required_capabilities/"
-                        "dependencies changed) — refusing to silently redefine a "
+                        "dependencies/instruction_scope changed) — refusing to silently redefine a "
                         "persisted WorkItem. A future roadmap/application mechanism "
                         "may govern config evolution; for now, edit this WorkItem's "
                         "id instead, or resolve the conflict manually."
@@ -369,6 +370,7 @@ class ProjectRuntime:
                 work_item_id=wi_config.id, mvp_id=cfg.mvp.id, title=wi_config.title,
                 required_capabilities=wi_config.required_capabilities,
                 dependencies=wi_config.dependencies, acceptance_criteria=wi_config.acceptance_criteria,
+                instruction_scope=wi_config.instruction_scope,
             )
 
         self.project_store.refresh_readiness(cfg.mvp.id)

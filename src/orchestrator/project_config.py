@@ -89,7 +89,7 @@ _WORKERS_KEYS = frozenset({"registry"})
 _EXECUTION_KEYS = frozenset({"permission_mode"})
 _GIT_KEYS = frozenset({"base_branch"})
 _MVP_KEYS = frozenset({"id", "objective", "acceptance_criteria"})
-_WORK_ITEM_KEYS = frozenset({"id", "title", "required_capabilities", "dependencies", "acceptance_criteria"})
+_WORK_ITEM_KEYS = frozenset({"id", "title", "required_capabilities", "dependencies", "acceptance_criteria", "instruction_scope"})
 _QA_KEYS = frozenset({"id", "kind", "argv", "timeout_seconds", "required"})
 
 _DEFAULT_BASE_BRANCH = "main"
@@ -284,17 +284,18 @@ class MVPConfig:
 
 
 class WorkItemConfig:
-    __slots__ = ("id", "title", "required_capabilities", "dependencies", "acceptance_criteria")
+    __slots__ = ("id", "title", "required_capabilities", "dependencies", "acceptance_criteria", "instruction_scope")
 
     def __init__(
         self, *, id: str, title: str, required_capabilities: tuple[str, ...],
-        dependencies: tuple[str, ...], acceptance_criteria: tuple[str, ...],
+        dependencies: tuple[str, ...], acceptance_criteria: tuple[str, ...], instruction_scope: str | None = None,
     ) -> None:
         self.id = id
         self.title = title
         self.required_capabilities = required_capabilities
         self.dependencies = dependencies
         self.acceptance_criteria = acceptance_criteria
+        self.instruction_scope = instruction_scope
 
 
 class ProjectIdentity:
@@ -347,12 +348,16 @@ def _parse_work_item(data: Any, *, index: int) -> WorkItemConfig:
     context = f"work_items[{index}]"
     mapping = _require_mapping(data, context=context)
     _reject_unknown_keys(mapping, _WORK_ITEM_KEYS, context=context)
+    scope = mapping.get("instruction_scope")
+    if "instruction_scope" in mapping and scope not in ("backend", "frontend"):
+        raise InvalidProjectConfigError(f"{context}: 'instruction_scope' must be 'backend' or 'frontend'")
     return WorkItemConfig(
         id=_require_str(mapping, "id", context=context),
         title=_require_str(mapping, "title", context=context),
         required_capabilities=_optional_str_list(mapping, "required_capabilities", context=context),
         dependencies=_optional_str_list(mapping, "dependencies", context=context),
         acceptance_criteria=_optional_str_list(mapping, "acceptance_criteria", context=context),
+        instruction_scope=scope,
     )
 
 

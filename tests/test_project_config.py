@@ -89,6 +89,13 @@ def _minimal_project(
 
 
 class TestValidConfigs:
+    @pytest.mark.parametrize("scope", ["both", "unknown", "123", "null"])
+    def test_invalid_instruction_scope_rejected(self, tmp_path: Path, scope: str) -> None:
+        path = _minimal_project(tmp_path)
+        path.write_text(path.read_text().replace("required_capabilities: [development]", f"required_capabilities: [development]\n        instruction_scope: {scope}"))
+        with pytest.raises(InvalidProjectConfigError, match="instruction_scope"):
+            ProjectConfig.load(path)
+
     def test_minimal_config_loads(self, tmp_path: Path) -> None:
         path = _minimal_project(tmp_path)
         config = ProjectConfig.load(path)

@@ -261,6 +261,7 @@ class WorkItem:
     acceptance_criteria: tuple[str, ...] = ()
     status: WorkItemStatus = WorkItemStatus.PLANNED
     blocked_reason: str | None = None
+    instruction_scope: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.work_item_id, field_name="WorkItem.work_item_id")
@@ -287,6 +288,8 @@ class WorkItem:
             raise TypeError(f"WorkItem.status must be a WorkItemStatus, got {type(self.status)!r}")
         if self.blocked_reason is not None:
             _require_non_empty_str(self.blocked_reason, field_name="WorkItem.blocked_reason")
+        if self.instruction_scope not in (None, "backend", "frontend"):
+            raise ValueError("WorkItem.instruction_scope must be 'backend' or 'frontend'")
 
 
 class ProjectStateError(Exception):
@@ -369,7 +372,8 @@ CREATE TABLE IF NOT EXISTS work_items (
     dependencies TEXT NOT NULL,
     acceptance_criteria TEXT NOT NULL,
     status TEXT NOT NULL,
-    blocked_reason TEXT
+    blocked_reason TEXT,
+    instruction_scope TEXT
 );
 """
 
@@ -413,6 +417,7 @@ def _decode_work_item_row(row: sqlite3.Row) -> WorkItem:
         acceptance_criteria=_decode_str_list(row["acceptance_criteria"]),
         status=WorkItemStatus(row["status"]),
         blocked_reason=row["blocked_reason"],
+        instruction_scope=row["instruction_scope"] if "instruction_scope" in row.keys() else None,
     )
 
 
@@ -462,6 +467,8 @@ class ProjectStateStore:
         if not read_only:
             with self._conn:
                 self._conn.executescript(_CREATE_TABLES_SQL)
+                if "instruction_scope" not in {row[1] for row in self._conn.execute("PRAGMA table_info(work_items)")}:
+                    self._conn.execute("ALTER TABLE work_items ADD COLUMN instruction_scope TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -588,6 +595,7 @@ class ProjectStateStore:
         required_capabilities: Iterable[str] = (),
         dependencies: Iterable[str] = (),
         acceptance_criteria: Iterable[str] = (),
+        instruction_scope: str | None = None,
     ) -> WorkItem:
         self.get_mvp(mvp_id)  # raises UnknownMVPError if absent
         work_item = WorkItem(
@@ -595,19 +603,20 @@ class ProjectStateStore:
             required_capabilities=frozenset(required_capabilities),
             dependencies=frozenset(dependencies),
             acceptance_criteria=tuple(acceptance_criteria),
+            instruction_scope=instruction_scope,
         )
         try:
             with self._conn:
                 self._conn.execute(
                     "INSERT INTO work_items (work_item_id, mvp_id, title, required_capabilities, "
-                    "dependencies, acceptance_criteria, status, blocked_reason) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "dependencies, acceptance_criteria, status, blocked_reason, instruction_scope) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         work_item.work_item_id, work_item.mvp_id, work_item.title,
                         _encode_str_list(work_item.required_capabilities),
                         _encode_str_list(work_item.dependencies),
                         _encode_str_list(work_item.acceptance_criteria),
-                        work_item.status.value, None,
+                        work_item.status.value, None, work_item.instruction_scope,
                     ),
                 )
         except sqlite3.IntegrityError as exc:
@@ -750,6 +759,42 @@ class ProjectStateStore:
         transition table keeps FAILED terminal. Returns every changed WorkItem."""
         current = self.get_work_item(work_item_id)
         if current.status is not WorkItemStatus.FAILED:
+            raise InvalidWorkItemTransitionError(
+                work_item_id, current.status, WorkItemStatus.RECOVERY_REQUIRED
+            )
+        changed = [replace(current, status=WorkItemStatus.RECOVERY_REQUIRED, blocked_reason=None)]
+        reopened = {work_item_id}
+        items = self.list_work_items(current.mvp_id)
+        progress = True
+        while progress:
+            progress = False
+            for item in items:
+                if (
+                    item.status is WorkItemStatus.BLOCKED
+                    and item.work_item_id not in reopened
+                    and (item.blocked_reason or "").startswith("dependency cannot complete")
+                    and reopened & set(item.dependencies)
+                ):
+                    reopened.add(item.work_item_id)
+                    changed.append(replace(item, status=WorkItemStatus.PLANNED, blocked_reason=None))
+                    progress = True
+        with self._conn:
+            for item in changed:
+                self._conn.execute(
+                    "UPDATE work_items SET status = ?, blocked_reason = NULL WHERE work_item_id = ?",
+                    (item.status.value, item.work_item_id),
+                )
+        return changed
+
+    def reopen_blocked_work_item(self, work_item_id: str) -> list[WorkItem]:
+        """Explicit exception to BLOCKED being terminal: moves a BLOCKED WorkItem
+        to RECOVERY_REQUIRED and releases the dependents that were only BLOCKED
+        because of it (transitively, back to PLANNED so ``refresh_readiness``
+        re-evaluates them). Only for the audited operator path
+        (``MVPManager.reopen_blocked_work_item``); the general transition table
+        keeps BLOCKED terminal. Returns every changed WorkItem."""
+        current = self.get_work_item(work_item_id)
+        if current.status is not WorkItemStatus.BLOCKED:
             raise InvalidWorkItemTransitionError(
                 work_item_id, current.status, WorkItemStatus.RECOVERY_REQUIRED
             )
