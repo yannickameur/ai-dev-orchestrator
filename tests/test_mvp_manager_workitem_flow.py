@@ -2837,3 +2837,44 @@ class TestPilotAdoptionRegression:
 
         assert result.work_item.status is not WorkItemStatus.COMPLETED
         assert stack["git_store"].get("wi-1").status is not GitWorkItemStatus.MERGED
+
+
+class TestIndependentReviewerUnavailableIsExplicitAndResumable:
+    """DEV B must not run DEV A's model. When no other model is eligible the
+    WorkItem is BLOCKED with the cause (no review PASS, no QA, nothing merged),
+    its DEV A work is kept, and it resumes once an independent reviewer exists."""
+
+    def test_blocked_then_resumed_with_an_independent_model(self, tmp_path: Path) -> None:
+        alice = _worker("alice")
+        twin = replace(_worker("twin", provider="openai", backend="codex"), profiles=alice.profiles)
+        assert twin.profile().model == alice.profile().model and twin.worker_id != alice.worker_id
+        stack = _new_stack(
+            tmp_path, workers=[alice, twin],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None],
+            execution_store=ExecutionStore(tmp_path / "executions.sqlite3", clock=lambda: UTC_NOW),
+        )
+        manager = stack["manager"]
+
+        blocked = asyncio.run(manager.run_next_work_item("mvp-1"))
+
+        assert blocked.work_item.status is WorkItemStatus.BLOCKED
+        assert "not independent of the author (same model identity): twin" in blocked.work_item.blocked_reason
+        assert [r.worker.worker_id for r in stack["engine"].requests] == ["alice"]  # DEV A only
+        assert stack["qa_run_store"].list_for_work_item("wi-1") == []                # no QA, no PASS
+        head_after_a = manager._handoff_store.latest_for_work_item("wi-1").git_sha_after
+        assert head_after_a
+        # The real engine persists DEV A as a SUCCEEDED developer execution; the fake does not.
+        execution_store = manager._execution_store
+        execution_store.create(
+            execution_id="exec-dev-a", task_id="wi-1", worker_id="alice", provider="anthropic",
+            backend="claude_code", model=alice.profile().model, role="developer", started_at=UTC_NOW,
+        )
+        execution_store.mark_succeeded("exec-dev-a", git_sha_after=head_after_a, finished_at=UTC_NOW)
+
+        victor = _worker("victor", provider="openai", backend="codex")  # another model
+        manager._worker_selector = _real_worker_selector([alice, twin, victor])
+        manager.reopen_blocked_work_item("wi-1", reason="an independent reviewer is now available")
+        resumed = asyncio.run(manager.run_next_work_item("mvp-1"))
+
+        assert resumed.work_item.status is WorkItemStatus.COMPLETED
+        assert [r.worker.worker_id for r in stack["engine"].requests] == ["alice", "victor"]

@@ -321,6 +321,12 @@ def launch_incompatibility(
             _build_backend_args(
                 worker.backend, profile.model, profile.reasoning_effort, mode, provider=worker.provider,
             )
+        except UnsupportedPermissionModeError as exc:
+            return (
+                f"profile {profile.profile_id!r}: {exc}; if this worker really runs without per-action "
+                "approval, declare `permission_mode: unrestricted` on it in the worker registry "
+                "(an explicit project `standard` still refuses it)"
+            )
         except RalphExecutionEngineError as exc:
             return f"profile {profile.profile_id!r}: {exc}"
     return None
