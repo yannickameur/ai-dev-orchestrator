@@ -99,6 +99,17 @@ class EngineConfigError(EngineError):
     API key for an enabled worker whose provider factory requires one)."""
 
 
+def validate_worker_registry(registry: WorkerRegistry) -> None:
+    """Public pre-run check, shared with embedding applications: refuses an
+    enabled worker profile whose options the launch-time translation would
+    reject (e.g. ``reasoning_effort`` on the OpenCode backend). Raises
+    ``EngineConfigError``; touches no provider and no state."""
+    try:
+        validate_launchable_profiles(registry.enabled_workers())
+    except RalphExecutionEngineError as exc:
+        raise EngineConfigError(str(exc)) from exc
+
+
 @dataclass(frozen=True, slots=True)
 class ProjectSnapshot:
     """Static configuration facts. Never a provider call, never a Store
@@ -376,10 +387,7 @@ class OrchestratorEngine:
         side effect. Exactly what ``aido validate`` already checks."""
         registry = self._load_worker_registry()
         enabled = registry.enabled_workers()
-        try:
-            validate_launchable_profiles(enabled)
-        except RalphExecutionEngineError as exc:
-            raise EngineConfigError(str(exc)) from exc
+        validate_worker_registry(registry)
         cfg = self._config
         return ProjectSnapshot(
             project_id=cfg.project.id,
