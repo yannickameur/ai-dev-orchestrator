@@ -125,6 +125,7 @@ _RALPH_BACKEND_TYPE: dict[str, str] = {
     "claude_code": "claude",
     "vibe": "custom",
     "gravity": "custom",
+    "opencode": "custom",
 }
 
 # Backends that must run via Ralph's solo/no-hats "custom" mechanism
@@ -134,10 +135,11 @@ _RALPH_BACKEND_TYPE: dict[str, str] = {
 # invocation — never a second execution engine, never business-event
 # logic of its own (Ralph's existing `.ralph/events-*.jsonl` reading is
 # unchanged and unaware of this distinction).
-_SOLO_MODE_BACKENDS: frozenset[str] = frozenset({"vibe", "gravity"})
+_SOLO_MODE_BACKENDS: frozenset[str] = frozenset({"vibe", "gravity", "opencode"})
 _BACKEND_COMMANDS: dict[str, Path] = {
     "vibe": Path(__file__).resolve().parent / "vibe_ralph_bridge.py",
     "gravity": Path(__file__).resolve().parent / "gravity_ralph_bridge.py",
+    "opencode": Path(__file__).resolve().parent / "opencode_nvidia_ralph_bridge.py",
 }
 
 
@@ -376,6 +378,18 @@ def _build_backend_args(
             # `_SOLO_MODE_BACKENDS`).
             args += ["--permission-mode", permission_mode.value]
         return args
+    if backend == "opencode":
+        # OpenCode/NVIDIA runs through the solo "custom" mechanism as the
+        # opencode_nvidia_ralph_bridge.py bridge script (see
+        # _SOLO_MODE_BACKENDS / _BACKEND_COMMANDS). The bridge receives
+        # --model and forwards it to `opencode run --model`; reasoning
+        # effort and permission mode are honored inside the bridge/OpenCode
+        # rather than as Ralph-transmitted flags.
+        if reasoning_effort:
+            raise UnsupportedProfileOptionError(backend, "reasoning_effort", reasoning_effort)
+        if permission_mode is not None:
+            raise UnsupportedPermissionModeError(backend, permission_mode)
+        return ["--model", model]
     raise UnsupportedBackendError(backend)
 
 
@@ -823,6 +837,8 @@ def _write_runtime_config(
     runtime_dir: Path, request: ExecutionRequest, permission_mode: ExecutionPermissionMode | None,
 ) -> tuple[Path, Path | None, Path]:
     backend = request.worker.backend
+    if (getattr(request.worker, "provider", None) == "nvidia") != (backend == "opencode"):
+        raise RalphLaunchError("NVIDIA workers require the OpenCode backend, and OpenCode requires NVIDIA")
     backend_type = _ralph_backend_type(backend)
     backend_args = _build_backend_args(
         backend, request.model, request.reasoning_effort, permission_mode,

@@ -67,6 +67,16 @@ def _alice(**overrides) -> Worker:
     return Worker.with_single_profile(**fields)
 
 
+def _opencode(**overrides) -> Worker:
+    fields = dict(
+        worker_id="nvidia_dev", display_name="NVIDIA", provider="nvidia",
+        backend="opencode", model="nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+        capabilities=frozenset({"developer"}),
+    )
+    fields.update(overrides)
+    return Worker.with_single_profile(**fields)
+
+
 def _victor(**overrides) -> Worker:
     fields = dict(
         worker_id="codex_dev_01", display_name="Victor", provider="openai",
@@ -2389,3 +2399,25 @@ class TestRalph212Contract:
         assert all(event.iteration is None for event in result.events if event.topic in {"work.completed", "work.failed"})
         if stop_cause is not None:
             assert classify_stop(result) is stop_cause
+
+
+class TestOpenCodeBackendMapping:
+    def test_opencode_uses_solo_bridge_and_keeps_business_verdict_with_ralph(self, tmp_path: Path) -> None:
+        captured = {}
+
+        def _on_call(args, cwd, timeout):
+            config_path = Path(args[args.index("-c") + 1])
+            captured["config"] = config_path.read_text()
+            captured["prompt"] = Path(args[args.index("-P") + 1]).read_text()
+
+        runner = _make_fake_runner(events_lines=[_event_line("work.completed")], on_call=_on_call)
+        engine = RalphExecutionEngine(_store(tmp_path), subprocess_runner=runner, clock=lambda: UTC_NOW)
+        result = asyncio.run(engine.execute(_request(tmp_path, worker=_opencode())))
+
+        assert result.record.provider == "nvidia"
+        assert result.record.backend == "opencode"
+        assert result.record.status.value == "succeeded"
+        assert 'backend: "custom"' in captured["config"]
+        assert "opencode_nvidia_ralph_bridge.py" in captured["config"]
+        assert '"--model", "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"' in captured["config"]
+        assert captured["prompt"] == "Do the thing."

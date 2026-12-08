@@ -166,6 +166,8 @@ class ProviderState:
     observed_at: datetime
     quota_windows: tuple[QuotaWindow, ...] = ()
     reset_credits: tuple[ResetCredit, ...] = ()
+    # None means unknown or unreported. An empty set is an observed inventory.
+    installed_models: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty(self.provider, field_name="ProviderState.provider")
