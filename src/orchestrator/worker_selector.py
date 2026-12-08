@@ -62,6 +62,7 @@ from datetime import datetime, timezone
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
+from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.local_inference import LocalAdmission, LocalInferenceSupervisor
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
 from orchestrator.providers.contracts import InferenceCapacity, QuotaWindow
@@ -235,6 +236,9 @@ class Worker:
     default_profile_id: str | None = None
     estimator_profile_id: str | None = None
     local_admission: LocalAdmission | None = field(default=None, compare=False, repr=False)
+    #: Operator-declared launch permission mode (``None``: nothing declared). Resolved
+    #: against the project policy by ``execution_policy.resolve_permission_mode``.
+    permission_mode: ExecutionPermissionMode | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.worker_id, field_name="Worker.worker_id")
@@ -250,6 +254,8 @@ class Worker:
             raise TypeError(f"Worker.priority must be an int, got {type(self.priority)!r}")
         if not isinstance(self.enabled, bool):
             raise TypeError(f"Worker.enabled must be a bool, got {type(self.enabled)!r}")
+        if self.permission_mode is not None and not isinstance(self.permission_mode, ExecutionPermissionMode):
+            raise TypeError(f"Worker.permission_mode must be an ExecutionPermissionMode or None, got {type(self.permission_mode)!r}")
 
         object.__setattr__(self, "profiles", tuple(self.profiles))
         if not self.profiles:
@@ -458,6 +464,32 @@ class ProviderSelectionDiagnostic:
         object.__setattr__(self, "reset_at", tuple(sorted(self.reset_at)))
 
 
+def model_identity(model: str) -> str:
+    """Canonical identity of a model across aliases, for review independence.
+
+    Case, provider/organisation prefixes (``nvidia/nvidia/x`` == ``nvidia/x`` == ``x``),
+    a ``#variant`` suffix and an implicit ``:latest`` tag do not make a different model."""
+    name = model.strip().casefold().split("#", 1)[0].rsplit("/", 1)[-1]
+    return name[: -len(":latest")] if name.endswith(":latest") else name
+
+
+def _independent_of(worker: Worker, author: Worker) -> Worker | None:
+    """``worker`` restricted to profiles whose model is not one the author can run, or ``None``."""
+    taken = {model_identity(p.model) for p in author.profiles}
+    profiles = tuple(p for p in worker.profiles if model_identity(p.model) not in taken)
+    if not profiles:
+        return None
+    if profiles == worker.profiles:
+        return worker
+    ids = {p.profile_id for p in profiles}
+    default = worker.default_profile_id if worker.default_profile_id in ids else min(
+        profiles, key=lambda p: (p.cost_rank, p.profile_id)).profile_id
+    return replace(
+        worker, profiles=profiles, default_profile_id=default,
+        estimator_profile_id=worker.estimator_profile_id if worker.estimator_profile_id in ids else None,
+    )
+
+
 class WorkerSelectorError(Exception):
     """Base for WorkerSelector domain errors."""
 
@@ -484,11 +516,17 @@ class NoEligibleWorkerError(WorkerSelectorError):
         request: WorkerSelectionRequest,
         *,
         diagnostics: tuple[ProviderSelectionDiagnostic, ...] = (),
+        same_model_worker_ids: tuple[str, ...] = (),
     ) -> None:
         super().__init__(
             "no eligible worker for required_capabilities="
             f"{set(request.required_capabilities)!r}"
+            + (
+                f"; not independent of the author (same model identity): {', '.join(same_model_worker_ids)}"
+                if same_model_worker_ids else ""
+            )
         )
+        self.same_model_worker_ids = same_model_worker_ids
         self.request = request
         self.diagnostics = diagnostics
 
@@ -544,7 +582,7 @@ class WorkerSelector:
     async def select(self, request: WorkerSelectionRequest) -> Worker:
         author = self._resolve_author(request.author_worker_id)
 
-        candidates = self._filter_by_capabilities_and_governance(request, author)
+        candidates, same_model = self._filter_by_capabilities_and_governance(request, author)
         assessed = request.complexity_assessment is not None or request.responsibility is not None
         diagnostics = await self._diagnose_candidate_providers(candidates, refresh_local=assessed)
         now = self._clock()
@@ -580,7 +618,7 @@ class WorkerSelector:
         )
 
         if not eligible:
-            raise NoEligibleWorkerError(request, diagnostics=diagnostics)
+            raise NoEligibleWorkerError(request, diagnostics=diagnostics, same_model_worker_ids=same_model)
 
         quota_pressure_by_provider = {d.provider: d.quota_pressure for d in diagnostics}
 
@@ -689,12 +727,12 @@ class WorkerSelector:
 
     def _filter_by_capabilities_and_governance(
         self, request: WorkerSelectionRequest, author: Worker | None
-    ) -> list[Worker]:
+    ) -> tuple[list[Worker], tuple[str, ...]]:
         excluded = set(request.excluded_worker_ids)
         if author is not None:
             # Absolute minimum guarantee: a worker never reviews itself.
             excluded.add(author.worker_id)
-        return [
+        candidates = [
             worker
             for worker in self._workers
             if worker.worker_id not in excluded
@@ -706,6 +744,15 @@ class WorkerSelector:
                 or any(p.quality_tier >= request.minimum_quality_tier for p in worker.profiles)
             )
         ]
+        if author is None:
+            return candidates, ()
+        # Absolute guarantee, like "never reviews itself": a reviewer running the
+        # author's model is not an independent review, whatever its worker_id.
+        independent = [(w, _independent_of(w, author)) for w in candidates]
+        return (
+            [kept for _, kept in independent if kept is not None],
+            tuple(w.worker_id for w, kept in independent if kept is None),
+        )
 
     async def _diagnose_candidate_providers(
         self, candidates: Sequence[Worker], *, refresh_local: bool = False,

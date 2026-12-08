@@ -290,6 +290,9 @@ workers:
     enabled: false
     provider: nvidia
     backend: opencode
+    # OpenCode has a verified translation only for unrestricted: declared here, per
+    # worker, as an explicit opt-in (an explicit project `standard` still refuses it).
+    permission_mode: unrestricted
     priority: 60
     capabilities: [development]
     default_profile_id: standard

@@ -136,7 +136,7 @@ REGISTRY_TWO_WORKERS = dedent(
         backend: claude_code
         capabilities: [development]
         profiles:
-          standard: {quality_tier: STANDARD, model: sonnet}
+          standard: {quality_tier: STANDARD, model: opus}
     """
 )
 

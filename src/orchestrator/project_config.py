@@ -257,11 +257,15 @@ def _is_inside_git_work_tree(path: Path) -> bool:
 
 
 class ExecutionConfig:
-    """Project-controlled worker execution permission policy (P12)."""
+    """Project-controlled worker execution permission policy (P12).
+
+    ``permission_mode=None`` means the project states no policy: each worker is
+    then launched in the mode its registry entry declares (``STANDARD`` when it
+    declares none). An ``aido.yaml`` must still state it explicitly."""
 
     __slots__ = ("permission_mode",)
 
-    def __init__(self, *, permission_mode: ExecutionPermissionMode) -> None:
+    def __init__(self, *, permission_mode: ExecutionPermissionMode | None) -> None:
         self.permission_mode = permission_mode
 
 

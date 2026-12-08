@@ -89,7 +89,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 
-from orchestrator.execution_policy import ExecutionPermissionMode
+from orchestrator.execution_policy import ExecutionPermissionMode, PermissionPolicyConflictError, resolve_permission_mode
 from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
 from orchestrator.local_inference import LocalAdmissionError, LocalCleanupError, LocalInferenceSupervisor
@@ -301,22 +301,40 @@ def _codex_permission_args(mode: ExecutionPermissionMode) -> list[str]:
     raise UnsupportedPermissionModeError("codex", mode)
 
 
-def validate_launchable_profiles(workers: Iterable[Worker]) -> None:
-    """Refuse, before any run, an enabled worker profile whose options the
-    launch-time translation would reject. ``_build_backend_args`` stays the
-    single source of truth; the error names the worker and the profile."""
+def launch_incompatibility(
+    worker: Worker,
+    project_mode: ExecutionPermissionMode | None = None,
+    default_mode: ExecutionPermissionMode | None = ExecutionPermissionMode.STANDARD,
+) -> str | None:
+    """Why ``worker`` could not be launched under this project policy, or ``None``.
+
+    The single launch-compatibility rule, shared by pre-run validation and by
+    runtime admission: the effective permission mode comes from
+    ``resolve_permission_mode`` and every profile goes through
+    ``_build_backend_args``, exactly as at launch."""
+    try:
+        mode = resolve_permission_mode(project_mode, worker.permission_mode, default_mode)
+    except PermissionPolicyConflictError as exc:
+        return str(exc)
+    for profile in worker.profiles:
+        try:
+            _build_backend_args(
+                worker.backend, profile.model, profile.reasoning_effort, mode, provider=worker.provider,
+            )
+        except RalphExecutionEngineError as exc:
+            return f"profile {profile.profile_id!r}: {exc}"
+    return None
+
+
+def validate_launchable_profiles(
+    workers: Iterable[Worker],
+    project_mode: ExecutionPermissionMode | None = None,
+    default_mode: ExecutionPermissionMode | None = ExecutionPermissionMode.STANDARD,
+) -> None:
+    """Refuse, before any run, an enabled worker the launch would reject."""
     for worker in workers:
-        if not worker.enabled:
-            continue
-        for profile in worker.profiles:
-            try:
-                _build_backend_args(
-                    worker.backend, profile.model, profile.reasoning_effort, provider=worker.provider,
-                )
-            except RalphExecutionEngineError as exc:
-                raise RalphExecutionEngineError(
-                    f"worker {worker.worker_id!r} profile {profile.profile_id!r}: {exc}"
-                ) from exc
+        if worker.enabled and (reason := launch_incompatibility(worker, project_mode, default_mode)) is not None:
+            raise RalphExecutionEngineError(f"worker {worker.worker_id!r}: {reason}")
 
 
 def _build_backend_args(
@@ -1237,6 +1255,7 @@ class RalphExecutionEngine:
         permission_mode: ExecutionPermissionMode | None = None,
         output_observer: OutputObserver | None = None,
         local_supervisor: LocalInferenceSupervisor | None = None,
+        default_permission_mode: ExecutionPermissionMode | None = None,
     ) -> None:
         # Optional progressive observation (P21-01): `(stream, text)`
         # per output line while the worker runs. Absent = old behavior.
@@ -1246,7 +1265,12 @@ class RalphExecutionEngine:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._run_subprocess = subprocess_runner or _default_subprocess_runner
         self._permission_mode = permission_mode
+        self._default_permission_mode = default_permission_mode
         self._local_supervisor = local_supervisor
+
+    def _effective_permission_mode(self, worker: Worker) -> ExecutionPermissionMode | None:
+        """Project policy, worker declaration and default, via the one shared rule."""
+        return resolve_permission_mode(self._permission_mode, worker.permission_mode, self._default_permission_mode)
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
         """Runs one Worker via Ralph. ``request.worker``'s Git identity
@@ -1286,6 +1310,10 @@ class RalphExecutionEngine:
             public_filter = ClaudePublicOutputFilter(observer)
             observer = public_filter.feed
         heartbeat = _guard_heartbeat(request.heartbeat_observer)
+        try:
+            effective_mode = self._effective_permission_mode(request.worker)
+        except PermissionPolicyConflictError as exc:
+            raise RalphLaunchError(f"worker {request.worker.worker_id!r}: {exc}") from exc
         git_sha_before = _git_head_sha(request.workspace)
         untracked_before = _list_untracked_files_with_hashes(request.workspace)
         events_before = _events_snapshot(request.workspace)
@@ -1301,7 +1329,7 @@ class RalphExecutionEngine:
             role=request.role,
             git_sha_before=git_sha_before,
             started_at=self._clock(),
-            permission_mode=self._permission_mode.value if self._permission_mode is not None else None,
+            permission_mode=effective_mode.value if effective_mode is not None else None,
         )
 
         runtime_dir = Path(tempfile.mkdtemp(prefix=f"ralph-exec-{request.execution_id}-"))
@@ -1331,7 +1359,7 @@ class RalphExecutionEngine:
                                 or request.role != "developer"
                                 or request.model != admission.profile.model
                                 or request.reasoning_effort != admission.profile.reasoning_effort
-                                or self._permission_mode is not ExecutionPermissionMode.STANDARD
+                                or effective_mode is not ExecutionPermissionMode.STANDARD
                             ):
                                 raise LocalAdmissionError("local execution requires a matching supervised selection")
                             try:
@@ -1495,7 +1523,7 @@ class RalphExecutionEngine:
 
     def _build_ralph_args(self, runtime_dir: Path, request: ExecutionRequest) -> list[str]:
         config_path, hats_path, prompt_path = _write_runtime_config(
-            runtime_dir, request, self._permission_mode
+            runtime_dir, request, self._effective_permission_mode(request.worker)
         )
         args = [self._ralph_binary, "run", "-a", "-q", "-c", str(config_path)]
         if hats_path is not None:

@@ -927,7 +927,7 @@ def _juno(**overrides) -> Worker:
         display_name="Juno",
         provider="mistral",
         backend="vibe",
-        model="vibe-default",
+        model="vibe-large",
         capabilities=frozenset({"developer"}),
         priority=60,
     )

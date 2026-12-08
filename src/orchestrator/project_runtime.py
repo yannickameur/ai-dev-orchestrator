@@ -78,7 +78,8 @@ from orchestrator.providers.opencode_nvidia_adapter import OpenCodeNvidiaAdapter
 from orchestrator.providers.ollama_adapter import OllamaAdapter
 from orchestrator.qa import QAPolicy, QARunStore
 from orchestrator.quota_manager import QuotaManager, QuotaPolicy
-from orchestrator.ralph_execution_engine import RalphExecutionEngine
+from orchestrator.execution_policy import ExecutionPermissionMode
+from orchestrator.ralph_execution_engine import RalphExecutionEngine, launch_incompatibility
 from orchestrator.validation import QualityGateRunner, ValidationStore
 from orchestrator.wait import WaitStore
 from orchestrator.worker_registry import WorkerRegistry
@@ -244,7 +245,12 @@ class ProjectRuntime:
 
         try:
             registry = worker_registry if worker_registry is not None else config.load_worker_registry()
-            enabled_workers = list(registry.enabled_workers())
+            # Runtime admission uses the same launch rule as validation: a worker the
+            # project's explicit policy makes unlaunchable is left out; the others stay.
+            enabled_workers = [
+                w for w in registry.enabled_workers()
+                if launch_incompatibility(w, config.execution.permission_mode) is None
+            ]
             adapters = (
                 provider_adapters if provider_adapters is not None
                 else resolve_provider_adapters({w.provider for w in enabled_workers})
@@ -253,7 +259,7 @@ class ProjectRuntime:
             quota_manager = QuotaManager(adapters, QuotaPolicy(state_ttl=timedelta(minutes=2)), clock=clock)
             supervisor = (
                 LocalInferenceSupervisor.from_environment()
-                if config.execution.permission_mode.value == "standard" else None
+                if config.execution.permission_mode is not ExecutionPermissionMode.UNRESTRICTED else None
             )
             worker_selector = WorkerSelector(
                 enabled_workers, quota_manager, registry.selection_policy, clock=clock, local_supervisor=supervisor,
@@ -263,6 +269,7 @@ class ProjectRuntime:
             # never inherited from host-global CLI configuration.
             execution_engine = RalphExecutionEngine(
                 execution_store, clock=clock, permission_mode=config.execution.permission_mode,
+                default_permission_mode=ExecutionPermissionMode.STANDARD,
                 subprocess_runner=subprocess_runner, local_supervisor=supervisor,
             )
             gate_runner = QualityGateRunner(validation_store, clock=clock)

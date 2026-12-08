@@ -67,6 +67,7 @@ from orchestrator.project_state import (
     ProjectStateError, UnknownMVPError, UnknownProjectError, WorkItem, WorkItemStatus,
 )
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager, QuotaPolicy
+from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.ralph_execution_engine import RalphExecutionEngineError, validate_launchable_profiles
 from orchestrator.worker_registry import UnknownWorkerError, WorkerRegistry, WorkerRegistryError
 
@@ -99,13 +100,15 @@ class EngineConfigError(EngineError):
     API key for an enabled worker whose provider factory requires one)."""
 
 
-def validate_worker_registry(registry: WorkerRegistry) -> None:
+def validate_worker_registry(
+    registry: WorkerRegistry, project_permission_mode: ExecutionPermissionMode | None = None,
+) -> None:
     """Public pre-run check, shared with embedding applications: refuses an
     enabled worker profile whose options the launch-time translation would
     reject (e.g. ``reasoning_effort`` on the OpenCode backend). Raises
     ``EngineConfigError``; touches no provider and no state."""
     try:
-        validate_launchable_profiles(registry.enabled_workers())
+        validate_launchable_profiles(registry.enabled_workers(), project_permission_mode)
     except RalphExecutionEngineError as exc:
         raise EngineConfigError(str(exc)) from exc
 
@@ -387,8 +390,8 @@ class OrchestratorEngine:
         side effect. Exactly what ``aido validate`` already checks."""
         registry = self._load_worker_registry()
         enabled = registry.enabled_workers()
-        validate_worker_registry(registry)
         cfg = self._config
+        validate_worker_registry(registry, cfg.execution.permission_mode)
         return ProjectSnapshot(
             project_id=cfg.project.id,
             name=cfg.project.name,
@@ -399,7 +402,7 @@ class OrchestratorEngine:
             qa_command_count=len(cfg.qa_commands),
             enabled_worker_count=len(enabled),
             providers=tuple(sorted({w.provider for w in enabled})),
-            permission_mode=cfg.execution.permission_mode.value,
+            permission_mode=cfg.execution.permission_mode.value if cfg.execution.permission_mode else "per_worker",
             base_branch=cfg.git.base_branch,
         )
 
