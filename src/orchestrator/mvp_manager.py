@@ -1773,13 +1773,16 @@ class MVPManager:
             ]
             last_dev = relevant[-1] if relevant else None
 
-        if last_dev is not None and last_dev.status is ExecutionStatus.SUCCEEDED:
+        phase, dev_a_handoff = self._pending_dev_phase(work_item.work_item_id)
+        # A succeeded last developer run means "resume QA only" unless DEV B still owes its
+        # independent review (e.g. it was blocked for lack of an independent reviewer): the
+        # review is never skipped, DEV B is selected again under the same independence rule.
+        if last_dev is not None and last_dev.status is ExecutionStatus.SUCCEEDED and phase != "dev_b":
             project = self._project_state_store.get_project(mvp.project_id)
             return await self._resume_qa_only(
                 project=project, mvp_id=mvp_id, work_item=work_item, on_event=on_event,
             )
 
-        phase, dev_a_handoff = self._pending_dev_phase(work_item.work_item_id)
         prefer_not = frozenset({last_dev.worker_id}) if last_dev is not None else frozenset()
         resume_context = self._build_resume_context(work_item.work_item_id)
         if phase == "dev_b":
