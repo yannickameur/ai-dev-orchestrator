@@ -33,6 +33,7 @@ from orchestrator.engine import (
     ProjectSnapshot,
     ProjectStatusSnapshot,
 )
+from dataclasses import replace
 from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.git_governance import LocalGitWorkspace
 from orchestrator.project_state import ProjectStateStore
@@ -145,7 +146,7 @@ REGISTRY_TWO_WORKERS = dedent(
         backend: claude_code
         capabilities: [development]
         profiles:
-          standard: {quality_tier: STANDARD, model: sonnet}
+          standard: {quality_tier: STANDARD, model: opus}
     """
 )
 
@@ -226,9 +227,10 @@ def _worker_registry(*worker_ids: str) -> WorkerRegistry:
     return WorkerRegistry([
         Worker.with_single_profile(
             worker_id=worker_id, display_name=worker_id.title(), provider="anthropic",
-            backend="claude_code", model="sonnet", capabilities=["development"],
+            backend="claude_code", model="sonnet" if index == 0 else f"sonnet-{worker_id}",
+            capabilities=["development"],
         )
-        for worker_id in worker_ids
+        for index, worker_id in enumerate(worker_ids)
     ])
 
 
@@ -277,12 +279,16 @@ class TestValidate:
 
 class TestValidateRejectsUnlaunchableProfiles:
     @staticmethod
-    def _engine(tmp_path: Path, **worker_fields) -> OrchestratorEngine:
-        config_path = _write_config(tmp_path, include_workers_section=False)
+    def _engine(
+        tmp_path: Path, *, permission_mode=ExecutionPermissionMode.UNRESTRICTED, **worker_fields,
+    ) -> OrchestratorEngine:
+        # The project states no restriction stronger than the worker's declaration.
+        config_path = _write_config(tmp_path, include_workers_section=False, permission_mode="unrestricted")
         worker = Worker.with_single_profile(
             worker_id="vivi", display_name="Vivi", provider="nvidia", backend="opencode",
             model="nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", capabilities=["development"], **worker_fields,
         )
+        worker = replace(worker, permission_mode=permission_mode)
         return OrchestratorEngine.open(str(config_path), worker_registry=WorkerRegistry([worker]))
 
     def test_unsupported_reasoning_effort_is_refused_before_launch(self, tmp_path: Path) -> None:
@@ -294,6 +300,26 @@ class TestValidateRejectsUnlaunchableProfiles:
 
     def test_disabled_worker_is_not_checked(self, tmp_path: Path) -> None:
         self._engine(tmp_path, reasoning_effort="high", enabled=False).validate()
+
+    def test_opencode_worker_without_declared_permission_is_refused_cleanly(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path, include_workers_section=False)  # states `standard`
+        worker = replace(Worker.with_single_profile(
+            worker_id="vivi", display_name="Vivi", provider="nvidia", backend="opencode",
+            model="nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", capabilities=["development"],
+        ), permission_mode=None)
+        engine = OrchestratorEngine.open(str(config_path), worker_registry=WorkerRegistry([worker]))
+        with pytest.raises(EngineConfigError, match="vivi.*standard"):
+            engine.validate()
+
+    def test_explicit_standard_project_refuses_a_worker_declared_unrestricted(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path, include_workers_section=False)  # states `standard`
+        worker = replace(Worker.with_single_profile(
+            worker_id="vivi", display_name="Vivi", provider="nvidia", backend="opencode",
+            model="nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", capabilities=["development"],
+        ), permission_mode=ExecutionPermissionMode.UNRESTRICTED)
+        engine = OrchestratorEngine.open(str(config_path), worker_registry=WorkerRegistry([worker]))
+        with pytest.raises(EngineConfigError, match="restricts execution to 'standard'"):
+            engine.validate()
 
 
 class TestWorkers:

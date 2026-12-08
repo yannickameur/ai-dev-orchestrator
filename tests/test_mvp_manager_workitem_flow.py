@@ -130,7 +130,7 @@ def _counting_id_factory():
 def _worker(worker_id: str, *, provider: str = "anthropic", backend: str = "claude_code", priority: int = 0) -> Worker:
     return Worker.with_single_profile(
         worker_id=worker_id, display_name=worker_id.title(), provider=provider, backend=backend,
-        model="m", capabilities=frozenset({"developer"}), priority=priority,
+        model=f"m-{worker_id}", capabilities=frozenset({"developer"}), priority=priority,
     )
 
 
@@ -503,7 +503,7 @@ class TestWorkItemNominalFlow:
                     cgroup_current_bytes=0, ancestor_headroom_bytes=None, timeout_seconds=90,
                 )
                 return 200, json.dumps(sample).encode()
-            models = [{"name": workers[0].profile().model, "digest": digest}] if url.endswith("/api/tags") else []
+            models = [{"name": w.profile().model, "digest": digest} for w in workers[:2]] if url.endswith("/api/tags") else []
             return 200, json.dumps({"models": models}).encode()
 
         stack = _new_stack(
@@ -1930,7 +1930,7 @@ class TestOnEventFineGrainedEvents:
         assert dev_a_selected.backend == "claude_code"
         assert dev_a_selected.profile_id == "default"
         assert dev_a_selected.quality_tier == "STANDARD"
-        assert dev_a_selected.model == "m"
+        assert dev_a_selected.model == "m-alice"
         assert dev_a_selected.reasoning_effort is None  # never fabricated
         assert dev_a_selected.execution_id is not None
         assert by_kind["dev_a.started"].execution_id == dev_a_selected.execution_id

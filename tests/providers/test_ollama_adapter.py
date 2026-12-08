@@ -233,7 +233,8 @@ def _selection_workers(*, second_local: bool = True) -> list[Worker]:
     if second_local:
         workers.append(Worker.with_single_profile(
             worker_id="qwen_reviewer", display_name="Qwen Reviewer", provider="ollama", backend="codex",
-            model="qwen3.5:9b", capabilities={"development"}, priority=9,
+            # a distinct model: the same one would not be an independent review
+            model="qwen3.5:4b", capabilities={"development"}, priority=9,
         ))
     workers.extend([
         Worker.with_single_profile(
@@ -261,7 +262,7 @@ def _selection_manager(get) -> QuotaManager:
 
 def test_local_preference_selects_distinct_qwen_workers_with_cloud_available() -> None:
     async def get(url: str, timeout: float):
-        return 200, b'{"models":[{"name":"qwen3.5:9b"}]}'
+        return 200, b'{"models":[{"name":"qwen3.5:9b"},{"name":"qwen3.5:4b"}]}'
 
     selector = WorkerSelector(
         _selection_workers(), _selection_manager(get),

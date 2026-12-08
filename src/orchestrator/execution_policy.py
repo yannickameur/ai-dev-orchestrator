@@ -54,3 +54,28 @@ class ExecutionPermissionMode(str, Enum):
             f"invalid execution permission mode {value!r} — must be one of "
             f"{[m.value for m in cls]!r}"
         )
+
+
+class PermissionPolicyConflictError(ValueError):
+    """A worker's declared permission mode contradicts an explicit project restriction."""
+
+
+def resolve_permission_mode(
+    project_mode: ExecutionPermissionMode | None,
+    worker_mode: ExecutionPermissionMode | None,
+    default: ExecutionPermissionMode | None = None,
+) -> ExecutionPermissionMode | None:
+    """The one place deciding the mode a worker is launched in.
+
+    ``project_mode`` is the project's *stated* policy (``None``: it states none);
+    ``worker_mode`` is what the operator declared for that worker in the registry
+    (``None``: nothing declared). An explicit ``STANDARD`` project restriction is a
+    ceiling that a worker declared ``UNRESTRICTED`` can never raise: that is a
+    conflict, never a silent downgrade of the restriction or upgrade of the worker.
+    A worker declared ``STANDARD`` stays restricted even in an unrestricted project.
+    """
+    if project_mode is ExecutionPermissionMode.STANDARD and worker_mode is ExecutionPermissionMode.UNRESTRICTED:
+        raise PermissionPolicyConflictError(
+            "the project restricts execution to 'standard' but this worker is declared 'unrestricted'"
+        )
+    return worker_mode or project_mode or default

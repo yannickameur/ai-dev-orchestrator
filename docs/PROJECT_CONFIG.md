@@ -295,6 +295,33 @@ remains, selection falls back to the existing cloud pool. A hard
   bypass-permission ("YOLO") execution, where the backend honestly
   supports it.
 
+### Who decides the effective mode
+
+The engine owns the effective permission policy; a frontend states none and
+chooses nothing by provider. For each worker the mode is, in order:
+
+1. the project's `execution.permission_mode`, when it states one;
+2. otherwise the worker's own `permission_mode` in the operator's worker
+   registry (`standard` or `unrestricted`, an explicit opt-in per worker);
+3. otherwise `standard`.
+
+An explicit project `standard` is a ceiling: a worker declared `unrestricted`
+is then refused with a clear message, never silently upgraded or downgraded,
+and the other workers stay eligible. A worker declared `standard` is never
+raised to `unrestricted`. `aido validate` and `aido run` apply the same rule
+(`ralph_execution_engine.launch_incompatibility`). The OpenCode backend only
+has a verified translation for `unrestricted`, so an OpenCode worker must
+declare it.
+
+### Independent review
+
+A reviewer (DEV B) must not run the author's model: two workers on the same
+effective model (case, provider prefix, `#variant` and `:latest` ignored) are
+not an independent review, whatever their `worker_id` or provider. Such
+reviewers are excluded; without any other eligible model the WorkItem waits
+or is blocked with the cause and stays resumable. No paid provider or free
+tier is used as an implicit fallback.
+
 **Security warning:** `unrestricted` mode can let a worker process run
 shell commands and touch the filesystem broadly, as the current OS user,
 without per-action approval. Only use it in a workspace you trust and

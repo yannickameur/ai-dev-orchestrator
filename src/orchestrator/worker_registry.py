@@ -40,6 +40,7 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
+from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.worker_selector import (
     ExecutionProfile, LocalQualification, QualityTier, UnknownWorkerError, Worker,
     WorkerResponsibility, WorkerSelectionPolicy,
@@ -194,12 +195,19 @@ def _parse_worker(data: Any) -> Worker:
     if estimator_profile_id is not None and not isinstance(estimator_profile_id, str):
         raise InvalidWorkerConfigError(f"{context}: estimator_profile_id must be a string or null")
 
+    permission_mode = data.get("permission_mode")
+    if permission_mode is not None:
+        try:
+            permission_mode = ExecutionPermissionMode.parse(permission_mode)
+        except ValueError as exc:
+            raise InvalidWorkerConfigError(f"{context}: {exc}") from exc
+
     try:
         return Worker(
             worker_id=worker_id, display_name=display_name, provider=provider, backend=backend,
             capabilities=frozenset(capabilities), priority=priority, enabled=enabled,
             profiles=profiles, default_profile_id=default_profile_id,
-            estimator_profile_id=estimator_profile_id,
+            estimator_profile_id=estimator_profile_id, permission_mode=permission_mode,
         )
     except (ValueError, TypeError) as exc:
         raise InvalidWorkerConfigError(f"{context}: {exc}") from exc
