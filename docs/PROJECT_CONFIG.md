@@ -151,17 +151,6 @@ workers:
 
 execution:
   permission_mode: standard    # standard | unrestricted — see below
-  # Kiro is disabled in the worker registry by default. To opt in, enable
-  # its single worker and confirm these facts for the account used by whoami:
-  # kiro_free_confirmed: true
-  # kiro_no_paid_credits_confirmed: true
-  # kiro_cli: kiro-cli
-  # kiro_trust_all_tools: false
-  # kiro_model_catalogue:
-  #   - {model_id: qwen3-coder-next, context_window_tokens: 262144, rate_multiplier: 1.0}
-  # kiro_usage_snapshot: /absolute/path/to/kiro-usage.json
-  # kiro_credit_bounds:
-  #   - {model_id: qwen3-coder-next, max_credits: 1.0}  # operator-set conservative bound
 
 git:
   base_branch: main            # optional, defaults to "main"
@@ -205,37 +194,6 @@ example with no machine-specific absolute paths, using
 `permission_mode: standard`. `unrestricted` is never the example/default
 recommendation; a user changes it intentionally, in their own copy, after
 reading the security warning below.
-
-### Kiro Free routing
-
-The packaged registry contains one disabled `kiro` worker with `standard`
-(`qwen3-coder-next`), `auto`, and complex Sonnet profiles. Enabling it is an explicit opt-in.
-Both Free and no paid credits confirmations default to false. The engine
-requires these project attestations, a successful `kiro-cli whoami`, and a
-fresh native `kiro-cli chat --v3 --list-models --format json` inventory before
-launch. If any check fails or the exact selected model disappears, Kiro is
-ineligible and ordinary worker fallback applies. The configurable catalogue
-supplies missing metadata for models returned by the native inventory; it
-cannot revive a retired model. `context_window_tokens` is a model limit and
-`rate_multiplier` is a relative Kiro credit weight, never EUR or token cost.
-Kiro routing additionally requires a fresh account-bound native usage snapshot
-and a conservative per-model credit bound. Sonnet is considered only for
-complex work when the native catalogue reports its 1.30 multiplier. See
-`docs/KIRO_CLI_CONTRACT.md` for the snapshot format and calendar arithmetic.
-Use the values observed for your CLI/account; the commented entry in the
-example is illustrative, not a live price or guaranteed model inventory.
-
-The CLI has no safe machine-readable Free tier or remaining-credits probe.
-Credits consumed, credits remaining, and reset time therefore remain unknown
-in provider state. Do not use positional headless `/usage`: it can consume
-credits. The engine does not infer a zero balance from an unknown value or
-automatically consume a reset credit. Exhaustion and authentication errors
-make Kiro unavailable. Rate limit, network, and model errors are reported as
-distinct reasons. The current ranking uses configured priority, quality tier,
-and cost rank plus any quota pressure actually observed; Kiro's credit
-pressure, performance, current load, and privacy score are unmeasured, so no
-score is invented. Concurrent Kiro runs are serialized within one engine
-process. Operators running separate engine processes must coordinate them.
 
 ## Path semantics
 

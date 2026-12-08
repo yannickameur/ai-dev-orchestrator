@@ -29,7 +29,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-import math
 from enum import Enum
 from typing import Iterable
 
@@ -55,9 +54,6 @@ class UnavailabilityReason(str, Enum):
 
     QUOTA_EXHAUSTED = "quota_exhausted"
     AUTH_ERROR = "auth_error"
-    RATE_LIMITED = "rate_limited"
-    NETWORK_ERROR = "network_error"
-    MODEL_ERROR = "model_error"
     PROVIDER_ERROR = "provider_error"
     UNKNOWN = "unknown"
 
@@ -116,45 +112,6 @@ class QuotaWindow:
             )
         if self.reset_at is not None:
             _require_aware(self.reset_at, field_name="QuotaWindow.reset_at")
-
-
-@dataclass(frozen=True, slots=True)
-class MonthlyCredits:
-    """Account-bound native balance observation and its daily pacing inputs.
-
-    Calendar dates are interpreted in the reset timestamp's timezone. A
-    partial current day counts as one day; the reset date is excluded.
-    """
-
-    account: str
-    remaining: float
-    reset_at: datetime
-    observed_at: datetime
-    expires_at: datetime
-    day_start_remaining: float
-    reserved_today: float = 0.0
-
-    def __post_init__(self) -> None:
-        _require_non_empty(self.account, field_name="MonthlyCredits.account")
-        for name in ("reset_at", "observed_at", "expires_at"):
-            _require_aware(getattr(self, name), field_name=f"MonthlyCredits.{name}")
-        for name in ("remaining", "day_start_remaining", "reserved_today"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                raise ValueError(f"MonthlyCredits.{name} must be finite and non-negative")
-        if self.day_start_remaining < self.remaining or self.expires_at <= self.observed_at:
-            raise ValueError("invalid monthly credit observation")
-
-    def pacing(self, now: datetime) -> tuple[int, float, float] | None:
-        _require_aware(now, field_name="now")
-        local_now = now.astimezone(self.reset_at.tzinfo)
-        if (not self.observed_at <= now < self.expires_at or now >= self.reset_at
-                or local_now.date() != self.observed_at.astimezone(self.reset_at.tzinfo).date()):
-            return None
-        days = max(1, (self.reset_at.date() - local_now.date()).days)
-        # The day-start balance anchors allowance across repeated observations.
-        allowance = self.day_start_remaining / days
-        return days, allowance, max(0.0, allowance - (self.day_start_remaining - self.remaining) - self.reserved_today)
 
 
 class ResetCreditStatus(str, Enum):
@@ -235,13 +192,9 @@ class ProviderState:
     reset_credits: tuple[ResetCredit, ...] = ()
     # None means unknown or unreported. An empty set is an observed inventory.
     installed_models: frozenset[str] | None = None
-    model_context_windows: tuple[tuple[str, int], ...] = ()
     loaded_models: frozenset[str] | None = None
     installed_digests: tuple[tuple[str, str], ...] = ()
     inference_capacity: InferenceCapacity | None = None
-    monthly_credits: MonthlyCredits | None = None
-    model_rate_multipliers: tuple[tuple[str, float], ...] = ()
-    model_credit_bounds: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         _require_non_empty(self.provider, field_name="ProviderState.provider")

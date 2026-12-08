@@ -64,13 +64,12 @@ from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from orchestrator.local_inference import LocalAdmission, LocalInferenceSupervisor
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
-from orchestrator.providers.contracts import InferenceCapacity, MonthlyCredits, QuotaWindow
+from orchestrator.providers.contracts import InferenceCapacity, QuotaWindow
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND, normalize_model_name
 
 
 if TYPE_CHECKING:
     from orchestrator.complexity_estimation import ComplexityAssessment
-    from orchestrator.execution_store import ExecutionStore
 
 
 def _require_non_empty_str(value: object, *, field_name: str) -> None:
@@ -452,15 +451,8 @@ class ProviderSelectionDiagnostic:
     reset_at: tuple[datetime, ...] = ()
     quota_pressure: float | None = None
     installed_models: frozenset[str] | None = None
-    model_context_windows: tuple[tuple[str, int], ...] = ()
     installed_digests: tuple[tuple[str, str], ...] = ()
     inference_capacity: InferenceCapacity | None = None
-    days_remaining: int | None = None
-    daily_credit_allowance: float | None = None
-    daily_credit_remaining: float | None = None
-    monthly_credits: MonthlyCredits | None = None
-    model_credit_bounds: tuple[tuple[str, float], ...] = ()
-    model_rate_multipliers: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "reset_at", tuple(sorted(self.reset_at)))
@@ -537,7 +529,6 @@ class WorkerSelector:
         policy: WorkerSelectionPolicy | None = None,
         *, clock: Callable[[], datetime] | None = None,
         local_supervisor: LocalInferenceSupervisor | None = None,
-        execution_store: ExecutionStore | None = None,
     ) -> None:
         self._workers = list(workers)
         self._by_id: dict[str, Worker] = {}
@@ -549,7 +540,6 @@ class WorkerSelector:
         self._policy = policy or WorkerSelectionPolicy()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._local_supervisor = local_supervisor
-        self._execution_store = execution_store
 
     async def select(self, request: WorkerSelectionRequest) -> Worker:
         author = self._resolve_author(request.author_worker_id)
@@ -575,50 +565,12 @@ class WorkerSelector:
                     worker = self._with_qualified_profile(worker, request, diagnostic)
                 if worker is None:
                     continue
-            elif worker.provider == "kiro":
-                models = diagnostic.installed_models
-                if not models:
-                    continue
-                pacing = diagnostic.monthly_credits.pacing(now) if diagnostic.monthly_credits else None
-                if pacing is None:
-                    by_provider[worker.provider] = replace(diagnostic, available=False, reason="credit_balance_unknown")
-                    continue
-                budget = (request.complexity_assessment.context_budget_tokens
-                          if request.complexity_assessment is not None else None)
-                contexts = dict(diagnostic.model_context_windows)
-                bounds = dict(diagnostic.model_credit_bounds)
-                multipliers = dict(diagnostic.model_rate_multipliers)
-                remaining = diagnostic.daily_credit_remaining
-                minimum = max(
-                    request.minimum_quality_tier or QualityTier.SIMPLE,
-                    request.complexity_assessment.minimum_quality_tier
-                    if request.complexity_assessment is not None else QualityTier.SIMPLE,
-                )
-                profiles = tuple(p for p in worker.profiles if p.model in models and
-                                 (budget is None or contexts.get(p.model, 0) >= budget) and
-                                 ("sonnet" not in p.model.lower() or
-                                  minimum >= QualityTier.COMPLEX and
-                                  multipliers.get(p.model) == 1.30) and
-                                 p.model in bounds and bounds[p.model] <= remaining)
-                if not profiles or not any(p.quality_tier >= minimum for p in profiles):
-                    by_provider[worker.provider] = replace(diagnostic, available=False, reason="credit_budget_unknown_or_exceeded")
-                    continue
-                default = worker.default_profile_id
-                if default not in {p.profile_id for p in profiles if p.quality_tier >= minimum}:
-                    default = min((p for p in profiles if p.quality_tier >= minimum),
-                                  key=lambda p: (p.cost_rank, p.profile_id)).profile_id
-                if len(profiles) != len(worker.profiles) or default != worker.default_profile_id:
-                    worker = replace(worker, profiles=profiles, default_profile_id=default,
-                                     estimator_profile_id=worker.estimator_profile_id if worker.estimator_profile_id in {p.profile_id for p in profiles} else None)
             eligible.append(worker)
 
         eligible_providers = {worker.provider for worker in eligible}
         diagnostics = tuple(
-            by_provider[diagnostic.provider] if diagnostic.provider in by_provider and
-            not by_provider[diagnostic.provider].available else
             replace(diagnostic, available=False, reason=(
                 "model_inventory_unknown" if diagnostic.installed_models is None
-                else "no_current_kiro_model" if diagnostic.provider == "kiro"
                 else "local_supervisor_unavailable" if assessed and self._local_supervisor is None
                 else "no_qualified_ollama_profile" if assessed else "no_eligible_ollama_profile"
             ))
@@ -783,23 +735,7 @@ class WorkerSelector:
                 reason = "available" if available else (
                     result.availability.reason.value if result.availability.reason else "unknown"
                 )
-                if provider == "kiro" and result.monthly_credits is None and reason == "unknown":
-                    reason = "credit_balance_unknown"
                 reset_at = tuple(w.reset_at for w in result.quota_windows if w.reset_at is not None)
-                pacing = result.monthly_credits.pacing(self._clock()) if provider == "kiro" and result.monthly_credits else None
-                remaining = pacing[2] if pacing else None
-                if remaining is not None and self._execution_store is not None:
-                    credits = result.monthly_credits
-                    if not self._execution_store.kiro_observation_current(
-                        credits.account, credits.reset_at, self._clock(), credits.observed_at,
-                        credits.remaining, credits.day_start_remaining,
-                    ):
-                        available = False
-                        reason = "credit_balance_unknown"
-                        remaining = None
-                    else:
-                        remaining = max(0.0, remaining - self._execution_store.kiro_reserved_today(
-                            credits.account, credits.reset_at, self._clock()))
                 diagnostics.append(
                     ProviderSelectionDiagnostic(
                         provider=provider,
@@ -810,14 +746,8 @@ class WorkerSelector:
                             _known_quota_pressure(result.quota_windows) if available else None
                         ),
                         installed_models=result.installed_models,
-                        model_context_windows=result.model_context_windows,
                         installed_digests=result.installed_digests,
                         inference_capacity=result.inference_capacity,
-                        monthly_credits=result.monthly_credits,
-                        model_credit_bounds=result.model_credit_bounds,
-                        model_rate_multipliers=result.model_rate_multipliers,
-                        **({"days_remaining": pacing[0], "daily_credit_allowance": pacing[1],
-                            "daily_credit_remaining": remaining} if pacing is not None else {}),
                     )
                 )
         return tuple(diagnostics)
