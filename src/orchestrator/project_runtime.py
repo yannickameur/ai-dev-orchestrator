@@ -73,6 +73,7 @@ from orchestrator.providers.claude_code_adapter import ClaudeCodeAdapter
 from orchestrator.providers.codex_adapter import CodexAdapter
 from orchestrator.providers.gravity_adapter import GravityAdapter
 from orchestrator.providers.mistral_vibe_adapter import MistralVibeAdapter
+from orchestrator.providers.nvidia_adapter import NvidiaOpenCodeAdapter
 from orchestrator.providers.ollama_adapter import OllamaAdapter
 from orchestrator.qa import QAPolicy, QARunStore
 from orchestrator.quota_manager import QuotaManager, QuotaPolicy
@@ -98,6 +99,7 @@ _PROVIDER_ADAPTER_FACTORIES: dict[str, Callable[[], ProviderAdapter]] = {
     "openai": CodexAdapter,
     "mistral": MistralVibeAdapter,
     "gravity": GravityAdapter,
+    "nvidia": NvidiaOpenCodeAdapter,
     "ollama": OllamaAdapter,
 }
 
