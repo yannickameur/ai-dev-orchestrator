@@ -118,3 +118,4 @@ class OllamaAdapter(ProviderAdapter):
             observed_at=observed_at,
             quota_windows=(),
         )
+OLLAMA_BACKEND = "codex"

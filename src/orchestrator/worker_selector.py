@@ -61,6 +61,7 @@ from datetime import datetime
 from enum import Enum, IntEnum
 from typing import Callable, Iterable, Sequence
 
+from orchestrator.execution_store import ExecutionStore
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager
 from orchestrator.providers.contracts import QuotaWindow
 
@@ -375,6 +376,7 @@ class WorkerSelectionRequest:
     excluded_worker_ids: frozenset[str] = field(default_factory=frozenset)
     minimum_quality_tier: QualityTier | None = None
     complexity_assessment: str = "UNKNOWN"
+    work_item_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -489,6 +491,7 @@ class WorkerSelector:
         policy: WorkerSelectionPolicy | None = None,
         clock: Clock | None = None,
         local_supervisor: object | None = None,
+        execution_store: ExecutionStore | None = None,
     ) -> None:
         self._workers = list(workers)
         self._by_id: dict[str, Worker] = {}
@@ -500,6 +503,7 @@ class WorkerSelector:
         self._policy = policy or WorkerSelectionPolicy()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._local_supervisor = local_supervisor
+        self._execution_store = execution_store
 
     async def select(self, request: WorkerSelectionRequest) -> Worker:
         author = self._resolve_author(request.author_worker_id)
