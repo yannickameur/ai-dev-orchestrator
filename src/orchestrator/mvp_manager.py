@@ -149,12 +149,14 @@ from orchestrator.engine_events import EngineEvent, FailureDiagnostic
 from orchestrator.execution_store import ExecutionRecord, ExecutionStatus, ExecutionStore
 from orchestrator.git_governance import (
     RALPH_RUNTIME_NOISE_PREFIXES,
+    GitCommandError,
     GitGovernanceError,
     GitGovernanceService,
     GitWorkItemRecord,
     GitWorkItemStatus,
     LocalGitWorkspace,
     MergeEligibilityResult,
+    NotAGitRepositoryError,
     PendingMergeBlockedError,
 )
 from orchestrator.handoff import HandoffRecord, HandoffStore
@@ -505,6 +507,32 @@ class MVPManager:
     def _qa_enabled(self) -> bool:
         return self._qa_engine is not None and self._qa_run_store is not None
 
+    def _scoped_instruction_block(
+        self, work_item: WorkItem, *, workspace: str | Path, base_sha: str | None, phase: str,
+    ) -> str:
+        if work_item.instruction_scope is None:
+            return ""
+        if self._git_governance_service is None or base_sha is None:
+            raise MVPManagerError(f"{work_item.work_item_id}: scoped instructions require a governed Git base SHA")
+        role = "review" if phase == "dev_b" else "dev"
+        paths = ["AGENTS.md", f"resources/roles/{role}/AGENTS.md"]
+        if work_item.instruction_scope == "frontend":
+            paths.extend(("resources/roles/ux/AGENTS.md", "resources/roles/ui/AGENTS.md"))
+        guides = []
+        for path in paths:
+            try:
+                blob = self._git_governance_service.read_file_at(workspace, ref=base_sha, path=path)
+                if blob is None:
+                    raise ValueError("missing from committed base")
+                content = blob.decode("utf-8")
+            except (GitCommandError, NotAGitRepositoryError, OSError, UnicodeError, ValueError) as exc:
+                raise MVPManagerError(
+                    f"{work_item.work_item_id}: cannot load required {phase} guide {path!r} "
+                    f"at governed base {base_sha}: {exc}"
+                ) from exc
+            guides.append(f"{path}:\n{content.rstrip()}")
+        return "Scoped phase guides from governed base:\n" + "\n\n".join(guides) + "\n\n"
+
     async def run_next_work_item(
         self, mvp_id: str, *, on_event: Callable[[EngineEvent], None] | None = None,
     ) -> WorkItemRunResult | None:
@@ -794,8 +822,6 @@ class MVPManager:
                 logger.warning("%s delivery failed; ignored", kind, exc_info=True)
 
         timeout_seconds = self._timeout_seconds
-        if worker.backend == "kiro" and timeout_seconds == DEFAULT_TIMEOUT_SECONDS:
-            timeout_seconds = 600.0
         qualification = profile.local_qualification if worker.provider == "ollama" else None
         if qualification is not None:
             timeout_seconds = min(timeout_seconds, qualification.timeout_seconds)
@@ -922,6 +948,15 @@ class MVPManager:
             dev_profile = dev_worker.profile()
             dev_model, dev_reasoning_effort = dev_profile.model, dev_profile.reasoning_effort
 
+        scoped_block = self._scoped_instruction_block(
+            work_item, workspace=project.workspace, base_sha=base_sha,
+            phase="dev_fix" if is_rework else "dev_a",
+        )
+        review_block = (
+            self._scoped_instruction_block(work_item, workspace=project.workspace, base_sha=base_sha, phase="dev_b")
+            if not is_rework else ""
+        )
+
         # Every prerequisite above succeeded — this attempt genuinely
         # begins only now.
         self._project_state_store.mark_mvp_running(mvp_id)
@@ -948,7 +983,7 @@ class MVPManager:
             dev_result, dev_diagnostic = await self._run_development(
                 project=project, mvp_id=mvp_id, work_item=work_item, worker=dev_worker,
                 model=dev_model, reasoning_effort=dev_reasoning_effort,
-                instructions=_build_dev_instructions(
+                instructions=scoped_block + _build_dev_instructions(
                     work_item, resume_context=fix_context, triage=self._triage_for(work_item.work_item_id),
                 ),
                 phase="dev_fix", on_event=on_event,
@@ -973,7 +1008,7 @@ class MVPManager:
         dev_a_result, dev_a_diagnostic = await self._run_development(
             project=project, mvp_id=mvp_id, work_item=work_item, worker=dev_worker,
             model=dev_model, reasoning_effort=dev_reasoning_effort,
-            instructions=_build_dev_instructions(work_item, resume_context=resume_context),
+            instructions=scoped_block + _build_dev_instructions(work_item, resume_context=resume_context),
             phase="dev_a", on_event=on_event,
         )
         if dev_a_result.record.status is not ExecutionStatus.SUCCEEDED:
@@ -1017,12 +1052,12 @@ class MVPManager:
         return await self._run_dev_b_onward(
             project=project, mvp_id=mvp_id, work_item=work_item, dev_a_worker_id=dev_worker.worker_id,
             dev_b_worker=dev_b_worker, head_after_a=head_after_a, base_sha=base_sha or head_after_a,
-            on_event=on_event,
+            scoped_block=review_block, on_event=on_event,
         )
 
     async def _run_dev_b_onward(
         self, *, project: Project, mvp_id: str, work_item: WorkItem, dev_a_worker_id: str,
-        dev_b_worker: Worker, head_after_a: str, base_sha: str,
+        dev_b_worker: Worker, head_after_a: str, base_sha: str, scoped_block: str,
         on_event: Callable[[EngineEvent], None] | None = None,
         resume_context: str | None = None,
     ) -> WorkItemRunResult:
@@ -1035,7 +1070,7 @@ class MVPManager:
         dev_b_result, dev_b_diagnostic = await self._run_development(
             project=project, mvp_id=mvp_id, work_item=work_item, worker=dev_b_worker,
             model=profile.model, reasoning_effort=profile.reasoning_effort,
-            instructions=_build_dev_b_instructions(
+            instructions=scoped_block + _build_dev_b_instructions(
                 work_item, dev_a_worker_id=dev_a_worker_id, resume_context=resume_context,
             ),
             phase="dev_b", on_event=on_event,
@@ -1102,6 +1137,9 @@ class MVPManager:
         if self._git_governance_service is not None:
             record = self._reconcile_governed_head(work_item.work_item_id, project.workspace)
             base_sha = record.base_sha
+        review_block = self._scoped_instruction_block(
+            work_item, workspace=project.workspace, base_sha=base_sha, phase="dev_b",
+        )
 
         # Reconciliation succeeded — only now does this resume attempt
         # actually begin (and only now is the wait consumed): a failure
@@ -1115,7 +1153,7 @@ class MVPManager:
         return await self._run_dev_b_onward(
             project=project, mvp_id=mvp_id, work_item=work_item, dev_a_worker_id=handoff.worker_id,
             dev_b_worker=dev_b_worker, head_after_a=handoff.git_sha_after, base_sha=base_sha,
-            on_event=on_event,
+            scoped_block=review_block, on_event=on_event,
         )
 
     async def _run_qa_and_finalize(
@@ -1827,6 +1865,9 @@ class MVPManager:
         base_sha = dev_a_handoff.git_sha_after
         if self._git_governance_service is not None:
             base_sha = self._reconcile_governed_head(work_item.work_item_id, project.workspace).base_sha
+        review_block = self._scoped_instruction_block(
+            work_item, workspace=project.workspace, base_sha=base_sha, phase="dev_b",
+        )
         work_item = self._project_state_store.mark_work_item_running(work_item.work_item_id)
         if on_event is not None:
             on_event(EngineEvent(
@@ -1838,7 +1879,7 @@ class MVPManager:
             project=project, mvp_id=mvp.mvp_id, work_item=work_item,
             dev_a_worker_id=dev_a_handoff.worker_id, dev_b_worker=dev_b_worker,
             head_after_a=dev_a_handoff.git_sha_after, base_sha=base_sha,
-            on_event=on_event, resume_context=resume_context,
+            scoped_block=review_block, on_event=on_event, resume_context=resume_context,
         )
 
     def reopen_failed_work_item(self, work_item_id: str, *, reason: str) -> list[WorkItem]:
@@ -1876,6 +1917,40 @@ class MVPManager:
             created_at=self._clock(),
         )
         return self._project_state_store.reopen_failed_work_item(work_item_id)
+
+    def reopen_blocked_work_item(self, work_item_id: str, *, reason: str) -> list[WorkItem]:
+        """Audited recovery of a terminal BLOCKED WorkItem (e.g. HUMAN_REVIEW_REQUIRED
+        after exhausted QA cycles): keeps its commits/history, grants a fresh
+        recovery budget and releases dependents blocked only by it. The next
+        ``run()`` resumes it with a new execution. Raises if it is not BLOCKED."""
+        if not reason or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        work_item = self._project_state_store.get_work_item(work_item_id)
+        if work_item.status is not WorkItemStatus.BLOCKED:
+            raise InvalidWorkItemTransitionError(
+                work_item_id, work_item.status, WorkItemStatus.RECOVERY_REQUIRED
+            )
+        mvp = self._project_state_store.get_mvp(work_item.mvp_id)
+        previous = self._handoff_store.latest_for_work_item(work_item_id)
+        last_dev = None
+        if self._execution_store is not None:
+            developer_runs = [
+                e for e in self._execution_store.list_for_task(work_item_id) if e.role == DEFAULT_WORK_ITEM_ROLE
+            ]
+            last_dev = developer_runs[-1] if developer_runs else None
+        self._handoff_store.create(
+            handoff_id=self._id_factory(), project_id=mvp.project_id, mvp_id=mvp.mvp_id,
+            work_item_id=work_item_id, objective=work_item.title,
+            execution_id=last_dev.execution_id if last_dev else None,
+            worker_id=last_dev.worker_id if last_dev else None,
+            completed_work=previous.completed_work if previous else None,
+            decisions=previous.decisions if previous else None,
+            open_issues=f"reopened after terminal BLOCKED: {reason.strip()}",
+            next_action=REOPEN_NEXT_ACTION,
+            git_sha_after=(last_dev.git_sha_after if last_dev else None) or (previous.git_sha_after if previous else None),
+            created_at=self._clock(),
+        )
+        return self._project_state_store.reopen_blocked_work_item(work_item_id)
 
     @staticmethod
     def _failed_count(records: list[ExecutionRecord]) -> int:
@@ -1926,8 +2001,6 @@ class MVPManager:
         execution resumes it. Anything else stays terminal ``FAILED``."""
         cause = classify_stop(result)
         recoverable = self._recovery_allowed(work_item.work_item_id, cause)
-        if result.record.provider == "kiro" and self._execution_store is not None:
-            recoverable = recoverable and self._failed_count(self._budget_records(work_item.work_item_id)) <= 1
         previous = self._handoff_store.latest_for_work_item(work_item.work_item_id)
         detail = diagnostic.summary if diagnostic is not None else "no diagnostic"
         # What the stopped worker reported (e.g. hypotheses tested) and its
@@ -1987,6 +2060,7 @@ class MVPManager:
         if self._git_governance_service is not None:
             record = self._reconcile_governed_head(work_item.work_item_id, project.workspace)
             base_sha = record.base_sha
+            head_sha = record.current_head_sha
         work_item = self._project_state_store.mark_work_item_running(work_item.work_item_id)
         if on_event is not None:
             on_event(EngineEvent(

@@ -1102,3 +1102,25 @@ class TestPullRequestPublisher:
         assert "requests" not in source
         assert "urllib" not in source
         assert "httpx" not in source
+
+
+def test_rename_into_runtime_noise_is_not_noise(tmp_path: Path) -> None:
+    """A tracked product file moved under ``.ralph/`` must stay visible as a
+    deletion: rename detection would list only the new (noise) path and let a
+    QA verdict bound to the earlier SHA cover different code."""
+    _run_git(tmp_path, "init", "-q")
+    _run_git(tmp_path, "config", "user.email", "t@example.invalid")
+    _run_git(tmp_path, "config", "user.name", "t")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "x.py").write_text("def f():\n    return 1\n# padding\n# more padding\n")
+    _run_git(tmp_path, "add", "-A")
+    _run_git(tmp_path, "commit", "-qm", "base")
+    base = _run_git(tmp_path, "rev-parse", "HEAD").stdout.strip()
+    (tmp_path / ".ralph").mkdir()
+    _run_git(tmp_path, "mv", "src/x.py", ".ralph/x.py")
+    _run_git(tmp_path, "commit", "-qm", "moved")
+    tip = _run_git(tmp_path, "rev-parse", "HEAD").stdout.strip()
+    ws = LocalGitWorkspace(tmp_path)
+
+    assert set(ws.changed_files(base, tip)) == {"src/x.py", ".ralph/x.py"}
+    assert not GitGovernanceService._same_up_to_noise(ws, base, tip, RALPH_RUNTIME_NOISE_PREFIXES)

@@ -38,7 +38,7 @@ def test_parses_via_worker_registry():
         registry = WorkerRegistry.load(path)
         worker_ids = {w.worker_id for w in registry.all_workers()}
         assert worker_ids == {
-            "alice", "bob", "victor", "oscar", "milo", "juno", "gravity_primary", "gravity_secondary", "kiro",
+            "alice", "bob", "victor", "oscar", "milo", "juno", "gravity_primary", "gravity_secondary",
             "nvidia_opencode",
         }
         assert len(registry.enabled_workers()) == 8  # NVIDIA/OpenCode is opt-in.

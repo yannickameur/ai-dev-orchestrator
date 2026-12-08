@@ -46,7 +46,7 @@ from orchestrator.project_config import (
     WorkItemConfig,
 )
 from orchestrator.providers.adapter import ProviderAdapter
-from orchestrator.providers.contracts import MonthlyCredits, ProviderAvailability, ProviderState, UnavailabilityReason
+from orchestrator.providers.contracts import ProviderAvailability, ProviderState, UnavailabilityReason
 from orchestrator.validation import ValidationCommand, ValidationKind
 from orchestrator.worker_registry import WorkerRegistry
 from orchestrator.worker_selector import Worker
@@ -538,26 +538,6 @@ class TestExecutionTimes:
 
 
 class TestProbeWorkers:
-    def test_kiro_stale_snapshot_reports_unknown_balance(self, tmp_path: Path) -> None:
-        class KiroAdapter(_FakeAdapter):
-            async def probe(self):
-                return ProviderState(
-                    provider="kiro", observed_at=UTC_T0,
-                    availability=ProviderAvailability(True, UTC_T0),
-                    monthly_credits=MonthlyCredits(
-                        "account", 26, datetime(2026, 10, 1, tzinfo=timezone.utc),
-                        UTC_T0, UTC_T0 + timedelta(hours=1), 26,
-                    ),
-                )
-
-        registry = REGISTRY_TWO_WORKERS.replace("provider: anthropic", "provider: kiro")
-        config_path = _write_config(tmp_path, registry=registry)
-        engine = OrchestratorEngine.open(str(config_path), provider_adapters={"kiro": KiroAdapter()})
-        snapshot, = engine.probe_workers()
-        assert not snapshot.available
-        assert snapshot.reason == "credit_balance_unknown"
-        assert snapshot.daily_credit_remaining is None
-
     @pytest.mark.parametrize(("installed", "expected"), [
         (frozenset({"sonnet:latest"}), ("alice",)),
         (frozenset({"other:latest"}), ()),
@@ -1824,7 +1804,9 @@ class TestReopenFailedWorkItem:
 
 
 class TestRetryHumanReviewQAProduction:
-    def test_production_composition_retries_missing_executable_once(self, tmp_path: Path) -> None:
+    def test_production_composition_retries_missing_executable_once(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The legacy classifier matches GNU env's exact English diagnostic.
+        monkeypatch.setenv("LANG", "C")
         cfg = _write_config(tmp_path)
         cfg.write_text(cfg.read_text().replace(
             f'["{sys.executable}", "-c", "pass"]',

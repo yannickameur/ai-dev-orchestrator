@@ -29,12 +29,6 @@ workers:
 
 execution:
   permission_mode: standard
-  # Optional Kiro Free opt-in: enable the single kiro worker in your registry,
-  # then set both account attestations after checking the CLI's whoami and plan.
-  # kiro_free_confirmed: true
-  # kiro_no_paid_credits_confirmed: true
-  # kiro_model_catalogue:
-  #   - {model_id: qwen3-coder-next, context_window_tokens: 262144, rate_multiplier: 1.0}
 
 git:
   base_branch: main

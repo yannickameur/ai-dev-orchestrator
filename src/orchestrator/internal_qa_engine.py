@@ -208,7 +208,7 @@ def changed_files_since(cwd: Path, base_sha: str, head_sha: str | None = None) -
     changes, so an in-progress authoring execution can be inspected
     before it commits anything)."""
     target = head_sha or "HEAD"
-    result = _run_git(["diff", "--name-only", base_sha, target], cwd)
+    result = _run_git(["diff", "--name-only", "--no-renames", base_sha, target], cwd)
     if result.returncode != 0:
         return ()
     return tuple(line for line in result.stdout.splitlines() if line)
@@ -608,7 +608,7 @@ class InternalQAEngine:
             return tip
         try:
             diff = subprocess.run(
-                ["git", "diff", "--name-only", expected_head_sha, tip], cwd=str(workspace),
+                ["git", "diff", "--name-only", "--no-renames", expected_head_sha, tip], cwd=str(workspace),
                 capture_output=True, text=True, timeout=10,
             )
         except (OSError, subprocess.TimeoutExpired):

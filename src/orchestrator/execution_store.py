@@ -307,65 +307,7 @@ class ExecutionStore:
         if not read_only:
             with self._conn:
                 self._conn.execute(_CREATE_TABLE_SQL)
-                self._conn.execute("CREATE TABLE IF NOT EXISTS kiro_reservations (execution_id TEXT PRIMARY KEY, account TEXT NOT NULL, reset_at TEXT NOT NULL, admitted_at TEXT NOT NULL, credits REAL NOT NULL)")
-                self._conn.execute("CREATE TABLE IF NOT EXISTS kiro_observations (account TEXT NOT NULL, reset_at TEXT NOT NULL, day TEXT NOT NULL, observed_at TEXT NOT NULL, remaining REAL NOT NULL, day_start_remaining REAL NOT NULL, PRIMARY KEY (account, reset_at, day))")
                 self._ensure_permission_mode_column()
-
-    def kiro_reserved_today(self, account: str, reset_at: datetime, now: datetime) -> float:
-        """Return admission bounds held since the provider's local midnight."""
-        reset_key = reset_at.astimezone(timezone.utc).isoformat()
-        day_start = now.astimezone(reset_at.tzinfo).replace(hour=0, minute=0, second=0, microsecond=0)
-        return float(self._conn.execute(
-            "SELECT COALESCE(SUM(credits), 0) FROM kiro_reservations WHERE account = ? AND reset_at = ? AND admitted_at >= ?",
-            (account, reset_key, day_start.astimezone(timezone.utc).isoformat()),
-        ).fetchone()[0])
-
-    def kiro_observation_current(self, account: str, reset_at: datetime, now: datetime,
-                                 observed_at: datetime, remaining: float,
-                                 day_start_remaining: float) -> bool:
-        """Reject a snapshot already superseded by an admitted observation."""
-        reset_key = reset_at.astimezone(timezone.utc).isoformat()
-        day = now.astimezone(reset_at.tzinfo).date().isoformat()
-        previous = self._conn.execute(
-            "SELECT observed_at, remaining, day_start_remaining FROM kiro_observations WHERE account = ? AND reset_at = ? AND day = ?",
-            (account, reset_key, day),
-        ).fetchone()
-        return previous is None or (observed_at.astimezone(timezone.utc).isoformat() >= previous[0]
-                                    and remaining <= previous[1]
-                                    and day_start_remaining == previous[2])
-
-    def reserve_kiro_credits(self, execution_id: str, account: str, reset_at: datetime,
-                             now: datetime, observed_at: datetime, remaining: float,
-                             day_start_remaining: float, credits: float, available: float) -> bool:
-        """Atomically hold a conservative bound through the current provider day."""
-        reset_key = reset_at.astimezone(timezone.utc).isoformat()
-        day_start = now.astimezone(reset_at.tzinfo).replace(hour=0, minute=0, second=0, microsecond=0)
-        day = day_start.date().isoformat()
-        observed_key = observed_at.astimezone(timezone.utc).isoformat()
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            previous = self._conn.execute(
-                "SELECT observed_at, remaining, day_start_remaining FROM kiro_observations WHERE account = ? AND reset_at = ? AND day = ?",
-                (account, reset_key, day),
-            ).fetchone()
-            if previous and (observed_key < previous[0] or remaining > previous[1]
-                             or day_start_remaining != previous[2]):
-                return False
-            used = self._conn.execute(
-                "SELECT COALESCE(SUM(credits), 0) FROM kiro_reservations WHERE account = ? AND reset_at = ? AND admitted_at >= ?",
-                (account, reset_key, day_start.astimezone(timezone.utc).isoformat()),
-            ).fetchone()[0]
-            if used + credits > available:
-                return False
-            self._conn.execute(
-                "INSERT INTO kiro_observations VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(account, reset_at, day) DO UPDATE SET observed_at = excluded.observed_at, remaining = excluded.remaining",
-                (account, reset_key, day, observed_key, remaining, day_start_remaining),
-            )
-            self._conn.execute(
-                "INSERT INTO kiro_reservations VALUES (?, ?, ?, ?, ?)",
-                (execution_id, account, reset_key, now.astimezone(timezone.utc).isoformat(), credits),
-            )
-            return True
 
     def _ensure_permission_mode_column(self) -> None:
         """Idempotent migration for a v0.1.1-era database created before

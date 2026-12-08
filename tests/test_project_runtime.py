@@ -311,6 +311,15 @@ class TestBootstrapIdempotency:
             assert len(work_items) == 1
             assert work_items[0].work_item_id == "wi-1"
 
+    def test_scoped_yaml_bootstrap_survives_restart(self, tmp_path: Path) -> None:
+        config = _write_project(tmp_path, work_items="work_items:\n  - id: wi-1\n    title: Scoped\n    instruction_scope: backend\n")
+        with ProjectRuntime.open(config, clock=lambda: UTC_T0, provider_adapters={"anthropic": _FakeAdapter()}) as rt:
+            rt.bootstrap()
+            assert rt.project_store.get_work_item("wi-1").instruction_scope == "backend"
+        with ProjectRuntime.open(config, clock=lambda: UTC_T0, provider_adapters={"anthropic": _FakeAdapter()}) as rt:
+            rt.bootstrap()
+            assert rt.project_store.get_work_item("wi-1").instruction_scope == "backend"
+
     def test_qa_commands_populate_validation_store(self, tmp_path: Path) -> None:
         work_items_yaml = "work_items: []\n"
         workspace = tmp_path / "proj"
