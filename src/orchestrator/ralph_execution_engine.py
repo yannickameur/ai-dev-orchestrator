@@ -87,7 +87,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Awaitable, Callable, Iterator, Mapping, Sequence
+from typing import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 
 from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.execution_store import ExecutionRecord, ExecutionStore
@@ -299,6 +299,24 @@ def _codex_permission_args(mode: ExecutionPermissionMode) -> list[str]:
     if mode is ExecutionPermissionMode.UNRESTRICTED:
         return ["--dangerously-bypass-approvals-and-sandbox"]
     raise UnsupportedPermissionModeError("codex", mode)
+
+
+def validate_launchable_profiles(workers: Iterable[Worker]) -> None:
+    """Refuse, before any run, an enabled worker profile whose options the
+    launch-time translation would reject. ``_build_backend_args`` stays the
+    single source of truth; the error names the worker and the profile."""
+    for worker in workers:
+        if not worker.enabled:
+            continue
+        for profile in worker.profiles:
+            try:
+                _build_backend_args(
+                    worker.backend, profile.model, profile.reasoning_effort, provider=worker.provider,
+                )
+            except RalphExecutionEngineError as exc:
+                raise RalphExecutionEngineError(
+                    f"worker {worker.worker_id!r} profile {profile.profile_id!r}: {exc}"
+                ) from exc
 
 
 def _build_backend_args(

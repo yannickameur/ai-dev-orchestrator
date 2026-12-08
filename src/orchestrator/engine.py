@@ -67,6 +67,7 @@ from orchestrator.project_state import (
     ProjectStateError, UnknownMVPError, UnknownProjectError, WorkItem, WorkItemStatus,
 )
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager, QuotaPolicy
+from orchestrator.ralph_execution_engine import RalphExecutionEngineError, validate_launchable_profiles
 from orchestrator.worker_registry import UnknownWorkerError, WorkerRegistry, WorkerRegistryError
 
 DEFAULT_MAX_CYCLES = 50
@@ -375,6 +376,10 @@ class OrchestratorEngine:
         side effect. Exactly what ``aido validate`` already checks."""
         registry = self._load_worker_registry()
         enabled = registry.enabled_workers()
+        try:
+            validate_launchable_profiles(enabled)
+        except RalphExecutionEngineError as exc:
+            raise EngineConfigError(str(exc)) from exc
         cfg = self._config
         return ProjectSnapshot(
             project_id=cfg.project.id,
