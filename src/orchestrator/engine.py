@@ -67,6 +67,7 @@ from orchestrator.project_state import (
     ProjectStateError, UnknownMVPError, UnknownProjectError, WorkItem, WorkItemStatus,
 )
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager, QuotaPolicy
+from orchestrator.ralph_execution_engine import RalphExecutionEngineError, validate_launchable_profiles
 from orchestrator.worker_registry import UnknownWorkerError, WorkerRegistry, WorkerRegistryError
 
 DEFAULT_MAX_CYCLES = 50
@@ -96,6 +97,17 @@ class EngineConfigError(EngineError):
     """The ``aido.yaml`` or its referenced worker registry is invalid, or a
     configured provider could not be resolved/configured (e.g. a missing
     API key for an enabled worker whose provider factory requires one)."""
+
+
+def validate_worker_registry(registry: WorkerRegistry) -> None:
+    """Public pre-run check, shared with embedding applications: refuses an
+    enabled worker profile whose options the launch-time translation would
+    reject (e.g. ``reasoning_effort`` on the OpenCode backend). Raises
+    ``EngineConfigError``; touches no provider and no state."""
+    try:
+        validate_launchable_profiles(registry.enabled_workers())
+    except RalphExecutionEngineError as exc:
+        raise EngineConfigError(str(exc)) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,6 +387,7 @@ class OrchestratorEngine:
         side effect. Exactly what ``aido validate`` already checks."""
         registry = self._load_worker_registry()
         enabled = registry.enabled_workers()
+        validate_worker_registry(registry)
         cfg = self._config
         return ProjectSnapshot(
             project_id=cfg.project.id,

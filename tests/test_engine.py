@@ -275,6 +275,27 @@ class TestValidate:
         engine.validate()  # would raise via _NeverCalledAdapter.probe if ever called
 
 
+class TestValidateRejectsUnlaunchableProfiles:
+    @staticmethod
+    def _engine(tmp_path: Path, **worker_fields) -> OrchestratorEngine:
+        config_path = _write_config(tmp_path, include_workers_section=False)
+        worker = Worker.with_single_profile(
+            worker_id="vivi", display_name="Vivi", provider="nvidia", backend="opencode",
+            model="nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", capabilities=["development"], **worker_fields,
+        )
+        return OrchestratorEngine.open(str(config_path), worker_registry=WorkerRegistry([worker]))
+
+    def test_unsupported_reasoning_effort_is_refused_before_launch(self, tmp_path: Path) -> None:
+        with pytest.raises(EngineConfigError, match="vivi.*reasoning_effort"):
+            self._engine(tmp_path, reasoning_effort="high").validate()
+
+    def test_profile_without_the_option_is_accepted(self, tmp_path: Path) -> None:
+        assert self._engine(tmp_path).validate().providers == ("nvidia",)
+
+    def test_disabled_worker_is_not_checked(self, tmp_path: Path) -> None:
+        self._engine(tmp_path, reasoning_effort="high", enabled=False).validate()
+
+
 class TestWorkers:
     def test_workers_lists_every_configured_worker(self, tmp_path: Path) -> None:
         config_path = _write_config(tmp_path)
