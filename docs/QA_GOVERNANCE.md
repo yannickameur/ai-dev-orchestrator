@@ -1,559 +1,169 @@
-# QA Governance (Slice 22 + Slice 23 + Slice 24)
+# QA Governance
 
-## Audited single environment retry
+## Current, Still-Implemented Core
 
-An operator may request one final-QA retry for a `HUMAN_REVIEW_REQUIRED`
-WorkItem through `OrchestratorEngine.retry_human_review_qa`:
+`src/orchestrator/qa.py`, `src/orchestrator/qa_knowledge.py`, `src/orchestrator/qa_protection.py` (provider-independent contracts, persistence, knowledge base) and `src/orchestrator/internal_qa_engine.py`'s `InternalQAEngine` core (Python/pytest only) remain implemented and tested today (`tests/test_qa.py`, `tests/test_qa_knowledge.py`, `tests/test_qa_protection.py`, `tests/test_internal_qa_engine.py`) — these are current evidence. WorkItem Flow uses exactly these primitives directly.
+
+Plays the same role for QA that `docs/GIT_GOVERNANCE.md` plays for Git governance.
+
+## Audited Single-Environment Retry
+
+An operator may request one final-QA retry for a `HUMAN_REVIEW_REQUIRED` WorkItem through `MVPManager.retry_human_review_qa`:
 
 ```python
-engine.retry_human_review_qa(
+mvp.retry_human_review_qa(
     "wi-1", candidate_sha="<full 40-character SHA>",
-    reason="Installed the missing QA executable", confirm=True,
+    reason="Installed the missing QA executable", confirmed=True,
 )
 ```
 
-The engine requires durable environment-only final-QA evidence, the
-corroborating missing-executable diagnostic (exit 127 plus its diagnostic),
-successful independent DEV A/DEV B, and matching governed Git evidence.
-The confirmation, reason, handoff and candidate SHA are recorded before QA
-starts; an interrupted or failed retry consumes the sole attempt. If the
-engine's exact committed ROADMAP marker follows the candidate, it creates a
-governed revert commit so both marker commits remain auditable and QA sees
-only the original candidate tree. Any additional drift is refused.
+The engine requires durable environment-only final-QA evidence, the corroborating missing-executable diagnostic (exit 127 plus its diagnostic), successful independent DEV A/DEV B, and matching governed Git evidence. The confirmation, reason, handoff and candidate SHA are recorded before QA starts; an interrupted or failed retry consumes the sole attempt. If the engine's exact committed ROADMAP marker follows the candidate, it creates a governed revert commit so both marker commits remain auditable and QA sees only the original candidate tree. Any additional drift is refused.
 
-A legacy final-QA verdict classified only `UNKNOWN` (recorded before environment
-classification existed) is admitted by the same action and one-time audit only when
-every failed command is exactly a configured command on the candidate SHA, with
-exit 127, empty stdout and GNU env stderr
-`env: '<argv0>': No such file or directory` followed by its `-[v]S` hint. Generic
-exit 127, incidental text, mixed or application failures and SHA drift are refused;
-the historical verdict is never rewritten.
+A legacy final-QA verdict classified only `UNKNOWN` (recorded before environment classification existed) is admitted by the same action and one-time audit only when every failed command is exactly a configured command on the candidate SHA, with exit 127, empty stdout and GNU env stderr `env: '<argv0>': No such file or directory` followed by its `-[v]S` hint. Generic exit 127, incidental text, mixed or application failures and SHA drift are refused; the historical verdict is never rewritten.
 
-After that retry is consumed, the same action admits exactly one more confirmed, reasoned
-attempt for a durable SHA-mismatch case: the final QA run expected the audited candidate, observed
-another SHA, every QA command passed on the observed SHA, and the branch is exactly
-candidate -> engine marker -> marker revert (same tree, observed SHA) -> second engine marker.
-It reverts the second marker with a new commit (all SHAs and records kept) and QA runs and
-integrates on that actual tip; observed and expected must match. Ambiguous evidence, drift,
-or reuse is refused.
+After that retry is consumed, the same action admits exactly one more confirmed, reasoned attempt for a durable SHA-mismatch case: the final QA run expected the audited candidate, observed another SHA, every QA command passed on the observed SHA, and the branch is exactly candidate → engine marker → marker revert (same tree, observed SHA) → second engine marker. It reverts the second marker with a new commit (all SHAs and records kept) and QA runs and integrates on that actual tip; observed and expected must match. Ambiguous evidence, drift, or reuse is refused.
 
-**Current, still-implemented core:** `src/orchestrator/qa.py`,
-`src/orchestrator/qa_knowledge.py`, `src/orchestrator/qa_protection.py`
-(Slice 22 — provider-independent contracts/persistence/knowledge base)
-and `src/orchestrator/internal_qa_engine.py`'s own `InternalQAEngine`
-core (Slice 23, Python/pytest only) remain implemented and tested today
-(`tests/test_qa.py`, `tests/test_qa_knowledge.py`,
-`tests/test_qa_protection.py`, `tests/test_internal_qa_engine.py`) —
-these are current evidence. WorkItem Flow uses exactly these primitives
-directly (see the Scope note below).
+## QAResult vs QAVerdict — The Central Separation
 
-**Historical design / implementation record:** the Slice 24 sections
-below (QA's wiring into `MVPManager`/
-`GitGovernanceService.compute_merge_eligibility`/`ReleaseManager` via a
-separate QA Test Authoring phase and Final QA Verification step) describe
-the now-removed `GOVERNED_FULL` pipeline, not current behavior — see the
-Scope note below. The test file they used to cite,
-`tests/test_mvp_manager_qa_integration.py`, no longer exists and is not
-current evidence of anything; it is preserved only as historical prose.
+`QAResult` is what a `QAEngine` *observed* — tests it selected/added/ran, pass/fail/skip counts, regressions, coverage gaps, and (informationally only) whatever status the engine itself claims (`QAResult.engine_reported_status`).
 
-Plays the same role for Slice 22/23/24 that `docs/GIT_GOVERNANCE.md` plays
-for Slice 20.
+`QAVerdict` is this project's own governance decision — `PASS`, `FAIL`, or `INCONCLUSIVE` — computed exclusively by `orchestrator.qa.evaluate_qa_verdict`, a pure, deterministic function of already-persisted facts. It **never** reads `engine_reported_status`. An external engine claiming "PASS" with the wrong SHA, empty mandatory evidence, an unresolved regression, or an unauthorized protected-test change still produces a governed verdict other than `PASS` — `tests/test_qa.py::TestEngineResultNeverAuthoritative` proves this directly.
 
-**Scope note (updated 2026-09-18):** the QA Test Authoring / Final QA
-Verification wiring into `MVPManager` described below (§"Slice 24") was
-specific to `WorkflowMode.GOVERNED_FULL`, which was **removed** before
-the first public release (see `ROADMAP.md`'s dated removal entry) —
-`InternalQATestAuthor` and the rest of that orchestration no longer exist
-in `src/orchestrator/internal_qa_engine.py`. WorkItem Flow (formerly
-named `LEAN_FEATURE_FLOW`) — the only workflow this project implements
-now — reuses only the underlying provider-independent primitives this
-document defines (`QAEngine`, `evaluate_qa_verdict`,
-`QAPhase.FINAL_VERIFICATION`, `InternalQAEngine`'s own core) directly —
-a single, deterministic, read-only QA call with no separate QA Test
-Authoring phase and no worker selection for QA at all. See `ROADMAP.md`
-for the WorkItem Flow QA integration. The rest of this document
-below is kept as historical design record for the removed pipeline.
+`evaluate_qa_verdict` mirrors `git_governance.compute_merge_eligibility`'s shape exactly: it takes `run`/`result` plus a handful of caller-supplied boolean facts (`unauthorized_protected_change`, `read_only_violation`, `read_only_unprovable`) and never queries a store or the filesystem itself.
 
-## Why this exists
+## QA Phases
 
-Slice 21's arbitration (the QA build-vs-adopt arbitration (Git history)) decided
-`HYBRID-READY` as the target architecture and `BUILD_INTERNAL_MINIMAL` as
-the immediate implementation: build a small, engine-independent QA
-governance core first, keep it ready for an external engine to plug in
-later, but require no external provider for the initial mandatory gate.
-Slice 22 builds exactly that core — contracts, persistence, and a
-deterministic governance decision — and nothing else. No `InternalQAEngine`
-(Slice 23), no wiring into `MVPManager`'s development/review/merge cycle,
-no change to `compute_merge_eligibility`/`ReleaseManager` (both Slice 24).
+`QAPhase.TEST_AUTHORING`: kept as a contract enum value only — legacy from the removed `GOVERNED_FULL` pipeline's isolated QA Test Authoring step (see `ROADMAP.md`'s dated removal entry). WorkItem Flow's QA call only ever uses `QAPhase.FINAL_VERIFICATION`; no current code path reaches `TEST_AUTHORING`.
 
-## QAResult vs QAVerdict — the central separation
+`QAPhase.FINAL_VERIFICATION`: must be read-only. `evaluate_qa_verdict`'s rule is precise: a **policy violation** (a mutation was actually observed during a declared-read-only run) is `FAIL`; an **infrastructure inability to even prove read-only** (e.g. the workspace isn't a git repository, so there's no SHA to compare) is `INCONCLUSIVE`. Neither case ever produces `PASS`.
 
-`QAResult` is what a `QAEngine` *observed* — tests it selected/added/ran,
-pass/fail/skip counts, regressions, coverage gaps, and (informationally
-only) whatever status the engine itself claims
-(`QAResult.engine_reported_status`).
-
-`QAVerdict` is this project's own governance decision — `PASS`, `FAIL`,
-or `INCONCLUSIVE` — computed exclusively by
-`orchestrator.qa.evaluate_qa_verdict`, a pure, deterministic function of
-already-persisted facts. It **never** reads `engine_reported_status`. An
-external engine claiming "PASS" with the wrong SHA, empty mandatory
-evidence, an unresolved regression, or an unauthorized protected-test
-change still produces a governed verdict other than `PASS` —
-`tests/test_qa.py::TestEngineResultNeverAuthoritative` proves this
-directly, with two fake engines disagreeing about their own status while
-`evaluate_qa_verdict` reaches the same governed conclusion for identical
-underlying evidence either way.
-
-`evaluate_qa_verdict` mirrors `git_governance.compute_merge_eligibility`'s
-shape exactly: it takes `run`/`result` plus a handful of caller-supplied
-boolean facts (`unauthorized_protected_change`, `read_only_violation`,
-`read_only_unprovable`) and never queries a store or the filesystem
-itself.
-
-## QA phases
-
-`QAPhase.TEST_AUTHORING`: may add/modify tests, fixtures, or knowledge
-files per policy; must never touch production code. May change HEAD — a
-Phase 1 commit means quality gates and review then apply to the new head,
-exactly as any other commit would (Slice 20's existing SHA-binding, no
-new mechanism needed).
-
-`QAPhase.FINAL_VERIFICATION`: must be read-only. `evaluate_qa_verdict`'s
-rule is precise: a **policy violation** (a mutation was actually
-observed during a declared-read-only run) is `FAIL`; an **infrastructure
-inability to even prove read-only** (e.g. the workspace isn't a git
-repository, so there's no SHA to compare) is `INCONCLUSIVE`. Neither case
-ever produces `PASS`.
-
-Detection reuses Slice 21.5's `validation.py` primitives verbatim —
-`orchestrator.qa.run_final_verification_gate` calls
-`QualityGateRunner.run_gate(require_nonempty_mandatory_manifest=True,
-verify_repository_unchanged=True)` and translates a caught
-`ReadOnlyValidationViolationError` into `read_only_violation=True`, or a
-`None` captured git SHA into `read_only_unprovable=True`. This is a real
-reuse against a real temporary git repository in
-`tests/test_qa.py::TestReadOnlyFinalVerificationRealGitRepo` — never a
-second implementation of read-only detection.
+Detection reuses `validation.py` primitives verbatim — `orchestrator.qa.run_final_verification_gate` calls `QualityGateRunner.run_gate(require_nonempty_mandatory_manifest=True, verify_repository_unchanged=True)` and translates a caught `ReadOnlyValidationViolationError` into `read_only_violation=True`, or a `None` captured git SHA into `read_only_unprovable=True`. This is real reuse against a real temporary git repository in `tests/test_qa.py::TestReadOnlyFinalVerificationRealGitRepo` — never a second implementation of read-only detection.
 
 ## Persistence — QARunStore
 
-`QARunStore` (sqlite3) persists one mutable current-state row per
-`QARun` plus an insert-only audit event log — the exact same shape as
-`GitWorkItemStore` (Slice 20). After a cold restart, the store alone
-answers: what was requested (`project_id`/`mvp_id`/`work_item_id`,
-`engine_id`, `expected_base_sha`/`expected_head_sha`), with what policy
-and evidence manifest (both snapshotted — see below), whether the run
-finished (`QARunStatus`), and what verdict was produced
-(`QAVerdict`, recorded at most once).
+`QARunStore` (sqlite3) persists one mutable current-state row per `QARun` plus an insert-only audit event log — the exact same shape as `GitWorkItemStore`. After a cold restart, the store alone answers: what was requested (`project_id`/`mvp_id`/`work_item_id`, `engine_id`, `expected_base_sha`/`expected_head_sha`), with what policy and evidence manifest (both snapshotted), whether the run finished (`QARunStatus`), and what verdict was produced (`QAVerdict`, recorded at most once).
 
-`QARunStatus` (`CREATED`/`RUNNING`/`COMPLETED`/`FAILED`/`INTERRUPTED`) is
-strictly the *execution* status — distinct from `QAVerdictStatus`
-(`PASS`/`FAIL`/`INCONCLUSIVE`), the *governance* decision. A technically
-`FAILED` or `INTERRUPTED` run can lead to an `INCONCLUSIVE` verdict, but
-never an automatic `PASS` — see
-`tests/test_qa.py::TestInfrastructureFailureInconclusive`.
+`QARunStatus` (`CREATED`/`RUNNING`/`COMPLETED`/`FAILED`/`INTERRUPTED`) is strictly the *execution* status — distinct from `QAVerdictStatus` (`PASS`/`FAIL`/`INCONCLUSIVE`), the *governance* decision. A technically `FAILED` or `INTERRUPTED` run can lead to an `INCONCLUSIVE` verdict, but never an automatic `PASS`.
 
-Both `QARunStore.record_result` and `QARunStore.record_verdict` are
-insert-only for a given run: a second call raises
-`ResultAlreadyRecordedError`/`VerdictAlreadyRecordedError` — a run's own
-historical facts are never silently replaced, the same insert-only
-philosophy used throughout this project (`ExecutionRecord`,
-`ExecutionRecommendation`, `AdaptiveExecutionDecision`, ...).
+Both `QARunStore.record_result` and `QARunStore.record_verdict` are insert-only for a given run: a second call raises `ResultAlreadyRecordedError`/`VerdictAlreadyRecordedError` — a run's own historical facts are never silently replaced.
 
-## Policy/manifest snapshot
+## Policy/Manifest Snapshot
 
-Exactly Slice 21.5's `ValidationStore.record_manifest`/
-`get_manifest_for_run` pattern, generalized to QA: `QARun.policy`
-(`QAPolicy`) and `QARun.manifest` (`QAEvidenceManifest`) are captured at
-run-creation time and stored as part of the run's own row — never
-recomputed from a possibly-since-changed *live* policy on replay. A
-policy change made after a run completed can never retroactively flip
-what that run's own verdict meant.
+`QARun.policy` (`QAPolicy`) and `QARun.manifest` (`QAEvidenceManifest`) are captured at run-creation time and stored as part of the run's own row — never recomputed from a possibly-since-changed *live* policy on replay. A policy change made after a run completed can never retroactively flip what that run's own verdict meant.
 
-## Evidence manifest — the empty-mandatory-evidence invariant
+## Evidence Manifest — The Empty-Mandatory-Evidence Invariant
 
-`QAEvidenceManifest` describes what MUST be verified for a run (required
-test ids, required invariant ids, required engines, required test
-levels). `QAPolicy.require_nonempty_evidence` (default `True`) is the
-same invariant Slice 21.5 established for `QualityGateRunner`
-(`require_nonempty_mandatory_manifest`): a manifest with nothing
-mandatory in it can never produce `PASS` when this flag is set — "no
-mandatory checks were even configured" must never be indistinguishable
-from "all mandatory checks passed".
+`QAEvidenceManifest` describes what MUST be verified for a run (required test ids, required invariant ids, required engines, required test levels). `QAPolicy.require_nonempty_evidence` (default `True`) is the same invariant established for `QualityGateRunner` (`require_nonempty_mandatory_manifest`): a manifest with nothing mandatory in it can never produce `PASS` when this flag is set — "no mandatory checks were even configured" must never be indistinguishable from "all mandatory checks passed".
 
 ## Wrong SHA
 
-`QAPolicy.require_exact_sha` (default `True`): `evaluate_qa_verdict`
-rejects a `QAResult.observed_head_sha` that doesn't exactly match
-`QARun.expected_head_sha` — `PASS` on SHA A never authorizes anything for
-SHA B, the same discipline `compute_merge_eligibility` already applies to
-quality-gate/review evidence (Slice 20).
+`QAPolicy.require_exact_sha` (default `True`): `evaluate_qa_verdict` rejects a `QAResult.observed_head_sha` that doesn't exactly match `QARun.expected_head_sha` — `PASS` on SHA A never authorizes anything for SHA B, the same discipline `compute_merge_eligibility` already applies to quality-gate/review evidence.
 
-## Protected test baseline
+## Protected Test Baseline
 
-`orchestrator.qa_protection` answers one question: "did a protected
-file's content change since a captured baseline?" — via deterministic
-SHA-256 hashing (`hash_file`), never guessing semantics. The protected
-path set is always caller-supplied (from a manifest, policy, or the
-knowledge base's regression map) — this module never hardcodes a
-`"tests/"` convention.
+`orchestrator.qa_protection` answers one question: "did a protected file's content change since a captured baseline?" — via deterministic SHA-256 hashing (`hash_file`), never guessing semantics. The protected path set is always caller-supplied (from a manifest, policy, or the knowledge base's regression map) — this module never hardcodes a `"tests/"` convention.
 
-`ProtectedTestChange.is_unauthorized` is `True` only when a change was
-detected **and** no `TestChangeAuthorization` was supplied for that path.
-A brand-new file outside the captured baseline is never inspected at
-all — "new unprotected test" is not a violation by construction, not by
-a special case (`tests/test_qa_protection.py::TestNewUnprotectedTestNotViolation`).
+`ProtectedTestChange.is_unauthorized` is `True` only when a change was detected **and** no `TestChangeAuthorization` was supplied for that path. A brand-new file outside the captured baseline is never inspected at all — "new unprotected test" is not a violation by construction.
 
-`TestChangeAuthorization` requires an `ExpectedChangeSource`
-(`ACCEPTANCE_CRITERIA`/`SPECIFICATION`/`ROADMAP_DECISION`/
-`ARCHITECTURE_DECISION`/`HUMAN_APPROVAL`) and a non-empty justification —
-this slice implements only the contract, not a full human-approval
-workflow. `has_unauthorized_change(...)` is the direct input to
-`evaluate_qa_verdict`'s `unauthorized_protected_change` kwarg — an
-unauthorized protected-test mutation always produces `FAIL`, never
-`PASS`, regardless of what any engine reports.
+`TestChangeAuthorization` requires an `ExpectedChangeSource` (`ACCEPTANCE_CRITERIA`/`SPECIFICATION`/`ROADMAP_DECISION`/`ARCHITECTURE_DECISION`/`HUMAN_APPROVAL`) and a non-empty justification — this module implements only the contract, not a full human-approval workflow. `has_unauthorized_change(...)` is the direct input to `evaluate_qa_verdict`'s `unauthorized_protected_change` kwarg — an unauthorized protected-test mutation always produces `FAIL`, never `PASS`, regardless of what any engine reports.
 
-## Regression knowledge base — Git vs SQLite boundary
+## Regression Knowledge Base — Git vs SQLite Boundary
 
-`orchestrator.qa_knowledge` reads/writes **only** `.qa/*.yaml` in the
-*target* repository — durable product knowledge that travels with the
-project. It has no `sqlite3` import at all. `orchestrator.qa`'s
-`QARunStore` is the opposite: orchestrator runtime/audit state, never
-product knowledge. The two are never mixed.
+`orchestrator.qa_knowledge` reads/writes **only** `.qa/*.yaml` in the *target* repository — durable product knowledge that travels with the project. It has no `sqlite3` import at all. `orchestrator.qa`'s `QARunStore` is the opposite: orchestrator runtime/audit state, never product knowledge. The two are never mixed.
 
-Four files, each optional — a project with no `.qa/` directory (or a
-missing individual file) remains fully valid, yielding an empty section,
-never an error, and nothing here ever auto-creates a file on read:
+Four files, each optional — a project with no `.qa/` directory (or a missing individual file) remains fully valid, yielding an empty section, never an error, and nothing here ever auto-creates a file on read:
 
-- `.qa/invariants.yaml` — `invariant_id`/`description`/`criticality`/
-  `source`/`introduced_by_work_item`/`related_tests`/`active`. No id
-  prefix (e.g. `ORCH-*`, `AIDO-*`) is required by the loader — any prefix
-  a project uses is its own convention.
-- `.qa/regression-map.yaml` — `id`/`paths`/`related_tests`/
-  `invariant_ids`. Links functional/technical paths to what must be
-  re-run when they change.
-- `.qa/critical-paths.yaml` — `id`/`paths`/`required_tests`/
-  `required_invariant_ids`. Paths considered critical enough to impose
-  specific required coverage whenever touched.
-- `.qa/known-flaky.yaml` — `test_id`/`evidence`/`suspected_cause`/
-  `first_seen_at`/`status`/`retry_policy`. **Never** a skip list: no
-  field on `KnownFlakyEntry` can be read as "skip this" or "treat as
-  passed", and nothing anywhere in this project converts a `FAIL` into a
-  `PASS` because a test is listed here. A critical flaky test stays fully
-  visible.
+- `.qa/invariants.yaml` — `invariant_id`/`description`/`criticality`/`source`/`introduced_by_work_item`/`related_tests`/`active`. No id prefix (e.g. `ORCH-*`, `AIDO-*`) is required by the loader — any prefix a project uses is its own convention.
+- `.qa/regression-map.yaml` — `id`/`paths`/`related_tests`/`invariant_ids`. Links functional/technical paths to what must be re-run when they change.
+- `.qa/critical-paths.yaml` — `id`/`paths`/`required_tests`/`required_invariant_ids`. Paths considered critical enough to impose specific required coverage whenever touched.
+- `.qa/known-flaky.yaml` — `test_id`/`evidence`/`suspected_cause`/`first_seen_at`/`status`/`retry_policy`. **Never** a skip list: no field on `KnownFlakyEntry` can be read as "skip this" or "treat as passed", and nothing anywhere in this project converts a `FAIL` into a `PASS` because a test is listed here. A critical flaky test stays fully visible.
 
-All I/O is `yaml.safe_load`/`yaml.safe_dump`, UTF-8, atomic
-(`tempfile.mkstemp` + `os.replace`, the same pattern used by
-`RoadmapApplicationService`/`RealizationReportService` elsewhere in this
-project — never a partially-written file observable on disk).
+All I/O is `yaml.safe_load`/`yaml.safe_dump`, UTF-8, atomic (`tempfile.mkstemp` + `os.replace`, the same pattern used by `RoadmapApplicationService`/`RealizationReportService` elsewhere in this project — never a partially-written file observable on disk).
 
-This repository seeds its own small, real `.qa/invariants.yaml`
-(`AIDO-QA-001..004`) — but only for invariants already demonstrated by
-existing tests (SHA-bound evidence, author≠reviewer, no silent quality
-downgrade, the Slice 21.5 merge-head-drift fix). This is not a migration
-of the full test suite into a regression map — that remains explicitly
-out of scope for this slice.
+This repository seeds its own small, real `.qa/invariants.yaml` (`AIDO-QA-001..004`) — but only for invariants already demonstrated by existing tests (SHA-bound evidence, author≠reviewer, no silent quality downgrade, the merge-head-drift fix).
 
-## Test Impact Analysis — deterministic only
+## Test Impact Analysis — Deterministic Only
 
-`TestImpactRequest`/`TestImpactResult` are a provider-independent
-contract: pluggable from a future internal engine, external engine, or
-(what this slice actually implements)
-`orchestrator.qa_knowledge.analyze_test_impact_deterministic` — changed
-file path prefix-matched against `regression-map`/`critical-paths`
-entries, nothing more. No AST parsing, no multi-language dependency
-graph, no semantic analysis — an unrelated change (no path prefix
-matches) invents nothing: an empty result, never a guess. Deeper impact
-analysis is explicitly future work (Slice 23+ or an external engine's own
-capability).
+`TestImpactRequest`/`TestImpactResult` are a provider-independent contract: pluggable from a future internal engine, external engine, or (what this project actually implements) `orchestrator.qa_knowledge.analyze_test_impact_deterministic` — changed file path prefix-matched against `regression-map`/`critical-paths` entries, nothing more. No AST parsing, no multi-language dependency graph, no semantic analysis — an unrelated change (no path prefix matches) invents nothing: an empty result, never a guess. Deeper impact analysis is explicitly future work.
 
-## Engine independence — proven, not just asserted
+## Engine Independence — Proven, Not Just Asserted
 
-`QAEngine` is a bare `Protocol` (`def run(self, request: QARequest) ->
-QAResult`). `QAEngineCapabilities` describes what an engine can do
-(test levels, stacks, `can_author_tests`, `can_execute_existing_tests`,
-`supports_read_only`, `supports_resume`, `supports_external_artifacts`) —
-never who it is; no vendor name appears in any contract field anywhere in
-this module (`tests/test_qa.py::TestNoProviderSpecificSchema`).
+`QAEngine` is a bare `Protocol` (`def run(self, request: QARequest) -> QAResult`). `QAEngineCapabilities` describes what an engine can do (test levels, stacks, `can_author_tests`, `can_execute_existing_tests`, `supports_read_only`, `supports_resume`, `supports_external_artifacts`) — never who it is; no vendor name appears in any contract field anywhere in this module (`tests/test_qa.py::TestNoProviderSpecificSchema`).
 
-`tests/test_qa.py::TestEngineIndependence` runs two structurally
-different fake engines (one shaped like a future `InternalQAEngine`, one
-shaped like a future external adapter) through the exact same
-`evaluate_qa_verdict` and gets the same governed conclusion for
-equivalent evidence — concrete proof, not just a documentation claim,
-that `QARun`/`QAVerdict`/`QAPolicy`/the knowledge base never need to
-change to add a new engine.
+`tests/test_qa.py::TestEngineIndependence` runs two structurally different fake engines (one shaped like a future `InternalQAEngine`, one shaped like a future external adapter) through the exact same `evaluate_qa_verdict` and gets the same governed conclusion for equivalent evidence — concrete proof that `QARun`/`QAVerdict`/`QAPolicy`/the knowledge base never need to change to add a new engine.
 
-## What Slice 22 deliberately left out (now addressed by Slice 23)
+## InternalQAEngine (Python/pytest MVP)
 
-- ~~No `InternalQAEngine`~~ — built in Slice 23, see below.
-  `TestSpriteQAEngine`/`MomenticQAEngine`/`BrowserStackQAEngine`/
-  `DiffblueQAEngine` remain unbuilt, per the Slice 21 arbitration
-  (the QA build-vs-adopt arbitration (Git history): `HYBRID-READY` architecture,
-  `BUILD_INTERNAL_MINIMAL` immediate implementation).
-- ~~No `RealizationReport` extension~~ — added in Slice 23 (opt-in
-  `qa_run_store`, mirrors the Slice 20/21.5 pattern exactly).
-- No `QAEngineSelector` — Slice 23 has exactly one engine
-  (`InternalQAEngine`); real multi-engine selection logic remains
-  future work once a second engine exists.
-- No full human-approval workflow for `TestChangeAuthorization` — only
-  the contract (`ExpectedChangeSource` + justification + timestamp).
-- No AST/dependency-graph/semantic Test Impact Analysis — only the
-  minimal, directly-derivable-from-`.qa/` prefix-matching analyzer.
+`src/orchestrator/internal_qa_engine.py` is the first real `QAEngine` implementation (Slice 22's `Protocol`, satisfied by a synchronous `run()` that internally wraps its own async pipeline). Honestly scoped: Python/pytest only — a project with none of `pyproject.toml`/`pytest.ini`/`setup.cfg`/`tox.ini` is an unsupported stack, and the engine never attempts a command for it (the run resolves to `INCONCLUSIVE`, never `PASS`). No JavaScript/Java/mobile/browser/Playwright/BrowserStack/TestSprite/Momentic claim anywhere.
 
-## What Slice 23 deliberately left out (delivered by Slice 24 below)
-
-- ~~No wiring into `MVPManager`'s development → review → merge cycle~~ —
-  delivered by Slice 24: `_continue_after_development`/`_run_review`/
-  `_maybe_finalize_git`.
-- ~~No change to `compute_merge_eligibility` or `ReleaseManager`~~ —
-  delivered by Slice 24: additive `qa_required`/`qa_passed`/`qa_git_sha`/
-  `qa_run_terminal` kwargs and a `qa-verdict-pass` release check.
-- No automatic QA-FAIL → coding-agent → rework loop still holds in the
-  sense that `InternalQAEngine` itself never launches a coding agent —
-  but Slice 24 *does* now route a QA `FAIL(requires_coding_agent=True)`
-  into the existing REWORK machinery automatically (the same adaptive
-  developer/rework path Slice 17 already built, never a new "coding
-  agent launcher").
-
-## Slice 23 — InternalQAEngine (Python/pytest MVP)
-
-`src/orchestrator/internal_qa_engine.py` is the first real `QAEngine`
-implementation (Slice 22's `Protocol`, satisfied by a synchronous
-`run()` that internally wraps its own async pipeline). Honestly scoped:
-Python/pytest only — a project with none of `pyproject.toml`/
-`pytest.ini`/`setup.cfg`/`tox.ini` is an unsupported stack, and the
-engine never attempts a command for it (the run resolves to
-`INCONCLUSIVE`, never `PASS`). No JavaScript/Java/mobile/browser/
-Playwright/BrowserStack/TestSprite/Momentic claim anywhere.
-
-### Composition, never reimplementation
+### Composition, Never Reimplementation
 
 | Piece | Reused from | Never |
 |---|---|---|
 | Test execution | `validation.QualityGateRunner` — a targeted pytest command is just one more `ValidationCommand`, run under a synthetic, per-run `project_id` so it never mutates a project's durable config | A second subprocess test runner |
-| Deterministic test selection | `qa_knowledge.analyze_test_impact_deterministic` (Slice 22) | A new impact analyzer |
-| Read-only Final Verification | `qa.run_final_verification_gate` (Slice 21.5's `verify_repository_unchanged`) | A second read-only detector |
-| Protected-test enforcement | `qa_protection` (Slice 22) | A second baseline mechanism |
-| Governed verdict | `qa.evaluate_qa_verdict` (Slice 22) | The engine computing PASS/FAIL/INCONCLUSIVE itself |
-| QA Test Authoring worker selection/execution | `ComplexityEstimationRequest` → `ExecutionRecommendationService` → `AdaptiveExecutionSelector` → `RalphExecutionEngine` (Slice 16/17/19) | A second worker-selection or execution mechanism |
+| Deterministic test selection | `qa_knowledge.analyze_test_impact_deterministic` | A new impact analyzer |
+| Read-only Final Verification | `qa.run_final_verification_gate` (`verify_repository_unchanged`) | A second read-only detector |
+| Protected-test enforcement | `qa_protection` | A second baseline mechanism |
+| Governed verdict | `qa.evaluate_qa_verdict` | The engine computing PASS/FAIL/INCONCLUSIVE itself |
 
-### `InternalQAPlan` and test selection
+### `InternalQAPlan` and Test Selection
 
-`build_plan()` loads `.qa/` (via `load_qa_knowledge_base`), runs the
-deterministic Test Impact analyzer, and produces an `InternalQAPlan`
-(impacted areas, selected tests, required invariants, targeted/
-regression `ValidationCommand`s, rationale) — included in evidence, not
-a hidden intermediate.
+`build_plan()` loads `.qa/` (via `load_qa_knowledge_base`), runs the deterministic Test Impact analyzer, and produces an `InternalQAPlan` (impacted areas, selected tests, required invariants, targeted/regression `ValidationCommand`s, rationale) — included in evidence, not a hidden intermediate.
 
-Known-flaky selected tests (`.qa/known-flaky.yaml`, with a
-`retry_policy`) get their **own** `ValidationCommand`, never bundled
-into the main targeted-pytest invocation — a bundled failure can't be
-attributed to one specific test without parsing pytest's own output,
-which this MVP deliberately does not do. `_run_with_flaky_retry` then
-re-runs just that command, bounded by the retry budget parsed from
-`retry_policy` (never infinite); every attempt — pass or fail — is a
-real, separately persisted `QualityGateRunner` run, and the full attempt
-history is recorded in `QAResult.risks`, never silently dropped. A test
-that fails every attempt stays a real failure despite being listed in
-`known-flaky.yaml` — that file is never a skip list.
+Known-flaky selected tests (`.qa/known-flaky.yaml`, with a `retry_policy`) get their **own** `ValidationCommand`, never bundled into the main targeted-pytest invocation — a bundled failure can't be attributed to one specific test without parsing pytest's own output, which this MVP deliberately does not do. `_run_with_flaky_retry` then re-runs just that command, bounded by the retry budget parsed from `retry_policy` (never infinite); every attempt — pass or fail — is a real, separately persisted `QualityGateRunner` run, and the full attempt history is recorded in `QAResult.risks`, never silently dropped. A test that fails every attempt stays a real failure despite being listed in `known-flaky.yaml` — that file is never a skip list.
 
-Two-phase strategy: `TEST_AUTHORING` runs the targeted command only
-(fast feedback); `FINAL_VERIFICATION` runs the targeted command **and**
-the project's full configured regression suite (regression confidence).
-If nothing is selected and no regression command is configured, the
-engine raises `NoEvidenceAvailableError` — the caller (`run_qa_cycle`)
-turns this into a `FAILED` run, which `evaluate_qa_verdict` already maps
-to `INCONCLUSIVE` — never a `COMPLETED` run with an empty manifest that
-would otherwise be forced to `FAIL`.
+Two-phase strategy: `TEST_AUTHORING` runs the targeted command only (fast feedback); `FINAL_VERIFICATION` runs the targeted command **and** the project's full configured regression suite (regression confidence). If nothing is selected and no regression command is configured, the engine raises `NoEvidenceAvailableError` — the caller (`run_qa_cycle`) turns this into a `FAILED` run, which `evaluate_qa_verdict` already maps to `INCONCLUSIVE` — never a `COMPLETED` run with an empty manifest that would otherwise be forced to `FAIL`.
 
-### Failure classification
+### Failure Classification
 
-Deterministic-first (`classify_validation_status`): `TIMEOUT`/`ERROR` →
-`ENVIRONMENT_FAILURE`; a plain pytest failure stays `UNKNOWN` without
-more context — never guessed into `REGRESSION`/`TEST_DEFECT`/
-`EXPECTED_CHANGE` from a bare exit code. Conservative, and explicitly
-acceptable.
+Deterministic-first (`classify_validation_status`): `TIMEOUT`/`ERROR` → `ENVIRONMENT_FAILURE`; a plain pytest failure stays `UNKNOWN` without more context — never guessed into `REGRESSION`/`TEST_DEFECT`/`EXPECTED_CHANGE` from a bare exit code. Conservative, and explicitly acceptable.
 
-### QA Test Authoring
+### `RealizationReport` Extension (Opt-in)
 
-`InternalQATestAuthor.select_worker` requires `developer_worker_id`
-exclusion (forwarded as `author_worker_id` to the existing adaptive
-selector — the same governance `WorkerSelector` already enforces for
-review independence, never reimplemented) whenever a real development
-author exists; it is `None` only for a standalone QA analysis with no
-author at all (the Part R smoke). A distinct `reviewer_worker_id` is
-only *preferred*: tried first via `excluded_worker_ids`, and — only if
-that leaves zero eligible candidates — retried without excluding the
-reviewer, so a two-worker configuration is never blocked over a soft
-preference. `config/workers.yaml` gained a `qa_testing` capability on
-both `alice` and `victor` — no dedicated worker fabricated.
+`RealizationReportService` gained an optional `qa_run_store` parameter (same pattern as `git_work_item_store`). When supplied, the latest `QARun` for a WorkItem surfaces its engine/phase/verdict/expected-vs-observed SHA/counts/regressions in the report summary, and its events (`qa_run_created`, `qa_verdict_recorded`, …) appear in the timeline. Omitted entirely (`qa_run_id is None`) when no store is configured — fully backward compatible. HTML stays a pure, deterministic projection — never re-parsed as a source of truth anywhere in this codebase.
 
-`run_authoring` executes a real `ExecutionRequest` via
-`RalphExecutionEngine` with a `qa.authoring.start`/
-`qa.authoring.completed`/`qa.authoring.failed` application-level event
-(never a reserved Ralph topic). The payload is parsed strictly
-(`parse_qa_authoring_event`) — absent or malformed fails closed
-(`InvalidQAAuthoringEventError`), unlike `review.parse_findings`'s
-lenient raw-text fallback. The worker's own claim is **never** trusted
-alone: `verify_authoring_git_facts` independently diffs the workspace
-against `base_sha` and flags any file outside `tests/`/`fixtures/`/
-`.qa/` **and** outside pytest's own `test_*.py`/`*_test.py` filename
-convention (a real smoke run against `~/projects/ralph-spike` — a flat
-repo with no `tests/` directory — found this gap directly) **and**
-outside recognized runtime noise (`.ralph/`, `__pycache__`,
-`.pytest_cache`, matched as a path segment at any depth — the same real
-smoke run found a nested `__pycache__/*.pyc` wrongly flagged). Any
-remaining flagged file is an `AuthoringViolationError` condition — fail
-closed, no auto-repair. A protected existing test's mutation, detected
-via the Slice 22 baseline, is blocked unless a valid
-`TestChangeAuthorization` is supplied; a brand-new test is always
-allowed.
+## QA Integrated into the Delivery Workflow
 
-### `RealizationReport` extension (opt-in)
+QA is now a sixth/seventh opt-in `MVPManager` capability, composed exactly like quality gates, review, wait, recovery, adaptive execution, and git governance: supplying `qa_engine`+`qa_policy`+`qa_run_store` enables it; omitting any one preserves pre-integration behavior byte-for-byte (confirmed by the full pre-existing test suite passing unmodified). `qa_engine` is used exclusively through the `QAEngine` Protocol (`.run(request) -> QAResult`) — `mvp_manager.py` never imports or isinstance-checks `InternalQAEngine`; `tests/test_mvp_manager_workitem_flow.py` drives QA through scriptable `QAEngine` fakes only (`TestWorkItemNominalFlow`, `TestQAPhaseInterruption`, `TestQAOnlyResumeAfterInterruption`), with no LLM/Ralph execution in QA at all.
 
-`RealizationReportService` gained an optional `qa_run_store` parameter
-(same pattern as Slice 20/21.5's `git_work_item_store`). When supplied,
-the latest `QARun` for a WorkItem surfaces its engine/phase/verdict/
-expected-vs-observed SHA/counts/regressions in the report summary, and
-its events (`qa_run_created`, `qa_verdict_recorded`, …) appear in the
-timeline. Omitted entirely (`qa_run_id is None`) when no store is
-configured — fully backward compatible, verified against the existing
-Slice 18/20/21.5 test suite. HTML stays a pure, deterministic projection
-— never re-parsed as a source of truth anywhere in this codebase.
-
-### Real validation
-
-Real-provider smoke runs were executed manually during Slice 23 (scripts
-and results are in Git history; never run in CI).
-
-## Slice 24 — QA integrated into the delivery workflow
-
-QA is now a sixth/seventh opt-in `MVPManager` capability, composed
-exactly like quality gates (Slice 8), review (Slice 9), wait (Slice 11a),
-recovery (Slice 11b), adaptive execution (Slice 17), and git governance
-(Slice 20): supplying `qa_engine`+`qa_policy`+`qa_run_store` enables it;
-omitting any one preserves pre-Slice-24 behavior byte-for-byte (confirmed
-by the full pre-existing 1074-test suite passing unmodified). `qa_engine`
-is used exclusively through the `QAEngine` Protocol (`.run(request) ->
-QAResult`) — `mvp_manager.py` never imports or isinstance-checks
-`InternalQAEngine` (`tests/test_mvp_manager_qa_integration.py::
-TestProviderIndependence` proves this with two structurally different
-fake engines, one with no `build_plan`/`build_manifest` at all).
-
-### Target workflow, as actually implemented
+### Target Workflow, As Actually Implemented
 
 ```
-Development
-    -> QA Test Authoring (opt-in InternalQATestAuthor, adaptive)
-        -> PASS/acceptable evidence -> Quality Gates
-        -> FAIL + requires_coding_agent -> REWORK -> QA Test Authoring (bounded)
-        -> FAIL, not coding-fixable (e.g. protected-test violation) -> BLOCKED
-        -> INCONCLUSIVE (worker-selection quota, diagnosable) -> WAITING(QA_AUTHORING)
-        -> INCONCLUSIVE (structural) -> BLOCKED
-    -> Quality Gates (unchanged QualityGateRunner, current exact head)
-    -> Independent Review (unchanged Slice 19 adaptive review, current exact head)
-        -> REJECTED -> existing REWORK -> QA Test Authoring again (HEAD changed, old QA evidence stale)
+Development (DEV A)
+    -> Independent corrective review (DEV B) (unchanged adaptive review; quality gates run on the current exact head)
+        -> REJECTED -> existing REWORK -> Development again (HEAD changed, old review stale by construction)
         -> APPROVED -> Final QA Verification
-    -> Final QA Verification (read-only, QAPhase.FINAL_VERIFICATION)
-        -> PASS on exact current head -> mark COMPLETED -> Merge Eligibility (Slice 20/24)
-        -> FAIL + requires_coding_agent -> REWORK -> QA Authoring -> Gates -> **new** Review (mandatory — SHA changed, old APPROVED review is stale by construction) -> new Final QA
-        -> FAIL/INCONCLUSIVE otherwise -> BLOCKED
+    -> Final QA Verification (single deterministic QA phase, read-only, QAPhase.FINAL_VERIFICATION)
+        -> PASS on exact current head -> mark COMPLETED -> Merge Eligibility
+        -> FAIL -> DEV FIX -> QA rework (bounded: `QAPolicy.max_qa_cycles`, default 3, counted per `QAPhase.FINAL_VERIFICATION` run recorded in `QARunStore`)
+            -> exhausted -> HUMAN_REVIEW_REQUIRED / BLOCKED (deterministic ROADMAP.md TODO) — never a 4th automatic QA attempt
+        -> INCONCLUSIVE -> BLOCKED
 -> Merge Eligibility: gates PASS + review APPROVED + QA PASS, all on the *exact same* current head SHA -> mergeable
 -> Merge (ff-only, `auto_merge` still False by default)
 ```
 
-When `review_store` is not configured, Final QA Verification runs
-directly after gates PASS (same principle, one fewer stage) — proven by
-`TestNominalQAFlow`/`TestQAAuthoringFailRework`'s no-review fixtures.
+### Bounded Cycles — Two Independent Counters
 
-### Bounded cycles — two independent counters
+`QAPolicy.max_qa_cycles` counts `QAPhase.FINAL_VERIFICATION` runs recorded in `QARunStore` for the WorkItem (durable — a restart doesn't reset the count); `ReviewPolicy.max_review_cycles` remains entirely separate. Exceeding either -> `BLOCKED`, explicit reason, never an infinite loop.
 
-`QAPolicy.max_qa_cycles` counts `QAPhase.TEST_AUTHORING` runs recorded in
-`QARunStore` for the WorkItem (durable — a restart doesn't reset the
-count); `ReviewPolicy.max_review_cycles` remains entirely separate, as
-before. Exceeding either -> `BLOCKED`, explicit reason, never an infinite
-loop (`TestQAAuthoringFailRework::test_bounded_qa_cycles_blocks_after_max`).
+### SHA-Binding, Extended Never Re-Implemented
 
-### SHA-binding, extended never re-implemented
+`GitGovernanceService.compute_merge_eligibility` gained four additive kwargs (`qa_required`/`qa_passed`/`qa_git_sha`/`qa_run_terminal`, all default `False`/`None` — a caller that never passes them gets byte-identical pre-integration behavior). They are deliberately plain primitives, never a `QAVerdict`/`QAVerdictStatus` import — this module still never imports `orchestrator.qa` and never calls a QA engine itself, exactly the same purity `gate_passed`/`review_approved` already had. `qa_passed on SHA A` never authorizes SHA B — merge eligibility merges QA evidence with the same SHA-binding discipline `gate_passed`/`review_approved` already had. The merge-TOCTOU hardening in `merge()` is untouched and still runs on every QA-required merge.
 
-`GitGovernanceService.compute_merge_eligibility` gained four additive
-kwargs (`qa_required`/`qa_passed`/`qa_git_sha`/`qa_run_terminal`, all
-default `False`/`None` — a caller that never passes them gets
-byte-identical pre-Slice-24 behavior). They are deliberately plain
-primitives, never a `QAVerdict`/`QAVerdictStatus` import — this module
-still never imports `orchestrator.qa` and never calls a QA engine itself,
-exactly the same purity `gate_passed`/`review_approved` already had.
-`qa_passed on SHA A` never authorizes SHA B — `TestQAMergeEligibility`
-proves this directly against a real temporary repo. The Slice 21.5 H2/H3
-merge-TOCTOU hardening in `merge()` is untouched and still runs on every
-QA-required merge.
+### Protected-Test Baseline — SHA-Scoped, Never the Working Tree
 
-### QA authoring's own git-diff scope — a real bug found and fixed here
+`MVPManager._capture_protected_baseline` reads each configured `qa_protected_paths` entry's content *at* `base_sha` via `GitGovernanceService.read_file_at` (new: `LocalGitWorkspace.read_blob`, `git show <ref>:<path>` with raw bytes, never `text=True` — must hash identically to `qa_protection.hash_file`'s `path.read_bytes()`) — never the current working tree, which may already reflect a later commit by the time this runs. `mvp_manager.py` still never calls `subprocess` directly — every git operation goes through `GitGovernanceService`, protected-baseline capture included.
 
-`InternalQATestAuthor.run_authoring`'s `base_sha` parameter (Slice 23) is
-the pre-*this-execution* baseline `verify_authoring_git_facts` diffs
-against to detect a violation — **not** the WorkItem's overall base SHA.
-The first working version of this integration passed the WorkItem's
-original `base_sha` there, which flagged the developer's own legitimate
-prior commit as an "unauthorized production file" on every single QA
-authoring run once a real DEVELOPMENT phase preceded it (Slice 23's own
-Part R smoke never had a dev phase, so `base_sha == head_sha` trivially
-there and the bug never manifested). Fixed by passing the *current* head
-SHA (state immediately after DEVELOPMENT, immediately before QA
-authoring starts) instead — caught by `TestNominalQAFlow`, which fails
-loudly without the fix.
+### QA Interruption Recovery
 
-### Protected-test baseline — SHA-scoped, never the working tree
+`WaitPhase.QA_AUTHORING` exists only as a decode-only enum value (the same applies to `QAPhase.TEST_AUTHORING`): no current code path records a QA Test Authoring wait, and there is no `QA_TESTING_ROLE` — QA runs through `MVPManager`'s `qa_engine` directly, never through a QA worker.
 
-`MVPManager._capture_protected_baseline` reads each configured
-`qa_protected_paths` entry's content *at* `base_sha` via
-`GitGovernanceService.read_file_at` (new: `LocalGitWorkspace.read_blob`,
-`git show <ref>:<path>` with raw bytes, never `text=True` — must hash
-identically to `qa_protection.hash_file`'s `path.read_bytes()`) — never
-the current working tree, which may already reflect a later commit by
-the time this runs. `mvp_manager.py` still never calls `subprocess`
-directly (a dedicated test enforces this) — every git operation goes
-through `GitGovernanceService`, protected-baseline capture included.
-`TestProtectedTestIntegration` proves an unauthorized protected-file
-mutation blocks the whole workflow.
-
-### Wait / Recovery for QA Test Authoring
-
-`WaitPhase.QA_AUTHORING` (new): development already succeeded before this
-wait is ever recorded, so resuming re-enters `RUNNING` directly (a new
-`WorkItemStatus.RUNNING -> WAITING -> RUNNING` transition, added
-specifically for this — never `READY`, development is never re-run).
-`_execute_work_item`'s post-development pipeline (gates/review/final QA)
-was factored into a shared `_continue_after_development`, so both a fresh
-attempt and a `QA_AUTHORING` wait/recovery resume go through the exact
-same code path — never a second, parallel pipeline. Recovery: an
-orphaned/interrupted `QA_TESTING_ROLE` execution is reconciled exactly
-like a `developer`-role one (`RecoveryCoordinator.reconcile_work_item`'s
-`RUNNING`-status role filter now covers both), and the resumed attempt's
-author exclusion is still read from the *last development-role* handoff,
-never the crashed QA worker's own recovery handoff — mirroring the
-review-recovery pattern exactly. `TestQAAuthoringWait`/
-`TestQAAuthoringRecovery` cover both.
+Recovery of an interrupted QA attempt is `MVPManager._resume_qa_only` (P18-03): `RecoveryCoordinator.reconcile_work_item` first confirms DEV A/DEV B already durably succeeded (family B vs family A developer execution), then `_resume_qa_only` launches a brand-new QA attempt on that same code — never a replayed development execution. It reads `expected_base_sha`/`expected_head_sha` from the interrupted `QARun` itself, reconciles/validates the governed HEAD exactly like the DEV_B_REVIEW resume, and any drift since the interruption fails closed (`GitHeadDriftError`/`DirtyWorkingTreeError`, existing invariants — never a new one). `QARunStatus.RUNNING`/`INTERRUPTED` runs are reconciled to `INTERRUPTED`; a technically unfinished QA run can only yield an `INCONCLUSIVE` verdict, never `PASS`.
 
 ### ReleaseManager
 
-One additive check, `qa-verdict-pass` (opt-in via `qa_run_store`,
-mirrors `governed-work-items-merged`'s exact shape): every COMPLETED
-WorkItem this project actually tracked a QA run for must have a passing
-Final Verification `QAVerdict` on record; a WorkItem QA was never used
-for is never penalized.
+One additive check, `qa-verdict-pass` (opt-in via `qa_run_store`, mirrors `governed-work-items-merged`'s exact shape): every COMPLETED WorkItem this project actually tracked a QA run for must have a passing Final Verification `QAVerdict` on record; a WorkItem QA was never used for is never penalized.
 
 ### RealizationReport / ActivityReport
 
-`RealizationReport`'s Slice 23 `qa_run_store` extension already surfaces
-the *latest* QA run/verdict per WorkItem — sufficient for Slice 24's
-richer QA/rework cycles without further change (verified against the
-existing test suite, still green). `ActivityReport` was not touched — no
-current release/planning decision depends on QA-specific counters there.
-
-### Self-dogfood acceptance
-
-Full-pipeline self-dogfood acceptance passed on 2026-09-16 (script and
-detailed record in Git history).
+`RealizationReport`'s `qa_run_store` extension already surfaces the *latest* QA run/verdict per WorkItem — sufficient for richer QA/rework cycles without further change (verified against the existing test suite, still green). `ActivityReport` was not touched — no current release/planning decision depends on QA-specific counters there.
