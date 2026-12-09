@@ -96,8 +96,9 @@ jour automatique, aucune inférence, aucun téléchargement.
 | WI-UPD-04 — `check_updates()`, cache 24 h, désactivation | moteur | WI-UPD-02, 03 |
 | WI-UPD-05 — Notifications et `--check` | AIDO Code | WI-UPD-04 publié |
 
-WI-UPD-01 à 04 forment le `Current milestone` `updates-engine`, en `DRAFT`
-(non exécutable). Aucun WorkItem n'est créé tant que le jalon n'est pas
+WI-UPD-01 à 04 forment le milestone `updates-engine`, en `DRAFT` (non
+exécutable), qui suit `instructions-engine` : à la fin de celui-ci, il devient le
+`Current milestone`. Aucun WorkItem n'est créé tant que le jalon n'est pas
 `APPROVED`. WI-UPD-05 relève du dépôt AIDO Code. M6 (`aido doctor`)
 réutilisera `check_updates()`.
 
@@ -329,13 +330,107 @@ explicite de l'utilisateur.
 - [La PR #74](https://github.com/yannickameur/ai-dev-orchestrator/pull/74) prépare Python 3.14 et la prochaine version. [L'issue #67](https://github.com/yannickameur/ai-dev-orchestrator/issues/67) suit la migration.
 - **Réconciliation du 2026-12-09.** Le jalon `opencode-unrestricted` (livré en
   v0.2.9, MVP jamais créé dans la base) est archivé tel quel ci-dessous, sans
-  WorkItem de régularisation. Le `Current milestone` est `updates-engine` en
-  `Status: DRAFT` : `aido validate` l'accepte, `aido run` le refuse. L'activation
+  WorkItem de régularisation. Le `Current milestone` est `instructions-engine` en
+  `Status: DRAFT` (`updates-engine` le suit, intact) : `aido validate` l'accepte,
+  `aido run` le refuse. L'activation
   est le passage à `APPROVED` après validation de l'opérateur et autorisation de
   consommation des workers (voir [UPDATES_CYCLE](docs/UPDATES_CYCLE.md)). Aucun
   état historique n'est modifié : `bootstrap` ne fait qu'ajouter un MVP.
 
 ## Current milestone
+
+Status: DRAFT
+
+### ID
+
+instructions-engine
+
+### Objective
+
+Control what a worker receives and verify that it changes the work. WI-INSTR-01 (MVP context sent to every phase, explicit authority order, refusal of an oversized context) is delivered in v0.2.17 and is not a WorkItem of this milestone. Factor the instructions deterministically (DRY, KISS, YAGNI, REUSE FIRST, single responsibility, composition, progressive disclosure), at design time in the guides and at run time in the existing prompt builders, with no LLM call, no external compressor and no new framework. Critical controls (permissions, DEV B independence, QA, Git) stay in code. Specification, baseline measurements and protocol: docs/INSTRUCTIONS_CYCLE.md. DRAFT until the operator approves the transition and an independent worker pair is available; flipping this line to APPROVED is the activation. updates-engine follows, unchanged.
+
+### Acceptance criteria
+
+- Every instruction sent to a worker has an owner, a recipient, a loading condition, a measured token cost and a trace (path, SHA, size), without any secret.
+- No uncontrolled duplication between engine prompt constants, role guides, project AGENTS.md, initial_prompt and the backend's native discovery. Each generic rule has one canonical source.
+- Factoring never removes a protected constraint: a test proves every protected rule is present in each composed prompt.
+- Documentation describes the current system; code that is implemented but not wired is stated as such.
+
+### WorkItems
+
+#### WI-DOC-01 — Current documentation of the engine
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Separate by type: developer instructions (AGENTS.md), usage documentation, contracts, runtime worker resources, plan (ROADMAP.md) and execution evidence. Remove historical narratives, banners and obsolete studies; Git keeps the history. ROADMAP.md keeps only the current milestone and future work.
+- Replace docs/ADAPTIVE_EXECUTION.md by a short statement of the real state: AdaptiveExecutionSelector is implemented but not wired into the flow. Clean docs/QA_GOVERNANCE.md and docs/MULTI_ROLE_GUIDANCE.md. Keep migration, rollback and compatibility constraints that still apply. Delete no code.
+- Describe the current system only. Later WorkItems update the documentation of their own change in their own pull request.
+
+#### WI-INSTR-02 — Instruction inventory and backend parity
+
+Dependencies: WI-DOC-01
+Capabilities: development
+
+Acceptance criteria:
+
+- Before launch, detect the instruction files and skills the backend will discover (name, path, hash, size, never a secret) and record them with the execution. Distinguish available, discovered, injected and actually used; a trace is not proof of obedience.
+- Parity table per backend and per verified CLI version: native discovery of AGENTS.md, nested files, override files, CLAUDE.md alongside AGENTS.md, size cap. Codex and OpenCode are verified without a paid call; Claude Code needs a call and stays subject to authorization.
+- Inject AGENTS.md only for a backend that does not discover it, at the base SHA, never twice. Tests for resume on SHA, absent, oversized and modified files.
+- Document the native compaction mechanisms of the backends and of Ralph. Observe only: modify and enable nothing.
+
+#### WI-INSTR-03 — Guide consolidation and deterministic factoring
+
+Dependencies: WI-INSTR-02
+Capabilities: development
+
+Acceptance criteria:
+
+- Review the relevance of each guide, not only its location. Define a common base, specific instructions for DEV A, DEV B and DEV FIX, and specialized guides (UX, UI) loaded only when the task needs them. Each generic rule (REUSE CONTEXT FIRST, KISS, YAGNI, TDD, security) has one canonical source, shipped with the engine; specialized guides keep only their role-specific complements.
+- Deterministic deduplication only: remove strictly identical blocks of the same scope and authority, load each block once, read a resource once per SHA. Similar sentences with different responsibility or scope are kept. Deduplication never removes a negation, an operator constraint, a provenance or an acceptance criterion.
+- Measure the context of each phase before and after, with the real prompt builders. Tests prove full conservation of the protected constraints.
+- Packaging test outside the checkout: the wheel carries the guides and injects no development instruction of this repository into a third-party project.
+- Reasoned decision on instruction_scope: keep it only where a use is demonstrated, otherwise remove it while keeping historical WorkItems readable. Document the limits of the WI-INSTR-01 guards (characters rather than tokens, model windows, several responsibilities assembled in mvp.objective) without changing them before measurement.
+
+#### WI-INSTR-04 — Progressive control of worker environments
+
+Dependencies: WI-INSTR-02
+Capabilities: development
+
+Acceptance criteria:
+
+- Inventory the skills, MCP servers, plugins and instructions reachable by each backend. Opt-in, testable and reversible isolation using each backend's native mechanism; keep authentication, subscriptions and authorized capabilities. A different HOME is not a security boundary.
+- A mandatory skill that is absent is refused before launch, an optional one is not blocking, and a skill is never reported as used because it is present. Bounded trial per backend before any decision.
+
+#### WI-INSTR-05 — Measure the real effect
+
+Dependencies: WI-INSTR-03, WI-INSTR-04
+Capabilities: development
+
+Acceptance criteria:
+
+- Comparative protocol over three configurations: reference, optimized guides, optimized guides with specialized skills. Measures: functional success, defects detected, observable tokens, duration, tool calls, failures and resumes.
+- Discriminating tasks whose result cannot be obtained by reading another copy of the instruction in the workspace. Decision on skills.enabled taken on measurements. Fix the Ralph 2.10.1 comment.
+- The consumption budget is approved by the operator before any real call that needs authorization.
+
+### QA
+
+#### QA-INSTR-ENGINE — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+### Out of scope
+
+- External context compressors, a ContextCompressionEngine, a SkillManager, RAG or any new framework.
+- Removal of dormant adaptive-execution code (separate review P16).
+- Starting Updates, M6, P14 or M5.
+
+## Next milestone — Updates (updates-engine)
 
 Status: DRAFT
 
