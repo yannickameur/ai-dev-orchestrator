@@ -370,6 +370,19 @@ Acceptance criteria:
 - No filename filter and no `.claude/` rule: the decision rests on what existed before the WorkItem. Do not edit .gitignore, do not delete or modify any operator file, do not rewrite history. Reuse the existing governance service and event log.
 - Tests with a real temporary Git repository, red before the fix: a pre-existing untracked file swept in by `git add -A` is refused; a file created by the worker is accepted; a resumed execution keeps its own earlier files; an ignored file is never staged. Update docs/GIT_GOVERNANCE.md with what the check covers and what it cannot detect: a sensitive file created by the worker itself is not detected, and names are not a reliable test.
 
+#### WI-BASE-GIT-02 — Make the pre-existing file check compatible with existing databases
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- WI-BASE-GIT-01 shipped with two measured defects. First, it added an `untracked_snapshot` column to `git_work_items` inside `CREATE TABLE IF NOT EXISTS`, which does not alter an existing table: on a database created by v0.2.17, `prepare_work_item` fails with "table git_work_items has no column named untracked_snapshot". Second, its snapshot lists ignored files too (19331 paths, 1.9 MB on this repository) and stores it twice.
+- Red tests first. A store created with the v0.2.17 schema (no `untracked_snapshot` column, 17 columns) must open, prepare a fresh WorkItem, persist it, reload it and still refuse a commit that adds a pre-existing untracked file. The snapshot of a repository with a large ignored directory must not contain any ignored path.
+- Remove the column and the record field. No schema change anywhere: record the snapshot once, as a single event with a JSON detail in the existing insert-only `git_governance_events` log, at fresh preparation only, and read it back from that log for the check. A WorkItem with no such event passes.
+- Take the snapshot from `working_tree_status().untracked`, which uses git's own ignore rules and collapses untracked directories to a trailing-slash entry that matches by prefix. Remove `all_untracked_files`. Document that a force-added ignored file is not covered.
+- Keep the typed error, the refusal before merge authorization, the behavior for resumed executions and the existing tests, adapted. Update docs/GIT_GOVERNANCE.md accordingly. Do not edit .gitignore, do not delete or modify operator files, do not rewrite history.
+
 #### WI-DOCS-01 — Adaptive execution: state the real status
 
 Dependencies: none
