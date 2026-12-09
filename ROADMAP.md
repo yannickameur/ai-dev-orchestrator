@@ -370,6 +370,18 @@ Acceptance criteria:
 - No filename filter and no `.claude/` rule: the decision rests on what existed before the WorkItem. Do not edit .gitignore, do not delete or modify any operator file, do not rewrite history. Reuse the existing governance service and event log.
 - Tests with a real temporary Git repository, red before the fix: a pre-existing untracked file swept in by `git add -A` is refused; a file created by the worker is accepted; a resumed execution keeps its own earlier files; an ignored file is never staged. Update docs/GIT_GOVERNANCE.md with what the check covers and what it cannot detect: a sensitive file created by the worker itself is not detected, and names are not a reliable test.
 
+#### WI-BASE-BRIDGE-01 — Keep the inactivity watchdog fed while an OpenCode worker only calls tools
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Root cause, measured in OpenCode's session database: `src/orchestrator/opencode_nvidia_ralph_bridge.py` forwards only assistant `text` events to Ralph. A worker that reads files, runs tests and edits emits tool events only, so Ralph sees no output for 300 seconds and sends SIGTERM to a worker that is actively working. Sessions killed at exactly 5.0 minutes showed 19 to 66 tool calls, message gaps of 0 to 2 seconds and activity in their last minute, so they were neither looping nor stuck. It stopped WI-DOC-01, WI-BASE-GIT-01 and WI-BASE-GIT-02 repeatedly.
+- For each non-text event OpenCode emits during a run (tool use, step start or finish), print one short neutral progress line on stdout, made only of the event type and the tool name. Never print tool input, tool output, file content, command lines, paths or any environment value. Assistant `text` events are forwarded exactly as before, with the existing redaction of the API key.
+- Tests with a simulated OpenCode process, red before the fix: a run made only of tool events for longer than the inactivity delay produces output lines at the pace of the events; no emitted line contains the tool input, the tool output or the key; text events are unchanged; malformed records are still ignored; the exit code handling is unchanged.
+- Do not change the 300 second Ralph delay, the 900 second phase ceiling, the model, the permissions or any other bridge behavior. Update the docstring of the module and the relevant documentation so that they say what is forwarded and why.
+
 #### WI-BASE-GIT-02 — Make the pre-existing file check compatible with existing databases
 
 Dependencies: none
