@@ -2,7 +2,7 @@
 
 ## Livré
 
-- **v0.2.16** (2026-12-09, `f77a294`) : version stable courante, publiée avec
+- **v0.2.17** (2026-12-09) : version stable courante, publiée avec
   AIDO Code v0.2.10. Python 3.14 et Ralph 2.12.0.
 - Depuis v0.2.3 (`d7092c4`) : v0.2.4 sélection des workers Ollama par modèle
   installé (#77) ; v0.2.5 estimation de complexité et admission par profil
@@ -15,14 +15,17 @@
   reviewers indépendants exigés ; v0.2.14 reprise sans jamais sauter un DEV B
   en attente ; v0.2.15 indépendance de DEV B jugée sur le modèle réellement
   exécuté ; v0.2.16 état de chaque fournisseur nommé quand aucun worker n'est
-  éligible et attente du bon reset.
+  éligible et attente du bon reset ; v0.2.17 contexte du MVP (règles du projet,
+  objectif et critères du jalon, chemins des sources) transmis à chaque phase de
+  développement, avec ordre d'autorité explicite et refus d'un contexte trop long
+  au lieu d'une troncature.
 - Exécution et reprise gouvernées, sélection des workers par capacité et
   disponibilité, revue indépendante selon la politique, QA déterministe liée
   au SHA et confirmation de l’intégration Git avant clôture.
 - Supervision des workers et échéance d’inactivité bornée, accès Ollama
   configurable avec repli cloud, sondes de disponibilité des fournisseurs.
 - [Releases](https://github.com/yannickameur/ai-dev-orchestrator/releases)
-  · [v0.2.16](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.16)
+  · [v0.2.17](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.17)
   · [Preuves P2](docs/P2_ACCEPTANCE.json)
   · [Roadmap historique](https://github.com/yannickameur/ai-dev-orchestrator/blob/d7092c4/ROADMAP.md).
 
