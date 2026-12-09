@@ -11,6 +11,7 @@ anywhere in this file.
 from __future__ import annotations
 
 import inspect
+import sqlite3
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1124,3 +1125,369 @@ def test_rename_into_runtime_noise_is_not_noise(tmp_path: Path) -> None:
 
     assert set(ws.changed_files(base, tip)) == {"src/x.py", ".ralph/x.py"}
     assert not GitGovernanceService._same_up_to_noise(ws, base, tip, RALPH_RUNTIME_NOISE_PREFIXES)
+
+
+# --- pre-existing untracked file detection ------------------------------------
+
+
+class TestPreExistingUntrackedFileDetection:
+    """Tests for detecting pre-existing untracked files committed during a WorkItem."""
+
+    def test_pre_existing_untracked_file_committed_is_refused(self, tmp_path: Path) -> None:
+        """A pre-existing untracked file that gets committed via git add -A
+        must be detected and refused at merge eligibility time."""
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Create a pre-existing untracked file (operator's local config)
+        # Use a non-ignored path since the snapshot now respects git's ignore rules
+        (repo / "operator_config.json").write_text('{"theme": "dark"}\n')
+
+        # Fresh preparation - captures snapshot including operator_config.json
+        service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        # Worker does work and commits (including the pre-existing file via git add -A)
+        ws = LocalGitWorkspace(repo)
+        ws.switch(work_branch_name("wi-1"))
+        (repo / "feature.py").write_text("def feature():\n    return 42\n")
+        _run_git(repo, "add", "-A")  # Stages new work files AND the pre-existing untracked file
+        _run_git(repo, "commit", "-m", "add feature")
+        service.capture_head("wi-1", repository_path=repo)
+
+        # Merge eligibility should FAIL because pre-existing untracked file was committed
+        result = service.compute_merge_eligibility(
+            "wi-1", repository_path=repo, work_item_status="completed",
+            gate_passed=True, gate_git_sha=ws.head_sha(), review_approved=True, review_git_sha=ws.head_sha(),
+        )
+        assert result.mergeable is False
+        assert "pre-existing untracked file" in result.reason
+        assert "operator_config.json" in result.reason
+
+    def test_file_created_after_preparation_is_accepted(self, tmp_path: Path) -> None:
+        """A file created by the worker AFTER preparation is not in the snapshot
+        and should be accepted."""
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Fresh preparation - no pre-existing untracked files
+        service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        # Worker creates a new file and commits it
+        ws = LocalGitWorkspace(repo)
+        ws.switch(work_branch_name("wi-1"))
+        (repo / "new_feature.py").write_text("def new_feature():\n    return 42\n")
+        _run_git(repo, "add", "new_feature.py")
+        _run_git(repo, "commit", "-m", "add new feature")
+        service.capture_head("wi-1", repository_path=repo)
+
+        # Merge eligibility should PASS - new file not in snapshot
+        result = service.compute_merge_eligibility(
+            "wi-1", repository_path=repo, work_item_status="completed",
+            gate_passed=True, gate_git_sha=ws.head_sha(), review_approved=True, review_git_sha=ws.head_sha(),
+        )
+        assert result.mergeable is True
+
+    def test_directory_prefix_match_in_snapshot(self, tmp_path: Path) -> None:
+        """A directory entry ending in / in the snapshot matches by prefix."""
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Create a pre-existing untracked directory with files
+        (repo / "local_config").mkdir(parents=True, exist_ok=True)
+        (repo / "local_config" / "settings.json").write_text('{}')
+        (repo / "local_config" / "cache.db").write_text('data')
+
+        # Fresh preparation - captures snapshot including local_config/
+        service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        # Worker commits a file under the pre-existing directory
+        ws = LocalGitWorkspace(repo)
+        ws.switch(work_branch_name("wi-1"))
+        (repo / "feature.py").write_text("def feature():\n    return 42\n")
+        _run_git(repo, "add", "-A")
+        _run_git(repo, "commit", "-m", "add feature")
+        service.capture_head("wi-1", repository_path=repo)
+
+        # Merge eligibility should FAIL - local_config/ was in snapshot
+        result = service.compute_merge_eligibility(
+            "wi-1", repository_path=repo, work_item_status="completed",
+            gate_passed=True, gate_git_sha=ws.head_sha(), review_approved=True, review_git_sha=ws.head_sha(),
+        )
+        assert result.mergeable is False
+        assert "pre-existing untracked file" in result.reason
+        # The exact files committed should be mentioned
+        assert "local_config/settings.json" in result.reason
+        assert "local_config/cache.db" in result.reason
+
+    def test_ignored_file_never_staged_passes(self, tmp_path: Path) -> None:
+        """An ignored file is never staged by git, so it's never in the
+        changed files and passes automatically."""
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Add .gitignore with a pattern
+        (repo / ".gitignore").write_text("*.local\n")
+        _run_git(repo, "add", ".gitignore")
+        _run_git(repo, "commit", "-m", "add gitignore")
+
+        # Create an ignored file
+        (repo / "config.local").write_text('{"secret": "value"}\n')
+
+        # Fresh preparation - ignored file is NOT in untracked (git status doesn't show it)
+        service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        # Worker does work and commits
+        ws = LocalGitWorkspace(repo)
+        ws.switch(work_branch_name("wi-1"))
+        (repo / "feature.py").write_text("def feature():\n    return 42\n")
+        _run_git(repo, "add", "-A")
+        _run_git(repo, "commit", "-m", "add feature")
+        service.capture_head("wi-1", repository_path=repo)
+
+        # Merge eligibility should PASS - ignored file was never staged
+        result = service.compute_merge_eligibility(
+            "wi-1", repository_path=repo, work_item_status="completed",
+            gate_passed=True, gate_git_sha=ws.head_sha(), review_approved=True, review_git_sha=ws.head_sha(),
+        )
+        assert result.mergeable is True
+
+    def test_large_ignored_directory_not_in_snapshot(self, tmp_path: Path) -> None:
+        """A snapshot of a repository with a large ignored directory must not
+        contain any ignored path: the snapshot comes from
+        working_tree_status().untracked, which respects git's own ignore
+        rules, so ignored directories never appear and can never be wrongly
+        refused as pre-existing untracked files (regression for the
+        19331-path / 1.9 MB ignored-file snapshot defect)."""
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Ignore a whole directory, then fill it with many files.
+        (repo / ".gitignore").write_text("build_output/\n")
+        _run_git(repo, "add", ".gitignore")
+        _run_git(repo, "commit", "-m", "add gitignore")
+
+        (repo / "build_output").mkdir(parents=True)
+        for i in range(200):
+            (repo / "build_output" / f"file_{i}.txt").write_text(f"{i}\n")
+
+        # Fresh preparation - the ignored directory must not appear in the
+        # snapshot logged as untracked_snapshot_captured.
+        service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        events = store.list_events("wi-1")
+        snapshot_event = next(e for e in events if e[0] == "untracked_snapshot_captured")
+        detail = snapshot_event[1]
+        assert "build_output/" not in detail
+        for i in range(200):
+            assert f"build_output/file_{i}.txt" not in detail
+
+        # git add -A never stages ignored content, so merge eligibility
+        # passes even though the directory holds 200 files.
+        ws = LocalGitWorkspace(repo)
+        ws.switch(work_branch_name("wi-1"))
+        (repo / "feature.py").write_text("def feature():\n    return 42\n")
+        _run_git(repo, "add", "-A")
+        _run_git(repo, "commit", "-m", "add feature")
+        service.capture_head("wi-1", repository_path=repo)
+
+        result = service.compute_merge_eligibility(
+            "wi-1", repository_path=repo, work_item_status="completed",
+            gate_passed=True, gate_git_sha=ws.head_sha(), review_approved=True, review_git_sha=ws.head_sha(),
+        )
+        assert result.mergeable is True
+
+    def test_work_item_without_snapshot_event_passes(self, tmp_path: Path) -> None:
+        """A WorkItem prepared before the snapshot feature has no
+        'untracked_snapshot_captured' event and passes automatically."""
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Prepare work item (fresh) - this creates the snapshot event
+        service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        # Simulate an old WorkItem by deleting the snapshot event from the log
+        # (direct DB manipulation to remove the event)
+        with store._conn:
+            store._conn.execute(
+                "DELETE FROM git_governance_events WHERE work_item_id = ? AND event_type = ?",
+                ("wi-1", "untracked_snapshot_captured"),
+            )
+
+        # Verify the event is gone
+        events = store.list_events("wi-1")
+        event_types = [e[0] for e in events]
+        assert "untracked_snapshot_captured" not in event_types
+
+        # Do work and commit - should PASS because no snapshot event exists
+        ws = LocalGitWorkspace(repo)
+        ws.switch(work_branch_name("wi-1"))
+        (repo / "feature.py").write_text("def feature():\n    return 42\n")
+        _run_git(repo, "add", "feature.py")
+        _run_git(repo, "commit", "-m", "add feature")
+        service.capture_head("wi-1", repository_path=repo)
+
+        # Should pass (no snapshot event means no check)
+        result = service.compute_merge_eligibility(
+            "wi-1", repository_path=repo, work_item_status="completed",
+            gate_passed=True, gate_git_sha=ws.head_sha(), review_approved=True, review_git_sha=ws.head_sha(),
+        )
+        assert result.mergeable is True
+
+    def test_old_schema_database_works(self, tmp_path: Path) -> None:
+        """A database created with the v0.2.17 schema (17 columns, no
+        untracked_snapshot column) must open, prepare a fresh WorkItem,
+        persist it, reload it, and still refuse a commit that adds a
+        pre-existing untracked file."""
+        # Create a database with the old schema (explicitly, without the column)
+        db_path = tmp_path / "git_governance.sqlite3"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("""
+            CREATE TABLE git_work_items (
+                work_item_id TEXT PRIMARY KEY,
+                git_work_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                mvp_id TEXT NOT NULL,
+                repository_path TEXT NOT NULL,
+                base_branch TEXT NOT NULL,
+                work_branch TEXT NOT NULL,
+                base_sha TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                current_head_sha TEXT,
+                merged_at TEXT,
+                merged_sha TEXT,
+                pull_request_number INTEGER,
+                pull_request_url TEXT,
+                conflict_reason TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE git_governance_events (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_item_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.commit()
+        conn.close()
+
+        # Now open it with the current store (which expects 17 columns)
+        store = GitWorkItemStore(db_path, clock=lambda: UTC_NOW)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Create a pre-existing untracked file
+        (repo / "operator_config.json").write_text('{"theme": "dark"}\n')
+
+        # Fresh preparation - should work and capture snapshot event
+        record = service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+        assert record.status is GitWorkItemStatus.PREPARED
+
+        # Reload and verify
+        reloaded = store.get("wi-1")
+        assert reloaded.work_item_id == "wi-1"
+        assert reloaded.base_sha == record.base_sha
+
+        # Worker commits the pre-existing file via git add -A
+        ws = LocalGitWorkspace(repo)
+        ws.switch(work_branch_name("wi-1"))
+        (repo / "feature.py").write_text("def feature():\n    return 42\n")
+        _run_git(repo, "add", "-A")
+        _run_git(repo, "commit", "-m", "add feature")
+        service.capture_head("wi-1", repository_path=repo)
+
+        # Merge eligibility should FAIL because pre-existing untracked file was committed
+        result = service.compute_merge_eligibility(
+            "wi-1", repository_path=repo, work_item_status="completed",
+            gate_passed=True, gate_git_sha=ws.head_sha(), review_approved=True, review_git_sha=ws.head_sha(),
+        )
+        assert result.mergeable is False
+        assert "pre-existing untracked file" in result.reason
+        assert "operator_config.json" in result.reason
+
+    def test_resume_after_commit_keeps_own_files(self, tmp_path: Path) -> None:
+        """Files created by the WorkItem's own earlier executions are not in
+        the snapshot and are never refused, so resume works."""
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Fresh preparation
+        service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        # First execution: worker creates and commits a file
+        ws = LocalGitWorkspace(repo)
+        ws.switch(work_branch_name("wi-1"))
+        (repo / "feature1.py").write_text("def feature1():\n    return 1\n")
+        _run_git(repo, "add", "feature1.py")
+        _run_git(repo, "commit", "-m", "add feature 1")
+        service.capture_head("wi-1", repository_path=repo)
+
+        # Simulate resume: prepare again (reconciles, doesn't recapture snapshot)
+        service2 = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        service2.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        # Second execution: worker creates another file
+        ws2 = LocalGitWorkspace(repo)
+        ws2.switch(work_branch_name("wi-1"))
+        (repo / "feature2.py").write_text("def feature2():\n    return 2\n")
+        _run_git(repo, "add", "feature2.py")
+        _run_git(repo, "commit", "-m", "add feature 2")
+        service2.capture_head("wi-1", repository_path=repo)
+
+        # Merge eligibility should PASS - both files created during work, not pre-existing
+        result = service2.compute_merge_eligibility(
+            "wi-1", repository_path=repo, work_item_status="completed",
+            gate_passed=True, gate_git_sha=ws2.head_sha(), review_approved=True, review_git_sha=ws2.head_sha(),
+        )
+        assert result.mergeable is True
+
+    def test_verify_method_directly(self, tmp_path: Path) -> None:
+        """Test the verify_no_pre_existing_untracked_files method directly."""
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Create pre-existing untracked file
+        (repo / "pre_existing.txt").write_text("pre-existing\n")
+
+        service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        # Commit the pre-existing file
+        ws = LocalGitWorkspace(repo)
+        ws.switch(work_branch_name("wi-1"))
+        _run_git(repo, "add", "-A")
+        _run_git(repo, "commit", "-m", "commit pre-existing")
+        service.capture_head("wi-1", repository_path=repo)
+
+        # Direct verification should raise
+        from orchestrator.git_governance import PreExistingUntrackedFileError
+        with pytest.raises(PreExistingUntrackedFileError) as excinfo:
+            service.verify_no_pre_existing_untracked_files("wi-1", repository_path=repo)
+        assert "pre_existing.txt" in excinfo.value.matching_paths
+
+    def test_snapshot_logged_as_event(self, tmp_path: Path) -> None:
+        """The untracked snapshot is logged as an event for audit trail."""
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        (repo / "pre_existing.txt").write_text("pre-existing\n")
+
+        service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo)
+
+        events = store.list_events("wi-1")
+        event_types = [e[0] for e in events]
+        assert "untracked_snapshot_captured" in event_types
+        # Find the snapshot event
+        snapshot_event = next(e for e in events if e[0] == "untracked_snapshot_captured")
+        assert "pre_existing.txt" in snapshot_event[1]

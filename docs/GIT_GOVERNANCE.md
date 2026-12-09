@@ -233,6 +233,65 @@ real need. No real PR was created and no real network call was made while
 building or testing this slice — every PR test injects a fake subprocess
 runner and asserts the exact argv.
 
+## Pre-existing untracked file protection
+
+Ralph's landing auto-commits with `git add -A`, which stages every
+untracked, non-ignored file in the working tree at that moment — including
+an operator's local file that pre-existed the WorkItem (e.g.
+``.claude/settings.local.json``). This contradicts the governance rule that
+untracked files are never auto-added. Slice 20's governance does not change
+Ralph's auto-commit mechanism; instead it adds a fail-closed check at
+merge-eligibility time.
+
+### How it works
+
+When a WorkItem is freshly prepared (not on resume or reconcile),
+`GitGovernanceService.prepare_work_item` captures a snapshot of untracked
+paths from `working_tree_status().untracked` (which uses
+``git status --porcelain=v1``) and logs it as a single
+``untracked_snapshot_captured`` event in the insert-only
+``git_governance_events`` audit log. The snapshot is captured once, at
+fresh preparation; on resume/reconcile the existing snapshot is reused so
+files created by earlier executions of the same WorkItem are never refused.
+
+The snapshot respects git's own ignore rules (``.gitignore``,
+``.git/info/exclude``) — ignored files are never included because git does
+not report them as untracked. Untracked directories are collapsed by git
+into a single entry with a trailing slash (e.g. ``local_config/``), which
+matches by prefix; individual file entries match by exact path.
+
+At merge-eligibility time (and via the standalone
+``verify_no_pre_existing_untracked_files`` method), every file added or
+modified on the work branch since ``base_sha`` is compared against the
+snapshot read from the event log. Any match raises
+``PreExistingUntrackedFileError`` and makes ``compute_merge_eligibility``
+return ``NOT_MERGEABLE`` with an explicit reason naming the matching paths.
+A WorkItem with no ``untracked_snapshot_captured`` event (e.g. prepared
+before this feature) passes automatically.
+
+### What the check cannot detect
+
+- A sensitive file **created by the worker itself** during the WorkItem is
+  not in the snapshot (it was created after preparation), so it is never
+  refused. The check only covers files that existed before the WorkItem
+  was freshly prepared.
+- **Force-added ignored files**: if a worker uses ``git add -f`` to force-add
+  an ignored file, that file was never in the snapshot (git doesn't report
+  ignored files as untracked), so it is not detected. The check covers only
+  files that git would stage with ``git add -A``.
+- **File names are not a reliable test**: the decision rests on the
+  snapshot of paths that existed before the WorkItem, not on name
+  patterns or directory names. There is no filename filter and no special
+  ``.claude/`` rule.
+
+### What is not done
+
+No ``.gitignore`` changes, no operator-file deletion or modification, no
+history rewriting, and no broad ``git reset``/``clean``/``checkout``. The
+existing governance service and event log are reused; no schema change and
+no new store. The ``GitWorkItemRecord`` has no ``untracked_snapshot`` field;
+the snapshot lives only in the event log.
+
 ## What was deliberately left out of this slice
 
 - No remote push and no remote merge — the validated functional path is
