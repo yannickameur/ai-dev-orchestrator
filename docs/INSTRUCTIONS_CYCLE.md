@@ -66,6 +66,139 @@ et injecté, ainsi que le coût réel d'une phase (WI-MEAS-01), puis décider si
 factorisation, l'isolation des environnements et les benchmarks (travail différé)
 valent leur coût.
 
+## Résultats de la mesure — WI-MEAS-01 (note de décision)
+
+### Méthode
+
+Inventaire déterministe et hors ligne (`src/orchestrator/instruction_inventory.py`,
+aucun worker lancé, aucune inférence) : pour chaque backend et chaque phase
+(`dev_a`, `dev_b`), les blocs du prompt AIDO, les injections Ralph (mémoires,
+tâches, skills, scratchpad, handoff) et les fichiers découverts nativement
+(`AGENTS.md`, fichiers imbriqués, `CLAUDE.md`, skills) avec chemin, hachage
+SHA-256, taille en caractères, tokens estimés (≈ 4 caractères/token), condition
+de chargement et statut (`available` / `discovered` / `injected` / `used`).
+Un trace n'est pas une preuve d'obéissance. L'inventaire est enregistré avec
+l'exécution (`scripts/measure_instruction_cost.py`, export JSON conjoint aux
+résultats de run). Les versions CLI sont enregistrées avec l'inventaire.
+
+### Figures mesurées (dépôt actuel, 2026-12-09)
+
+| Backend | Phase | Sources | Caracts | Tokens | Injecté (ch/tok) | Découvert (ch/tok) | Disponible |
+|---|---|---|---|---|---|---|---|
+| codex | dev_a | 10 | 3 722 | 931 | 1 850 / 463 | 1 872 / 468 | 2 |
+| codex | dev_b | 10 | 3 935 | 984 | 2 063 / 516 | 1 872 / 468 | 2 |
+| opencode | dev_a | 8 | 3 722 | 931 | 1 850 / 463 | 1 872 / 468 | 0 |
+| opencode | dev_b | 8 | 3 935 | 984 | 2 063 / 516 | 1 872 / 468 | 0 |
+| claude_code | dev_a | 9 | 3 722 | 931 | 1 850 / 463 | 1 872 / 468 | 1 |
+| claude_code | dev_b | 9 | 3 935 | 984 | 2 063 / 516 | 1 872 / 468 | 1 |
+| ollama | dev_a | 8 | 3 722 | 931 | 1 850 / 463 | 1 872 / 468 | 0 |
+| ollama | dev_b | 8 | 3 935 | 984 | 2 063 / 516 | 1 872 / 468 | 0 |
+| vibe | dev_a | 8 | 3 722 | 931 | 1 850 / 463 | 1 872 / 468 | 0 |
+| vibe | dev_b | 8 | 3 935 | 984 | 2 063 / 516 | 1 872 / 468 | 0 |
+| gravity | dev_a | 8 | 3 722 | 931 | 1 850 / 463 | 1 872 / 468 | 0 |
+| gravity | dev_b | 8 | 3 935 | 984 | 2 063 / 516 | 1 872 / 468 | 0 |
+
+Les injections Ralph ont une taille dynamique (dépendent du magasin de mémoires
+et du budget de prime ; rapportées à vide ici). Références sur disque :
+`.ralph/agent/memories.md` 16 337 octets, `tasks.jsonl` 28 519 octets,
+`handoff.md` 4 830 octets, `scratchpad.md` 0 octet.
+
+### Coût réel observé (workers NVIDIA non payés, base de sessions OpenCode)
+
+Mesures réelles, lues en lecture seule dans la base de sessions d'OpenCode
+(`~/.local/share/opencode/opencode.db`, tables `session_v2` et
+`session_message`), pour les exécutions du 9 décembre 2026 avec Vidia
+(Nemotron 3 Ultra) et Vivi (Nemotron 3.5 Super). La première version de cette
+note déclarait le coût « indisponible » ; c'était faux, ces données existent.
+
+| Mesure | Valeur |
+|---|---|
+| Sessions de travail analysées (≥ 15 tours) | 32 |
+| Tours d'appels d'outils | 880 |
+| Entrée totale relue (cache + non cache) | 66,2 M tokens |
+| Coût facturé cumulé (champ `cost`) | 0 |
+| Contexte au premier tour (médiane, 42 sessions) | 20,6 k tokens |
+| Contexte en fin de session | 85 k à 130 k tokens |
+| Durée d'un tour | quelques secondes ; jusqu'à 2 min pour une longue génération |
+
+Tokens uniques et lectures répétées sont deux choses distinctes. Sur un premier
+jeu de 19 sessions : 3,5 M de tokens d'entrée non cachée et 0,11 M de sortie,
+contre 33,0 M lus dans le cache. Chaque tour relit tout l'historique : le coût
+vient du nombre de tours multiplié par un contexte qui grossit, pas de la taille
+d'un prompt isolé.
+
+### Composition du contexte initial (mesurée, médiane de 42 sessions)
+
+Le premier message utilisateur est lisible dans `session_message`. Médiane :
+48 571 caractères, soit environ 12 100 tokens (estimation à 4 caractères par
+token).
+
+| Part du premier tour (~20,6 k tokens) | Tokens | Nature |
+|---|---|---|
+| Injections de Ralph avant le contexte du projet | ≈ 7 200 | mémoires (`.ralph/agent/memories.md`, ≈ 16 Ko), guides de commandes `ralph memory` et `ralph task` ; le bloc « Memory Commands » apparaît **deux fois** dans le prompt |
+| Reste du prompt (consignes AIDO, objectif, événements, workflow) | ≈ 4 900 | prompt de phase de ce moteur et échafaudage de Ralph |
+| Système et outils d'OpenCode | ≈ 8 500 | obtenu par soustraction, **estimation** : non lisible directement |
+
+Part du coût imputable : le contexte initial est relu à chaque tour et représente
+27 % de l'entrée totale relue sur les 32 sessions (880 tours). Les injections de
+Ralph seules en représentent environ 10 %, les mémoires seules environ 5 %
+(calcul sur la médiane de 7,2 k et 4,1 k tokens).
+
+Un fichier `tasks.jsonl` de 28 Ko persiste dans `.ralph/tasks/` d'un WorkItem à
+l'autre. Le prompt n'en embarque pas la liste (il cite seulement la commande) :
+l'effet éventuel est indirect, par exploration du worker. Mesuré : le prompt
+cite un identifiant de WorkItem dans 11 sessions sur 42 ; je n'ai pas vérifié
+s'il s'agit d'un autre WorkItem que celui exécuté (non établi).
+
+### Ce que cet inventaire statique ne voit pas
+
+L'inventaire de ce module ne compte que les blocs AIDO et les fichiers
+découverts nativement (≈ 1 000 tokens par phase). Il rapporte les injections
+Ralph « à vide » (0 caractère) alors qu'elles pèsent environ 7 200 tokens dans
+les exécutions réelles, et il ne peut pas voir le prompt système ni les
+définitions d'outils du backend. Il ne suffit donc pas à ordonner les sources
+de coût.
+
+### Attribution du coût
+
+1. Nombre de tours et résultats d'outils accumulés : le contexte passe de 21 k
+   à 85–130 k tokens (mesuré).
+2. Contexte initial relu à chaque tour : 27 % de l'entrée (mesuré), dont
+   Ralph ≈ 10 % (mesuré sur la médiane), système et outils OpenCode ≈ 40 % du
+   premier tour (estimation).
+3. Prompt AIDO de phase : environ un quart du premier tour (estimation).
+
+### Corrections vérifiées (chacune couverte par un test)
+
+- L'injection mémoire de Ralph est bornée par ses clés de configuration
+  existantes sur la route Ollama via Codex uniquement (`skills`, `tasks`,
+  `memories` désactivés ; test
+  `test_ollama_codex_route_is_explicit_in_both_ralph_configs`). **Pas de
+  correction sur la route NVIDIA/OpenCode** : voir la décision.
+- Le moteur n'injecte pas `AGENTS.md` : un backend qui le découvre le reçoit
+  une fois, statut `discovered` (test `TestNoDoubleAgentsMdInjection`).
+  Conséquence de l'étude de contexte : le bloc « Memory Commands » de Ralph est
+  en revanche présent deux fois (mesuré, cause non encore établie : prompt de
+  Ralph ou configuration).
+
+### Décision
+
+La première version concluait que le travail différé n'était pas justifié, sur
+la seule base de ≈ 1 000 tokens de contexte statique. Cette conclusion est
+retirée : elle ignorait les injections de Ralph, le système et les outils du
+backend. Avec les mesures réelles :
+
+- WI-INSTR-03 (factorisation des guides) reste peu justifiée : `AGENTS.md`
+  pèse environ 470 tokens par phase (mesuré par l'inventaire).
+- Le levier mesurable est ailleurs : l'injection mémoire et les guides de
+  commandes de Ralph (≈ 7 200 tokens par tour, relus à chaque tour, ≈ 10 % de
+  l'entrée), puis le nombre de tours. Une route NVIDIA/OpenCode avec
+  `memories`, `tasks` et `skills` désactivés dans la configuration Ralph, avec
+  les clés existantes, supprimerait environ 10 % de l'entrée relue
+  (**hypothèse** : le gain réel n'a pas été mesuré en exécution).
+- WI-INSTR-04 et WI-INSTR-05 restent différés. Aucun compresseur, SkillManager
+  ni gestionnaire de contexte n'est justifié par ces mesures.
+
 ## Dépendances
 
 WI-DOCS-01 à 04 et WI-MEAS-01 sont indépendants. Un WorkItem du moteur ne
