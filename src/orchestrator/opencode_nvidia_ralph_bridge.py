@@ -7,6 +7,12 @@ observes activity while OpenCode runs tools. Tool input, output, file content,
 command lines, paths, and environment values are never printed. Malformed
 records are ignored. Ralph remains the sole business-event and execution-verdict
 authority.
+
+Real OpenCode events (observed from `opencode run --format json`):
+- `step_start` — model turn begins
+- `tool_use` with `part.type == "tool"` and `part.tool` holding the tool name
+- `step_finish` — model turn ends
+- `text` — assistant text output
 """
 
 from __future__ import annotations
@@ -28,36 +34,47 @@ def build_opencode_command(*, model: str, prompt: str, unrestricted: bool = Fals
     return ["opencode", "run", "--format", "json", *auto, "--model", model, prompt]
 
 
-def _extract_tool_name(event: dict) -> str | None:
-    """Extract tool name from a tool event, trying multiple known formats."""
-    # Format 1: {"type": "tool", "tool": "read", ...}
-    tool = event.get("tool")
-    if isinstance(tool, str) and tool.strip():
-        return tool.strip()
+# Conservative tool name pattern: letters, digits, underscore, hyphen, dot
+_TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
+_MAX_TOOL_NAME_LEN = 64
 
-    # Format 2: {"type": "tool", "part": {"tool": "read", ...}} or {"name": "read"}
-    part = event.get("part")
-    if isinstance(part, dict):
-        for key in ("tool", "name", "tool_name"):
-            val = part.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
 
-    # Format 3: {"type": "tool_use", "name": "read", ...} (Anthropic-style)
-    if event.get("type") == "tool_use":
-        name = event.get("name")
-        if isinstance(name, str) and name.strip():
-            return name.strip()
+def _sanitize_tool_name(name: str) -> str | None:
+    """Validate and sanitize a tool name.
 
+    Returns the name if it matches the conservative pattern and length limit,
+    otherwise returns None to indicate the name should not be printed.
+    """
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    if not name or len(name) > _MAX_TOOL_NAME_LEN:
+        return None
+    if _TOOL_NAME_PATTERN.fullmatch(name):
+        return name
     return None
 
 
-def _extract_step_name(event: dict) -> str | None:
-    """Extract step phase from a step event."""
-    # Format: {"type": "step", "phase": "start"} or {"step": "start"}
-    phase = event.get("phase") or event.get("step")
-    if isinstance(phase, str) and phase.strip():
-        return phase.strip()
+def _extract_tool_name(event: dict) -> str | None:
+    """Extract tool name from a real OpenCode tool_use event.
+
+    Real format: {"type": "tool_use", "part": {"type": "tool", "tool": "read", ...}}
+    """
+    if event.get("type") != "tool_use":
+        return None
+
+    part = event.get("part")
+    if not isinstance(part, dict):
+        return None
+
+    # Real OpenCode format: part.type == "tool" and part.tool holds the name
+    if part.get("type") != "tool":
+        return None
+
+    tool = part.get("tool")
+    if isinstance(tool, str) and tool.strip():
+        return tool.strip()
+
     return None
 
 
@@ -93,20 +110,21 @@ def _process_event_line(line: bytes, api_key: str) -> list[str]:
                 return [redacted]
         return []
 
-    # Tool event: emit progress line with event type and tool name
-    if event_type in ("tool", "tool_use"):
+    # Tool event (real OpenCode format): emit progress line with sanitized tool name
+    if event_type == "tool_use":
         tool_name = _extract_tool_name(event)
-        if tool_name:
-            return [f"{event_type} {tool_name}"]
-        # Fallback: just event type if tool name not found
-        return [event_type]
+        sanitized = _sanitize_tool_name(tool_name) if tool_name else None
+        # Additional protection: reject tool names that contain the API key
+        if sanitized and api_key and api_key in sanitized:
+            sanitized = None
+        if sanitized:
+            return [f"tool_use {sanitized}"]
+        # Fallback: bare event type if tool name invalid or missing
+        return ["tool_use"]
 
-    # Step event: emit progress line with step phase
-    if event_type == "step":
-        step_name = _extract_step_name(event)
-        if step_name:
-            return [f"step {step_name}"]
-        return ["step"]
+    # Step events: step_start and step_finish are separate event types
+    if event_type in ("step_start", "step_finish"):
+        return [event_type]
 
     # Other event types: ignore silently (diagnostics, etc.)
     return []
