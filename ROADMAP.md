@@ -330,7 +330,7 @@ explicite de l'utilisateur.
 - [La PR #74](https://github.com/yannickameur/ai-dev-orchestrator/pull/74) prépare Python 3.14 et la prochaine version. [L'issue #67](https://github.com/yannickameur/ai-dev-orchestrator/issues/67) suit la migration.
 - **Réconciliation du 2026-12-09.** Le jalon `opencode-unrestricted` (livré en
   v0.2.9, MVP jamais créé dans la base) est archivé tel quel ci-dessous, sans
-  WorkItem de régularisation. Le `Current milestone` est `instructions-engine` en
+  WorkItem de régularisation. Le `Current milestone` est `instructions-measure` en
   `Status: APPROVED` (`updates-engine`, en `DRAFT`, le suit intact). L'activation
   est le passage à `APPROVED` après validation de l'opérateur et autorisation de
   consommation des workers (voir [UPDATES_CYCLE](docs/UPDATES_CYCLE.md)). Aucun
@@ -342,81 +342,76 @@ Status: APPROVED
 
 ### ID
 
-instructions-engine
+instructions-measure
 
 ### Objective
 
-Control what a worker receives and verify that it changes the work. WI-INSTR-01 (MVP context sent to every phase, explicit authority order, refusal of an oversized context) is delivered in v0.2.17 and is not a WorkItem of this milestone. Factor the instructions deterministically (DRY, KISS, YAGNI, REUSE FIRST, single responsibility, composition, progressive disclosure), at design time in the guides and at run time in the existing prompt builders, with no LLM call, no external compressor and no new framework. Critical controls (permissions, DEV B independence, QA, Git) stay in code. Specification, baseline measurements and protocol: docs/INSTRUCTIONS_CYCLE.md.
+Describe the current engine in its documentation, then measure what each worker actually receives and where its time and tokens go, before optimizing anything. Inventory every instruction source reaching a worker (AIDO prompt blocks, Ralph injections such as memories, tasks, skills, scratchpad and handoff, and the backend's native discovery of AGENTS.md, CLAUDE.md and skills), attribute cost between injected context and the worker's own exploration, and fix only what the measurement shows is wrong and a test can prove. Critical controls (permissions, DEV B independence, QA, Git) stay in code. Baseline and protocol: docs/INSTRUCTIONS_CYCLE.md.
 
 ### Acceptance criteria
 
-- Every instruction sent to a worker has an owner, a recipient, a loading condition, a measured token cost and a trace (path, SHA, size), without any secret.
-- No uncontrolled duplication between engine prompt constants, role guides, project AGENTS.md, initial_prompt and the backend's native discovery. Each generic rule has one canonical source.
-- Factoring never removes a protected constraint: a test proves every protected rule is present in each composed prompt.
-- Documentation describes the current system; code that is implemented but not wired is stated as such.
+- Every instruction source reaching a worker, per backend and per phase, is listed with its path, size in characters and estimated tokens, and loading condition, without any secret.
+- Cost is attributed between AIDO's prompt, Ralph's injections and the worker's own reads, from a bounded real run on non-paid workers; observed tokens, reads, iterations and inactivity kills are reported, or stated as unavailable.
+- Each correction is justified by a measurement and covered by a test. No external compressor, no new framework, no change to workers, models, quotas or permissions.
+- The outcome is a written decision, with figures, on whether the deferred work in docs/INSTRUCTIONS_CYCLE.md is worth doing.
 
 ### WorkItems
 
-#### WI-DOC-01 — Current documentation of the engine
+#### WI-DOCS-01 — Adaptive execution: state the real status
 
 Dependencies: none
 Capabilities: development
 
 Acceptance criteria:
 
-- Separate by type: developer instructions (AGENTS.md), usage documentation, contracts, runtime worker resources, plan (ROADMAP.md) and execution evidence. Remove historical narratives, banners and obsolete studies; Git keeps the history. ROADMAP.md keeps only the current milestone and future work.
-- Replace docs/ADAPTIVE_EXECUTION.md by a short statement of the real state: AdaptiveExecutionSelector is implemented but not wired into the flow. Clean docs/QA_GOVERNANCE.md and docs/MULTI_ROLE_GUIDANCE.md. Keep migration, rollback and compatibility constraints that still apply. Delete no code.
-- Describe the current system only. Later WorkItems update the documentation of their own change in their own pull request.
+- Replace docs/ADAPTIVE_EXECUTION.md by a short statement of the current state: AdaptiveExecutionSelector is implemented in src/orchestrator/adaptive_execution.py and is not wired into the execution flow (verify that no caller exists in src/). Keep the file's language and name. Delete no code.
+- Every link to this file in the repository still resolves. Run the offline suite.
 
-#### WI-INSTR-02 — Instruction inventory and backend parity
+#### WI-DOCS-02 — Multi-role guidance: describe the current system
 
-Dependencies: WI-DOC-01
+Dependencies: none
 Capabilities: development
 
 Acceptance criteria:
 
-- Before launch, detect the instruction files and skills the backend will discover (name, path, hash, size, never a secret) and record them with the execution. Distinguish available, discovered, injected and actually used; a trace is not proof of obedience.
-- Parity table per backend and per verified CLI version: native discovery of AGENTS.md, nested files, override files, CLAUDE.md alongside AGENTS.md, size cap. Codex and OpenCode are verified without a paid call; Claude Code needs a call and stays subject to authorization.
-- Inject AGENTS.md only for a backend that does not discover it, at the base SHA, never twice. Tests for resume on SHA, absent, oversized and modified files.
-- Document the native compaction mechanisms of the backends and of Ralph. Observe only: modify and enable nothing.
+- Edit docs/MULTI_ROLE_GUIDANCE.md so it describes how role guides are loaded today (including that no active WorkItem declares an instruction scope) and keeps the evaluation notes that still apply, such as why no CLAUDE.md is added. Remove historical narrative only. Keep the file's language and name.
+- Every link to this file still resolves. Run the offline suite.
 
-#### WI-INSTR-03 — Guide consolidation and deterministic factoring
+#### WI-DOCS-03 — QA governance: describe the current system
 
-Dependencies: WI-INSTR-02
+Dependencies: none
 Capabilities: development
 
 Acceptance criteria:
 
-- Review the relevance of each guide, not only its location. Define a common base, specific instructions for DEV A, DEV B and DEV FIX, and specialized guides (UX, UI) loaded only when the task needs them. Each generic rule (REUSE CONTEXT FIRST, KISS, YAGNI, TDD, security) has one canonical source, shipped with the engine; specialized guides keep only their role-specific complements.
-- Deterministic deduplication only: remove strictly identical blocks of the same scope and authority, load each block once, read a resource once per SHA. Similar sentences with different responsibility or scope are kept. Deduplication never removes a negation, an operator constraint, a provenance or an acceptance criterion.
-- Measure the context of each phase before and after, with the real prompt builders. Tests prove full conservation of the protected constraints.
-- Packaging test outside the checkout: the wheel carries the guides and injects no development instruction of this repository into a third-party project.
-- Reasoned decision on instruction_scope: keep it only where a use is demonstrated, otherwise remove it while keeping historical WorkItems readable. Document the limits of the WI-INSTR-01 guards (characters rather than tokens, model windows, several responsibilities assembled in mvp.objective) without changing them before measurement.
+- Edit docs/QA_GOVERNANCE.md to describe the current QA contract only. Remove slice-by-slice historical narrative and implementation diary; keep every rule, state, command contract, migration and rollback procedure and compatibility constraint that still applies. Keep the file's language and name.
+- Every link and anchor into this file from the repository still resolves. Run the offline suite.
 
-#### WI-INSTR-04 — Progressive control of worker environments
+#### WI-DOCS-04 — ROADMAP.md: current milestone and future work only
 
-Dependencies: WI-INSTR-02
+Dependencies: none
 Capabilities: development
 
 Acceptance criteria:
 
-- Inventory the skills, MCP servers, plugins and instructions reachable by each backend. Opt-in, testable and reversible isolation using each backend's native mechanism; keep authentication, subscriptions and authorized capabilities. A different HOME is not a security boundary.
-- A mandatory skill that is absent is refused before launch, an optional one is not blocking, and a skill is never reported as used because it is present. Bounded trial per backend before any decision.
+- Remove every "Archived milestone" block and the sections that only narrate delivered work. Keep, in French, the delivered-versions summary, the persistent rules, Cycle 2 (PR #78), the approved backlog, the Updates cycle, the future work (P14, P15, P16, proposals to vote on), the Current milestone and the Next milestone (Updates, unchanged).
+- Do not translate, do not move or delete any other file, keep the Current and Next milestone blocks byte for byte, and keep every link that points to an existing file. `aido validate` still reports the Current milestone as APPROVED. Run the offline suite.
 
-#### WI-INSTR-05 — Measure the real effect
+#### WI-MEAS-01 — Measure what a worker receives
 
-Dependencies: WI-INSTR-03, WI-INSTR-04
+Dependencies: none
 Capabilities: development
 
 Acceptance criteria:
 
-- Comparative protocol over three configurations: reference, optimized guides, optimized guides with specialized skills. Measures: functional success, defects detected, observable tokens, duration, tool calls, failures and resumes.
-- Discriminating tasks whose result cannot be obtained by reading another copy of the instruction in the workspace. Decision on skills.enabled taken on measurements. Fix the Ralph 2.10.1 comment.
-- The consumption budget is approved by the operator before any real call that needs authorization.
+- Add a deterministic, offline inventory of the instruction sources a worker will receive, per backend and verified CLI version: the AIDO prompt blocks per phase, Ralph's injections (memories, tasks, skills, scratchpad, handoff), and the files the backend discovers natively (AGENTS.md, nested files, override files, CLAUDE.md, skills), with path, hash, size and loading condition. Distinguish available, discovered, injected and used; a trace is not proof of obedience. Record it with the execution.
+- Report the cost of a real DEV A and DEV B phase on the non-paid NVIDIA workers: observed tokens when exposed, number and size of file reads, iterations, inactivity kills, duration. Attribute the cost to AIDO's prompt, Ralph's injections or the worker's exploration. Document the native compaction mechanisms of the backends and of Ralph, observe only.
+- Fix only what this measurement proves, each with a test: bound Ralph's memory injection with its existing configuration keys; never inject AGENTS.md twice for a backend that discovers it. Other changes are listed, not made.
+- Write the decision memo in docs/INSTRUCTIONS_CYCLE.md: figures, ranking of the cost sources, and whether the deferred work below is justified.
 
 ### QA
 
-#### QA-INSTR-ENGINE — Full offline engine suite
+#### QA-MEAS-ENGINE — Full offline engine suite
 
 Kind: unit_test
 Required: true
@@ -425,8 +420,8 @@ Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", 
 
 ### Out of scope
 
-- External context compressors, a ContextCompressionEngine, a SkillManager, RAG or any new framework.
-- Removal of dormant adaptive-execution code (separate review P16).
+- The deferred work: guide consolidation and factoring, worker environment isolation, behavioural benchmarks. They are decided from the memo, not scheduled.
+- External context compressors, a ContextCompressionEngine, a SkillManager, RAG, any new framework.
 - Starting Updates, M6, P14 or M5.
 
 ## Next milestone — Updates (updates-engine)
