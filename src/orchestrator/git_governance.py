@@ -57,6 +57,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import subprocess
@@ -670,6 +671,33 @@ class NotMergeableError(GitGovernanceError):
         self.reason = reason
 
 
+class PreExistingUntrackedFileError(GitGovernanceError):
+    """Raised when a commit on the work branch adds a path that was untracked
+    before the WorkItem was freshly prepared. This prevents an operator's
+    local files (e.g. ``.claude/settings.local.json``) from being swept into
+    the governed history by a worker's ``git add -A``.
+
+    The check is based on a snapshot of untracked paths recorded at fresh
+    preparation time (not on resume/reconcile). A directory entry ending in
+    ``/`` in the snapshot matches by prefix. Files created by the WorkItem's
+    own earlier executions are not in the snapshot and are never refused, so
+    resume works. Ignored files are never staged by git and thus never
+    detected (they are not in the snapshot either).
+
+    This is a FAIL CLOSED check — a single matching path is enough to refuse
+    merge eligibility. The caller must resolve the situation (e.g. by
+    discarding the offending commit or moving the file to .gitignore before
+    the WorkItem starts) before re-attempting.
+    """
+
+    def __init__(self, work_item_id: str, matching_paths: Sequence[str]) -> None:
+        super().__init__(
+            f"work item {work_item_id!r}: commit adds pre-existing untracked path(s): {list(matching_paths)!r}"
+        )
+        self.work_item_id = work_item_id
+        self.matching_paths = tuple(matching_paths)
+
+
 # --- GitWorkItemStore: sqlite3, mutable current-state row + insert-only audit log --
 
 
@@ -1139,6 +1167,27 @@ class GitGovernanceService:
 
     # --- preparation -----------------------------------------------------
 
+    def _get_untracked_snapshot_from_events(self, work_item_id: str) -> tuple[str, ...]:
+        """Read the untracked snapshot from the governance events log.
+        
+        Returns the snapshot captured at fresh preparation time, or an empty
+        tuple if no such event exists (e.g., for WorkItems prepared before
+        this feature was added).
+        """
+        events = self._store.list_events(work_item_id)
+        for event_type, detail, _ in events:
+            if event_type == "untracked_snapshot_captured":
+                # Detail is "untracked_paths=<json>" where <json> is a JSON
+                # array of untracked paths captured at fresh preparation.
+                try:
+                    prefix = "untracked_paths="
+                    if detail.startswith(prefix):
+                        paths_json = detail[len(prefix):]
+                        return tuple(json.loads(paths_json))
+                except (json.JSONDecodeError, ValueError):
+                    pass
+        return ()
+
     def prepare_work_item(
         self, *, project_id: str, mvp_id: str, work_item_id: str, repository_path: str | Path,
     ) -> GitWorkItemRecord:
@@ -1170,6 +1219,13 @@ class GitGovernanceService:
         if self._policy.require_clean_worktree and status.tracked_dirty:
             raise DirtyWorkingTreeError(status.tracked_dirty)
 
+        # Capture untracked snapshot for pre-existing file detection (fresh preparation only)
+        # Use working_tree_status().untracked which respects git's ignore rules and
+        # collapses untracked directories to a trailing-slash entry that matches by prefix.
+        # This excludes ignored files (which git never stages) and includes files in
+        # dot-prefixed directories like .claude/ that are not ignored.
+        untracked_snapshot = status.untracked
+
         base_sha = ws.head_sha(self._policy.base_branch)
         branch = work_branch_name(work_item_id)
         if not ws.branch_exists(branch):
@@ -1182,7 +1238,16 @@ class GitGovernanceService:
             base_branch=self._policy.base_branch, work_branch=branch, base_sha=base_sha,
             status=GitWorkItemStatus.PREPARED, created_at=self._clock(), updated_at=self._clock(),
         )
-        return self._store.create(record)
+        created_record = self._store.create(record)
+        # Log the snapshot as a single event in the insert-only audit log
+        # for later verification (fresh preparation only; resume/reconcile
+        # reuses the existing event and never re-captures).
+        self._store._log_event(
+            work_item_id,
+            "untracked_snapshot_captured",
+            f"untracked_paths={json.dumps(list(untracked_snapshot))}",
+        )
+        return created_record
 
     def assert_not_protected_branch_target(self, branch: str) -> None:
         if branch in self._policy.protected_branches:
@@ -1209,6 +1274,66 @@ class GitGovernanceService:
             raise GitHeadDriftError(work_item_id, record.current_head_sha, ws.head_sha())
         head = ws.head_sha()
         return self._store.update_head(work_item_id, head)
+
+    def verify_no_pre_existing_untracked_files(
+        self, work_item_id: str, *, repository_path: str | Path
+    ) -> tuple[str, ...]:
+        """Verify that no commit on the work branch since ``base_sha`` has
+        added a path that was untracked before the WorkItem was freshly
+        prepared.
+
+        This prevents an operator's local files (e.g. ``.claude/settings.local.json``)
+        from being swept into the governed history by a worker's ``git add -A``.
+
+        Returns the matching paths (empty tuple if none). Raises
+        ``PreExistingUntrackedFileError`` if any matching paths are found.
+
+        A directory entry ending in ``/`` in the snapshot matches by prefix.
+        Files created by the WorkItem's own earlier executions are not in the
+        snapshot and are never refused, so resume works. Ignored files are
+        never staged by git and thus never detected (they are not in the
+        snapshot either).
+
+        A WorkItem prepared before this change has no snapshot event
+        and passes automatically.
+        """
+        record = self._store.get(work_item_id)
+        ws = self._workspace(repository_path)
+
+        # Read the untracked snapshot from the governance events log
+        untracked_snapshot = self._get_untracked_snapshot_from_events(work_item_id)
+
+        # If no snapshot was captured (old WorkItem), nothing to verify
+        if not untracked_snapshot:
+            return ()
+
+        # Get the list of files added/modified on the work branch since base_sha
+        # We compare base_sha to current_head_sha (the actual branch tip)
+        if record.current_head_sha is None:
+            return ()  # No commits yet, nothing to check
+
+        # Use git diff --name-only to get all changed files between base_sha and current_head_sha
+        changed_files = ws.changed_files(record.base_sha, record.current_head_sha)
+
+        # Check each changed file against the untracked snapshot
+        matching_paths: list[str] = []
+        for changed_file in changed_files:
+            for snapshot_entry in untracked_snapshot:
+                if snapshot_entry.endswith("/"):
+                    # Directory prefix match
+                    if changed_file.startswith(snapshot_entry):
+                        matching_paths.append(changed_file)
+                        break
+                else:
+                    # Exact file match
+                    if changed_file == snapshot_entry:
+                        matching_paths.append(changed_file)
+                        break
+
+        if matching_paths:
+            raise PreExistingUntrackedFileError(work_item_id, tuple(matching_paths))
+
+        return ()
 
     # --- merge eligibility & merge ------------------------------------------
 
@@ -1321,6 +1446,12 @@ class GitGovernanceService:
                 return _not_mergeable(
                     f"QA evidence is for an old SHA ({qa_git_sha!r} != {record.current_head_sha!r})"
                 )
+
+        # Verify no pre-existing untracked files were committed
+        try:
+            self.verify_no_pre_existing_untracked_files(work_item_id, repository_path=repository_path)
+        except PreExistingUntrackedFileError as exc:
+            return _not_mergeable(f"pre-existing untracked file(s) committed: {list(exc.matching_paths)!r}")
 
         if not ws.branch_exists(record.work_branch):
             return _not_mergeable("work branch is missing")
