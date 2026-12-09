@@ -217,6 +217,24 @@ Morpion Web 3D pilot showed why: `/tmp` is generally cleared on reboot,
 which is not the same guarantee as simple inter-process survival). If
 `state_dir` is explicitly configured, that value is respected instead.
 
+## What a development worker receives
+
+Every development phase (DEV A, DEV FIX, DEV B) and every resume of one gets the
+same three parts, in this order:
+
+1. **MVP context**: the MVP `objective` and `acceptance_criteria` as stored for the
+   current milestone, bounded to 4000 and 2000 characters (a truncation is marked in
+   the prompt). With AIDO Code the objective already combines the project's
+   `initial_prompt`, the milestone objective and the declared source paths. Sources
+   are listed by path only and are never loaded. The header states that the engine
+   rules and the assigned task take precedence.
+2. **Scoped role guides**, only when the WorkItem declares an `instruction_scope`.
+3. **The phase task**: WorkItem title and acceptance criteria, resume context, and
+   the engine's fixed execution, commit and completion rules.
+
+Permissions, independent review, SHA-bound QA and Git governance are enforced by the
+engine's code, not by this text.
+
 ## Worker registry reference
 
 `workers` is now **optional** (P13.5): a config with no `workers:`

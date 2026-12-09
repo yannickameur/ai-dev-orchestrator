@@ -342,6 +342,38 @@ _APPLICATION_TRIAGE = (
 )
 _MAX_NOTE_CHARS = 500
 
+# Operator-authored project context (aido.yaml ``initial_prompt``, the milestone
+# objective and its declared source paths, composed by the frontend into the
+# MVP objective) and the milestone acceptance criteria. Bounded so a very long
+# objective cannot swamp a small context window.
+_MAX_MVP_OBJECTIVE_CHARS = 4000
+_MAX_MVP_CRITERIA_CHARS = 2000
+_MVP_CONTEXT_HEADER = (
+    "Project context (operator-authored, from the project manifest and roadmap). It informs the work; "
+    "the engine rules and the assigned task below take precedence over it. Declared source files are "
+    "listed by path only: read them when the task needs them."
+)
+
+
+def _bounded(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit].rstrip()}\n[... truncated: {len(text) - limit} characters omitted]"
+
+
+def _build_mvp_context_block(mvp: MVP) -> str:
+    """The MVP-level context every development phase needs, once, before the
+    phase's own task. Contains no secret source: only fields the operator wrote
+    into the project manifest and the roadmap."""
+    block = f"{_MVP_CONTEXT_HEADER}\n\n{_bounded(mvp.objective.strip(), _MAX_MVP_OBJECTIVE_CHARS)}\n\n"
+    if mvp.acceptance_criteria:
+        criteria = "\n".join(f"- {c}" for c in mvp.acceptance_criteria)
+        block += (
+            "Milestone acceptance criteria (context; the assigned task lists its own criteria):\n"
+            f"{_bounded(criteria, _MAX_MVP_CRITERIA_CHARS)}\n\n"
+        )
+    return block
+
 
 def _build_dev_instructions(
     work_item: WorkItem, *, resume_context: str | None, triage: str | None = None,
@@ -737,6 +769,9 @@ class MVPManager:
         follow the execution's own real, durable outcome — never emitted
         before that outcome exists.
         """
+        # Single choke point for DEV A, DEV FIX, DEV B and every resume of them:
+        # the MVP context is added here so no phase can omit it.
+        instructions = _build_mvp_context_block(self._project_state_store.get_mvp(mvp_id)) + instructions
         execution_id = self._id_factory()
         profile = worker.profile()
         if on_event is not None:

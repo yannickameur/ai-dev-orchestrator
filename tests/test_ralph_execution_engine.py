@@ -661,6 +661,29 @@ class TestVibeBackendMapping:
         assert captured["cwd"] == tmp_path
         assert captured["prompt_text"] == "Do the vibe thing."
 
+    def test_mvp_context_built_by_the_manager_reaches_ralph_prompt_file_verbatim(self, tmp_path: Path) -> None:
+        """Last hop of WI-INSTR-01: what the manager builds is exactly what Ralph reads as PROMPT.md."""
+        from orchestrator.mvp_manager import _build_mvp_context_block
+        from orchestrator.project_state import MVP, MVPStatus
+
+        mvp = MVP(
+            mvp_id="mvp-1", project_id="proj-1", objective="PROJECT-RULE: never publish a release.",
+            acceptance_criteria=("MILESTONE-CRITERION",), status=MVPStatus.RUNNING,
+        )
+        instructions = _build_mvp_context_block(mvp) + "Task body."
+        captured = {}
+
+        def _on_call(args, cwd, timeout):
+            captured["prompt_text"] = Path(args[args.index("-P") + 1]).read_text()
+
+        store = _store(tmp_path)
+        runner = _make_fake_runner(events_lines=[_event_line("work.completed")], on_call=_on_call)
+        engine = RalphExecutionEngine(store, subprocess_runner=runner, clock=lambda: UTC_NOW)
+        asyncio.run(engine.execute(_request(tmp_path, worker=_milo(), instructions=instructions)))
+        assert captured["prompt_text"] == instructions
+        assert "PROJECT-RULE: never publish a release." in captured["prompt_text"]
+        assert "MILESTONE-CRITERION" in captured["prompt_text"]
+
     def test_vibe_result_is_normalized_through_the_same_execution_result(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
         runner = _make_fake_runner(events_lines=[_event_line("work.completed")])
