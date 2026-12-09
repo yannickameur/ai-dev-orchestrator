@@ -90,6 +90,19 @@ def test_another_model_is_selected_as_dev_b():
     assert reviewer.worker_id == "sonnet"
 
 
+# 5. the model the author really ran counts, not only its current registry entry ------
+def test_the_model_the_author_actually_ran_is_never_a_independent_reviewer():
+    """Vidia was re-pointed at Mistral after it wrote the code on Nemotron: Vivi (Nemotron)
+    must not review it, and Vidia still cannot review itself."""
+    vivi, vidia = _vivi(), _vidia("mistralai/mistral-large-4-1t-a52b")
+    selector = _selector([vivi, vidia])
+    # Judged on the current registry only, Vivi looks independent of Vidia (the old defect).
+    assert _select(selector, author_worker_id="vidia").worker_id == "vivi"
+    with pytest.raises(NoEligibleWorkerError) as raised:
+        _select(selector, author_worker_id="vidia", author_models=frozenset({NEMOTRON}))
+    assert raised.value.same_model_worker_ids == ("vivi",)
+
+
 # 6. aliases of one model do not bypass the rule --------------------------------
 @pytest.mark.parametrize("alias", [
     "nvidia/nemotron-3.5-super-vl-120b-a12b", "NVIDIA/NVIDIA/Nemotron-3.5-Super-VL-120B-A12B",

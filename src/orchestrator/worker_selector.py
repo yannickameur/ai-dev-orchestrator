@@ -387,7 +387,10 @@ class WorkerSelectionRequest:
 
     ``author_worker_id``, when supplied, marks this as a review selection:
     the resulting worker can never be that same worker, and the
-    provider-independence policy applies.
+    provider-independence policy applies. ``author_models`` are the models
+    the author actually ran (from its execution records): independence is
+    judged on them as well as on the author's current profiles, so a later
+    registry edit cannot make the author's real model look independent.
 
     ``minimum_quality_tier`` (Slice 17), when supplied, is the smallest
     additional filter this module accepts: a worker is only a candidate if
@@ -398,6 +401,7 @@ class WorkerSelectionRequest:
 
     required_capabilities: frozenset[str] = field(default_factory=frozenset)
     author_worker_id: str | None = None
+    author_models: frozenset[str] = field(default_factory=frozenset)
     excluded_worker_ids: frozenset[str] = field(default_factory=frozenset)
     minimum_quality_tier: QualityTier | None = None
     require_installed_estimator_profile: bool = False
@@ -473,9 +477,10 @@ def model_identity(model: str) -> str:
     return name[: -len(":latest")] if name.endswith(":latest") else name
 
 
-def _independent_of(worker: Worker, author: Worker) -> Worker | None:
-    """``worker`` restricted to profiles whose model is not one the author can run, or ``None``."""
-    taken = {model_identity(p.model) for p in author.profiles}
+def _independent_of(worker: Worker, author: Worker, ran: frozenset[str] = frozenset()) -> Worker | None:
+    """``worker`` restricted to profiles whose model is not one the author can run
+    (its profiles) or actually ran (``ran``), or ``None``."""
+    taken = {model_identity(p.model) for p in author.profiles} | {model_identity(m) for m in ran}
     profiles = tuple(p for p in worker.profiles if model_identity(p.model) not in taken)
     if not profiles:
         return None
@@ -748,7 +753,7 @@ class WorkerSelector:
             return candidates, ()
         # Absolute guarantee, like "never reviews itself": a reviewer running the
         # author's model is not an independent review, whatever its worker_id.
-        independent = [(w, _independent_of(w, author)) for w in candidates]
+        independent = [(w, _independent_of(w, author, request.author_models)) for w in candidates]
         return (
             [kept for _, kept in independent if kept is not None],
             tuple(w.worker_id for w, kept in independent if kept is None),

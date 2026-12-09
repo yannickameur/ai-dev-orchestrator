@@ -2878,3 +2878,37 @@ class TestIndependentReviewerUnavailableIsExplicitAndResumable:
 
         assert resumed.work_item.status is WorkItemStatus.COMPLETED
         assert [r.worker.worker_id for r in stack["engine"].requests] == ["alice", "victor"]
+
+    def test_independence_follows_the_model_the_author_actually_ran(self, tmp_path: Path) -> None:
+        """The operator may change a worker's model between DEV A and DEV B (a machine-local
+        registry edit). Independence is judged on the model recorded for DEV A's execution,
+        never on the author's current registry entry."""
+        alice = _worker("alice")
+        twin = replace(_worker("twin", provider="openai", backend="codex"), profiles=alice.profiles)
+        stack = _new_stack(
+            tmp_path, workers=[alice, twin],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None],
+            execution_store=ExecutionStore(tmp_path / "executions.sqlite3", clock=lambda: UTC_NOW),
+        )
+        manager = stack["manager"]
+        blocked = asyncio.run(manager.run_next_work_item("mvp-1"))
+        assert blocked.work_item.status is WorkItemStatus.BLOCKED
+        head_after_a = manager._handoff_store.latest_for_work_item("wi-1").git_sha_after
+        ran_model = alice.profile().model
+        execution_store = manager._execution_store
+        execution_store.create(
+            execution_id="exec-dev-a", task_id="wi-1", worker_id="alice", provider="anthropic",
+            backend="claude_code", model=ran_model, role="developer", started_at=UTC_NOW,
+        )
+        execution_store.mark_succeeded("exec-dev-a", git_sha_after=head_after_a, finished_at=UTC_NOW)
+
+        # Alice is re-pointed at another model; twin still runs the model Alice really used.
+        moved = replace(alice, profiles=(replace(alice.profiles[0], model="m-alice-moved"),))
+        assert twin.profile().model == ran_model != moved.profile().model
+        manager._worker_selector = _real_worker_selector([moved, twin])
+        manager.reopen_blocked_work_item("wi-1", reason="registry edited")
+        resumed = asyncio.run(manager.run_next_work_item("mvp-1"))
+
+        assert resumed.work_item.status is WorkItemStatus.BLOCKED
+        assert "not independent of the author (same model identity): twin" in resumed.work_item.blocked_reason
+        assert [r.worker.worker_id for r in stack["engine"].requests] == ["alice"]  # twin never reviewed

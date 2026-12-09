@@ -322,6 +322,11 @@ reviewers are excluded; without any other eligible model the WorkItem waits
 or is blocked with the cause and stays resumable. No paid provider or free
 tier is used as an implicit fallback.
 
+The author's model is the one recorded for its executions (plus its current
+profiles), so editing the worker registry between DEV A and DEV B cannot make
+the model that really wrote the code look independent. A resumed WorkItem
+with no independent reviewer is blocked again with the same explicit cause.
+
 **Security warning:** `unrestricted` mode can let a worker process run
 shell commands and touch the filesystem broadly, as the current OS user,
 without per-action approval. Only use it in a workspace you trust and

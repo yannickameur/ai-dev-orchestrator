@@ -99,11 +99,13 @@ if TYPE_CHECKING:
 def prepare_work_item_selection(
     work_item: WorkItem, *, author_worker_id: str | None = None,
     excluded_worker_ids: frozenset[str] = frozenset(), is_rework: bool = False,
+    author_models: frozenset[str] = frozenset(),
 ) -> WorkerSelectionRequest:
     """Attach the local assessment while preserving the deployed selection policy."""
     return WorkerSelectionRequest(
         required_capabilities=work_item.required_capabilities,
         author_worker_id=author_worker_id,
+        author_models=author_models,
         excluded_worker_ids=excluded_worker_ids,
         complexity_assessment=assess_work_item(work_item, is_rework=is_rework),
         work_item_id=work_item.work_item_id,
