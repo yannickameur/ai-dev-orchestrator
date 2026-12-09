@@ -331,15 +331,14 @@ explicite de l'utilisateur.
 - **Réconciliation du 2026-12-09.** Le jalon `opencode-unrestricted` (livré en
   v0.2.9, MVP jamais créé dans la base) est archivé tel quel ci-dessous, sans
   WorkItem de régularisation. Le `Current milestone` est `instructions-engine` en
-  `Status: DRAFT` (`updates-engine` le suit, intact) : `aido validate` l'accepte,
-  `aido run` le refuse. L'activation
+  `Status: APPROVED` (`updates-engine`, en `DRAFT`, le suit intact). L'activation
   est le passage à `APPROVED` après validation de l'opérateur et autorisation de
   consommation des workers (voir [UPDATES_CYCLE](docs/UPDATES_CYCLE.md)). Aucun
   état historique n'est modifié : `bootstrap` ne fait qu'ajouter un MVP.
 
 ## Current milestone
 
-Status: DRAFT
+Status: APPROVED
 
 ### ID
 
@@ -347,7 +346,7 @@ instructions-engine
 
 ### Objective
 
-Control what a worker receives and verify that it changes the work. WI-INSTR-01 (MVP context sent to every phase, explicit authority order, refusal of an oversized context) is delivered in v0.2.17 and is not a WorkItem of this milestone. Factor the instructions deterministically (DRY, KISS, YAGNI, REUSE FIRST, single responsibility, composition, progressive disclosure), at design time in the guides and at run time in the existing prompt builders, with no LLM call, no external compressor and no new framework. Critical controls (permissions, DEV B independence, QA, Git) stay in code. Specification, baseline measurements and protocol: docs/INSTRUCTIONS_CYCLE.md. DRAFT until the operator approves the transition and an independent worker pair is available; flipping this line to APPROVED is the activation. updates-engine follows, unchanged.
+Control what a worker receives and verify that it changes the work. WI-INSTR-01 (MVP context sent to every phase, explicit authority order, refusal of an oversized context) is delivered in v0.2.17 and is not a WorkItem of this milestone. Factor the instructions deterministically (DRY, KISS, YAGNI, REUSE FIRST, single responsibility, composition, progressive disclosure), at design time in the guides and at run time in the existing prompt builders, with no LLM call, no external compressor and no new framework. Critical controls (permissions, DEV B independence, QA, Git) stay in code. Specification, baseline measurements and protocol: docs/INSTRUCTIONS_CYCLE.md.
 
 ### Acceptance criteria
 

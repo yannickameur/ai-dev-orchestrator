@@ -1,7 +1,8 @@
 # Cycle Instructions — maîtrise du contexte des workers
 
-**Statut : DRAFT, `instructions-engine` est le `Current milestone` du moteur,
-non exécutable tant qu'il n'est pas `APPROVED`.** Ce document porte les mesures
+**Statut : `instructions-engine` est le `Current milestone` du moteur, `APPROVED`
+(approbation du plan, distincte de la disponibilité des workers, qui ne conditionne
+que l'exécution).** Ce document porte les mesures
 de départ, le protocole et les conditions d'activation. Le contrat des
 WorkItems est dans `ROADMAP.md`. WI-INSTR-01 est livré en v0.2.17 (contexte du
 MVP transmis à chaque phase, ordre d'autorité, refus d'un contexte trop long) ;
@@ -143,15 +144,24 @@ WI-INSTR-02 les documente. Ni modification ni activation systématique dans ce
 cycle. Toute intégration future d'un outil externe de compression exige un
 audit de sécurité préalable.
 
-## Conditions d'activation
+## Conditions d'exécution
 
-1. L'opérateur valide la spécification et le passage à `APPROVED`.
-2. **Une paire de workers indépendants et autorisés existe.** DEV A et DEV B
-   doivent avoir des modèles distincts (indépendance jugée sur le modèle
-   réellement exécuté). Avec le registre actuel, Vivi et Vidia partagent le
-   même modèle (indépendance refusée) et les workers Claude et Codex exigent
-   une autorisation de consommation. Options : autoriser un de ces quotas,
-   donner à Vidia un modèle distinct, ou choisir une paire locale Ollama
-   (qualité à qualifier). Aucune n'est choisie par ce document.
-3. Les WorkItems s'exécutent dans leur dépôt : WI-DOC-01 dans le moteur,
-   WI-DOC-02 dans AIDO Code.
+L'approbation du plan (`Status: APPROVED`) n'exige aucun worker. L'exécution
+d'un WorkItem exige une paire indépendante : DEV A et DEV B ont des modèles
+distincts, jugés sur le modèle réellement exécuté.
+
+- **Paire utilisée :** Vidia sur `nvidia/nvidia/nemotron-3-ultra-550b-a55b` et
+  Vivi sur `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`, fournisseur NVIDIA,
+  backend OpenCode, non payants.
+- **Registre :** un `workers.yaml` isolé dans un `XDG_CONFIG_HOME` temporaire,
+  qui ne contient que ces deux workers. Le registre global de l'opérateur n'est
+  jamais modifié, et `aido.yaml` ne déclare aucun worker (contrat du frontend).
+  Les workers Claude et Codex, payants, restent hors de l'exécution.
+- **Un WorkItem à la fois** : le pilotage appelle l'API publique avec
+  `max_cycles=1`, ce qui évite d'enchaîner WI-INSTR-05 après ses dépendances.
+- **Intégration Git :** la fusion gouvernée avance `main` en local. Chaque
+  incrément est poussé sur une branche dédiée, passe par une PR et la CI, puis
+  est fusionné en squash ; `main` local est ensuite réaligné sur `origin/main`
+  après vérification que les arbres sont identiques. Les commits gouvernés
+  restent atteignables par leur branche et leur tag `feature/<wi>/done`.
+- WI-DOC-01 s'exécute dans le moteur, WI-DOC-02 dans AIDO Code.
