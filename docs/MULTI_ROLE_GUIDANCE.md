@@ -1,17 +1,17 @@
 # Consignes multi-rôles pour AI Dev Orchestrator et AIDO Code
 
-Le périmètre approuvé reprend les quatre WorkItems préparés lors de la revue du 5 décembre 2026. La réalisation passe par le WorkItem Flow. `ROADMAP.md` fixe les critères et les dépendances. Les exemplaires ci-dessous sont versionnés comme documentation de préparation. Un dépôt qui choisit le périmètre place les guides aux chemins indiqués dans sa propre base Git approuvée.
+Le périmètre approuvé reprend les quatre WorkItems préparés lors de la revue du 5 décembre 2026. La réalisation passe par le WorkItem Flow. `ROADMAP.md` fixe les critères et les dépendances. Source canonique : les fichiers `AGENTS.md` et `resources/roles/*/AGENTS.md` de ce dépôt, ceux que le moteur charge. Les anciens exemplaires de préparation (`docs/propositions/agents/`) avaient divergé et ont été retirés pour éviter deux versions. Un dépôt qui choisit le périmètre place les guides aux chemins indiqués dans sa propre base Git approuvée.
 
 ## Les six référentiels
 
 | Chemin dans un dépôt cible | Rôle | Texte |
 |---|---|---|
-| `AGENTS.md` | Invariants communs, périmètre, réemploi, sécurité et autorisations | [Commun](propositions/agents/AGENTS.md) |
-| `resources/roles/dev/AGENTS.md` | Conception, sécurité et TDD du développeur | [DEV](propositions/agents/resources/roles/dev/AGENTS.md) |
-| `resources/roles/review/AGENTS.md` | Revue indépendante et corrections avérées | [REVIEW](propositions/agents/resources/roles/review/AGENTS.md) |
-| `resources/roles/qa/AGENTS.md` | Préparation des scénarios, invariants et résultats QA | [QA](propositions/agents/resources/roles/qa/AGENTS.md) |
-| `resources/roles/ux/AGENTS.md` | Parcours, utilisabilité et accessibilité | [UX](propositions/agents/resources/roles/ux/AGENTS.md) |
-| `resources/roles/ui/AGENTS.md` | Composants, états, responsive et conventions UI | [UI](propositions/agents/resources/roles/ui/AGENTS.md) |
+| `AGENTS.md` | Invariants communs, périmètre, réemploi, sécurité et autorisations | [Commun](../AGENTS.md) |
+| `resources/roles/dev/AGENTS.md` | Conception, sécurité et TDD du développeur | [DEV](../resources/roles/dev/AGENTS.md) |
+| `resources/roles/review/AGENTS.md` | Revue indépendante et corrections avérées | [REVIEW](../resources/roles/review/AGENTS.md) |
+| `resources/roles/qa/AGENTS.md` | Préparation des scénarios, invariants et résultats QA | [QA](../resources/roles/qa/AGENTS.md) |
+| `resources/roles/ux/AGENTS.md` | Parcours, utilisabilité et accessibilité | [UX](../resources/roles/ux/AGENTS.md) |
+| `resources/roles/ui/AGENTS.md` | Composants, états, responsive et conventions UI | [UI](../resources/roles/ui/AGENTS.md) |
 
 ## Chargement et périmètre
 
@@ -45,3 +45,14 @@ Le workflow reste DEV A → DEV B indépendant → QA déterministe au SHA → i
 WI-ROLES-03 réutilise `qa_protected_paths`, actuellement vide dans le plan moderne. La déclaration facultative `### QA protected paths` liste les chemins relatifs approuvés. Le moteur conserve sa comparaison actuelle au SHA de base et son verdict. Aucun élargissement aux autres tests. Lorsqu’une évolution légitime d’un test déjà protégé ne passe pas le mécanisme courant, la revue du test et la nouvelle base Git gouvernée précèdent la reprise du changement produit.
 
 Le cycle réutilise le runner stable, les doubles de test et les suites hors ligne. Les jalons du cycle sont activés dans des checkouts distincts avec des IDs projet/jalon propres. Les bases existantes restent disponibles pour leur flux habituel. La consommation est relevée uniquement si elle est effectivement exposée par le runner. Aucun benchmark, nouvel outil, index, cache ou RAG ne fait partie de la livraison.
+
+## Notes de cohérence
+
+- `resources/roles/qa/AGENTS.md` est conservé comme documentation : la QA ne
+  charge aucun guide au lancement (voir le tableau de chargement) et le verdict
+  reste produit par les commandes. Il ne sera retiré que s'il est démontré inutile.
+- `CLAUDE.md` n'est volontairement pas ajouté. Claude Code lit `CLAUDE.md` de
+  lui-même, tandis que le moteur injecte déjà les guides par le prompt de
+  Ralph pour tous les backends : un second chargement pour le seul backend
+  Claude ferait doublon, voire se contredirait. Il faut d'abord observer le
+  comportement natif de Claude Code face aux instructions injectées.

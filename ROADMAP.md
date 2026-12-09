@@ -2,13 +2,27 @@
 
 ## Livré
 
-- v0.2.3 sur `d7092c4`, Python 3.14 et Ralph 2.12.0.
+- **v0.2.16** (2026-12-09, `f77a294`) : version stable courante, publiée avec
+  AIDO Code v0.2.10. Python 3.14 et Ralph 2.12.0.
+- Depuis v0.2.3 (`d7092c4`) : v0.2.4 sélection des workers Ollama par modèle
+  installé (#77) ; v0.2.5 estimation de complexité et admission par profil
+  qualifié (WI-ROUTING-01/02) ; v0.2.7 reprise des WorkItems RUNNING après un
+  DEV B en échec ; v0.2.8 worker OpenCode NVIDIA gouverné ; v0.2.9 mode
+  `unrestricted` explicite ; v0.2.11 réconciliation de `main` (consignes
+  multi-rôles, gouvernance Git, workers NVIDIA, sans Kiro, intégré brièvement
+  en v0.2.6 puis retiré) ; v0.2.12 profils non lançables refusés à la
+  validation ; v0.2.13 politique de permissions portée par le moteur et
+  reviewers indépendants exigés ; v0.2.14 reprise sans jamais sauter un DEV B
+  en attente ; v0.2.15 indépendance de DEV B jugée sur le modèle réellement
+  exécuté ; v0.2.16 état de chaque fournisseur nommé quand aucun worker n'est
+  éligible et attente du bon reset.
 - Exécution et reprise gouvernées, sélection des workers par capacité et
   disponibilité, revue indépendante selon la politique, QA déterministe liée
   au SHA et confirmation de l’intégration Git avant clôture.
 - Supervision des workers et échéance d’inactivité bornée, accès Ollama
   configurable avec repli cloud, sondes de disponibilité des fournisseurs.
-- [Release et CI](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.3)
+- [Releases](https://github.com/yannickameur/ai-dev-orchestrator/releases)
+  · [v0.2.16](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.16)
   · [Preuves P2](docs/P2_ACCEPTANCE.json)
   · [Roadmap historique](https://github.com/yannickameur/ai-dev-orchestrator/blob/d7092c4/ROADMAP.md).
 
@@ -31,13 +45,21 @@ validation de cette roadmap et une activation explicite compatible avec l’éta
 persisté. Le bloc `Current milestone` demeure le contrat actif. La mise à jour
 documentaire ne déclenche ni développement, ni fusion, ni déploiement.
 
-### Cycle 1 — Modèles locaux et configuration — APPROUVÉ
+### Cycle 1 — Modèles locaux et configuration — LIVRÉ
+
+Livré par la [PR #77](https://github.com/yannickameur/ai-dev-orchestrator/pull/77)
+(fusionnée le 2026-12-01, v0.2.4). Le tableau est conservé comme contrat de
+référence. Les quatre workers locaux (Quentin, Gemma, Léo, Lina) sont décrits
+dans [BMAX_OLLAMA](docs/BMAX_OLLAMA.md#current-local-workers).
 
 | WorkItem proposé | Dépendances | Critères d’acceptation |
 |---|---|---|
 | WI-C1-ENG — Finaliser la sélection et la configuration locales ([PR #77](https://github.com/yannickameur/ai-dev-orchestrator/pull/77)) | Baseline v0.2.3 et inventaire vérifié sur l’instance Ollama dédiée | Sélectionner uniquement un modèle installé, disponible et éligible au rôle selon le registre et les contraintes de gouvernance. Préférer Gemma, puis Qwen3.6 parmi les candidats éligibles. Si aucun candidat local ne convient, conserver le fallback cloud. Vérifier le profil Codex allégé et la configuration active effective, sans remplacer les modèles locaux par des exemples. Tester les cas de priorité, d’inéligibilité, d’indisponibilité et de repli, ainsi que l’indépendance de la revue. |
 
-### Cycle 2 — Supervision des modèles lents — APPROUVÉ
+### Cycle 2 — Supervision des modèles lents — APPROUVÉ, PR #78 ouverte
+
+La [PR #78](https://github.com/yannickameur/ai-dev-orchestrator/pull/78)
+reste ouverte et conservée. Le cycle 1 est clos : sa dépendance est levée.
 
 | WorkItem proposé | Dépendances | Critères d’acceptation |
 |---|---|---|
@@ -45,11 +67,8 @@ documentaire ne déclenche ni développement, ni fusion, ni déploiement.
 
 ## Backlog approuvé
 
-- Fournir via le moteur des données de vérification au démarrage pour les
-  releases AIDO Code et moteur, l’inventaire réel des modèles locaux et les
-  mises à jour effectivement vérifiables. Utiliser les sources officielles et
-  distinguer une mise à jour confirmée d’une source indisponible ou d’une
-  version inconnue. Aucun mécanisme de mise à jour automatique.
+- Vérification des mises à jour : spécifiée dans la section
+  [Cycle Updates](#cycle-updates--spécifié-activation-conditionnelle) ci-dessous.
 - Évaluer séparément Ponytail, Token Skill / compression de contexte et
   Graphify après les encours. Comparer à une référence utilisant les fonctions
   natives de Codex, Ralph et des fournisseurs, sur les mêmes tâches, modèles
@@ -57,13 +76,38 @@ documentaire ne déclenche ni développement, ni fusion, ni déploiement.
   qualité des résultats avant toute intégration. Aucune installation globale
   par défaut ni injection permanente dans les prompts.
 
-## Routage dynamique — APPROUVÉ, en attente de clôture du cycle 1
+## Cycle Updates — spécifié, activation conditionnelle
 
-Ordre d’exécution : clôturer le cycle 1 avec #77 et #27, puis
-WI-ROUTING-01, puis WI-ROUTING-02. Réutiliser l’inventaire par modèle de #77.
-La PR #78 reste dans le cycle distinct de supervision.
+Le moteur vérifie et signale les mises à jour disponibles (AIDO Code, moteur,
+runtime et modèles Ollama) ; AIDO Code les affiche au démarrage interactif.
+Spécification complète, contrat de données, états `UPDATE_AVAILABLE`,
+`UP_TO_DATE`, `UNKNOWN`, `INCOMPATIBLE` et critères d'acceptation :
+[docs/UPDATES_CYCLE.md](docs/UPDATES_CYCLE.md). Cloud différé, aucune mise à
+jour automatique, aucune inférence, aucun téléchargement.
 
-### WI-ROUTING-01 — Estimation déterministe
+| WorkItem | Dépôt | Dépendances |
+|---|---|---|
+| WI-UPD-01 — Types et comparaison de versions | moteur | aucune |
+| WI-UPD-02 — Vérification des GitHub Releases | moteur | WI-UPD-01 |
+| WI-UPD-03 — Runtime et modèles Ollama (spike du registre d'abord) | moteur | WI-UPD-01, 02 |
+| WI-UPD-04 — `check_updates()`, cache 24 h, désactivation | moteur | WI-UPD-02, 03 |
+| WI-UPD-05 — Notifications et `--check` | AIDO Code | WI-UPD-04 publié |
+
+Ces WorkItems sont **spécifiés mais non créés** : aucun jalon n'est basculé et
+aucune base persistée n'est modifiée par cette mise à jour documentaire.
+L'activation passe par le mécanisme gouverné existant, une fois le
+`Current milestone` obsolète traité (voir « Jalon actif et preuves »). M6
+(`aido doctor`) réutilisera `check_updates()`.
+
+## Routage dynamique — WI-ROUTING-01/02 LIVRÉS (v0.2.5), budget dynamique à qualifier
+
+WI-ROUTING-01 et WI-ROUTING-02 sont intégrés et publiés (voir
+[§8](#8-travaux-futurs)). Les spécifications ci-dessous restent la référence
+du **budget mémoire dynamique**, dont le remplacement du garde-fou de 6 Gio
+n'est pas qualifié sur Jarvis. La PR #78 reste dans le cycle distinct de
+supervision.
+
+### WI-ROUTING-01 — Estimation déterministe (livré, v0.2.5)
 
 - Réutiliser `complexity_estimation.py`, `adaptive_execution.py` et
   `MVPManager`. À partir des données existantes du WorkItem et du projet,
@@ -76,7 +120,7 @@ La PR #78 reste dans le cycle distinct de supervision.
 - Tester les quatre niveaux, une petite modification à fort risque, les
   bornes d’analyse et l’absence d’appel provider.
 
-### WI-ROUTING-02 — Profils éligibles et budget mémoire dynamique
+### WI-ROUTING-02 — Profils éligibles et budget mémoire dynamique (admission livrée ; budget dynamique à qualifier)
 
 - Réutiliser `WorkerSelector`, `WorkerRegistry`, `QuotaManager` et les
   adaptateurs. Avant de choisir le worker, comparer les profils admissibles
@@ -281,6 +325,14 @@ explicite de l'utilisateur.
 - [La PR #73](https://github.com/yannickameur/ai-dev-orchestrator/pull/73) a livré le contrat Ralph 2.12 et la supervision calibrée à 360 secondes sur `fbdfa67`. Les [contrats d'exécution](docs/ENGINE_EVENTS.md) décrivent les preuves retenues.
 - WI-R212-02 reste historiquement bloqué après les modifications non commitées sur `614e70c`. Les PR [#69](https://github.com/yannickameur/ai-dev-orchestrator/pull/69) et [#71](https://github.com/yannickameur/ai-dev-orchestrator/pull/71) conservent les essais précédents, dont les trois arrêts à 120 secondes.
 - [La PR #74](https://github.com/yannickameur/ai-dev-orchestrator/pull/74) prépare Python 3.14 et la prochaine version. [L'issue #67](https://github.com/yannickameur/ai-dev-orchestrator/issues/67) suit la migration.
+- **Réconciliation du 2026-12-09.** Le bloc `Current milestone` ci-dessous
+  (`opencode-unrestricted`, `APPROVED`) correspond à la livraison de la v0.2.9,
+  déjà publiée. L'état persisté du projet `ai-dev-orchestrator-p2` porte le même
+  identifiant et indique que le MVP n'a jamais été créé (`not yet created`) :
+  le bloc et la base concordent, il n'y a donc pas d'incohérence à réparer, mais
+  le jalon est obsolète. Il n'est ni modifié ni basculé ici. Le remplacer par le
+  jalon Updates est une transition gouvernée, à décider (voir la condition
+  d'activation de [UPDATES_CYCLE](docs/UPDATES_CYCLE.md)).
 
 ## Current milestone
 

@@ -1,5 +1,11 @@
 # BMAX Ollama operator notes (P2)
 
+> **Historical record (engine v0.2.2, 2026-11-01).** The `qwen_developer` /
+> `qwen_reviewer` workers and the `qwen3.5:9b` model below describe that
+> acceptance run only. They are no longer the registry: `qwen3.5:9b` is not
+> installed on the reference host. See
+> [Current local workers](#current-local-workers) for the present state.
+
 These notes describe the BMAX setup and governed acceptance verified on
 2026-11-01 with Ollama 0.40.13, Codex 0.166.0 and Ralph 2.10.1.
 Engine [v0.2.2](https://github.com/yannickameur/ai-dev-orchestrator/releases/tag/v0.2.2)
@@ -243,3 +249,30 @@ Le plafond cgroup porte sur les charges comptabilisées par Linux.
 Les services permanents, les paramètres GPU globaux et les profils
 non qualifiés restent hors activation. Une mesure CPU ne doit jamais
 servir à admettre le profil GPU de Gemma.
+
+## Current local workers
+
+The global registry on the reference host declares four local workers, all
+`provider: ollama`, `backend: codex` and `development` capability only:
+
+| Worker ID | Name | Model |
+|---|---|---|
+| `quentin` | Quentin | `qwen3.5:4b` |
+| `gemma` | Gemma | `gemma4:26b-a4b` |
+| `leo` | Léo | `lfm2.5:24b` |
+| `lina` | Lina | `lfm3:1.7b` |
+
+- None carries a `local_qualification`, so none is admitted for a governed
+  run yet. A profile also needs the supervised launch
+  (`AIDO_LOCAL_INFERENCE_CONFIG`) described in `ROADMAP.md`. Until a worker is
+  qualified, selection falls back to the remaining providers.
+- Local workers are not qualified for REVIEW. The independence rule applies to
+  them as to any other worker: two workers on the same model do not review
+  each other.
+- A model that `/api/tags` does not list is never eligible. An absent model
+  must be removed from the registry rather than left to fail at selection.
+- Large models are subject to the memory admission described in
+  `ROADMAP.md` (WI-ROUTING-02). Gemma and Léo do not fit the current 6 GiB
+  reserve on a host with 18 GiB available.
+- Benchmark outcomes are measurements on one host and are not a
+  qualification; the benchmark repository holds the evidence.
