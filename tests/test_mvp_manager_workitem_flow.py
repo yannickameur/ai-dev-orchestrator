@@ -3037,11 +3037,18 @@ class TestMvpContextReachesEveryDevelopmentPhase:
         asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
         assert all("SOURCE-BODY-MUST-NOT-BE-INJECTED" not in r.instructions for r in stack["engine"].requests)
 
-    def test_context_is_bounded_and_marked_when_truncated(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("field", ["objective", "criteria"])
+    def test_oversized_context_is_refused_before_any_state_change_never_truncated(
+        self, tmp_path: Path, field: str,
+    ) -> None:
         repo = _git_repo(tmp_path)
         project_store = ProjectStateStore(tmp_path / "project.sqlite3", clock=lambda: UTC_NOW)
         project_store.create_project(project_id="proj-1", name="Demo", workspace=repo)
-        project_store.create_mvp(mvp_id="mvp-1", project_id="proj-1", objective="HEAD-OF-OBJECTIVE\n" + "x" * 200_000)
+        project_store.create_mvp(
+            mvp_id="mvp-1", project_id="proj-1",
+            objective="OPERATOR-CONSTRAINT\n" + ("x" * 9000 if field == "objective" else ""),
+            acceptance_criteria=("y" * 5000,) if field == "criteria" else (),
+        )
         project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A")
         handoff_store = HandoffStore(tmp_path / "handoff.sqlite3", clock=lambda: UTC_NOW)
         git_service, _ = _git_service(tmp_path)
@@ -3052,8 +3059,26 @@ class TestMvpContextReachesEveryDevelopmentPhase:
             git_governance_service=git_service, qa_engine=DynamicQAEngine(),
             qa_run_store=QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW),
         )
-        asyncio.run(manager.run_next_work_item("mvp-1"))
-        prompt = engine.requests[0].instructions
-        assert "HEAD-OF-OBJECTIVE" in prompt
-        assert "truncated" in prompt
-        assert len(prompt) < 20_000
+        before = project_store.get_work_item("wi-1").status
+        label = "objective" if field == "objective" else "acceptance criteria"
+        with pytest.raises(MVPManagerError, match=f"{label}.*nothing is truncated silently"):
+            asyncio.run(manager.run_next_work_item("mvp-1"))
+        assert not engine.requests
+        assert project_store.get_work_item("wi-1").status is before
+
+    def test_authority_order_is_stated_explicitly_in_every_phase(self, tmp_path: Path) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "feature"), None],
+        )
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        for request in stack["engine"].requests:
+            prompt = request.instructions
+            levels = [
+                "1. Engine governance", "2. Project rules", "3. Milestone objective",
+                "4. Your assigned task", "5. Technical context and declared sources",
+            ]
+            positions = [prompt.index(level) for level in levels]
+            assert positions == sorted(positions)
+            assert "A lower item never lifts a higher one" in prompt
+            assert "Position in this prompt does not set priority" in prompt

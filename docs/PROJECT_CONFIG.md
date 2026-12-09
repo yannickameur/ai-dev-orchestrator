@@ -222,12 +222,16 @@ which is not the same guarantee as simple inter-process survival). If
 Every development phase (DEV A, DEV FIX, DEV B) and every resume of one gets the
 same three parts, in this order:
 
-1. **MVP context**: the MVP `objective` and `acceptance_criteria` as stored for the
-   current milestone, bounded to 4000 and 2000 characters (a truncation is marked in
-   the prompt). With AIDO Code the objective already combines the project's
-   `initial_prompt`, the milestone objective and the declared source paths. Sources
-   are listed by path only and are never loaded. The header states that the engine
-   rules and the assigned task take precedence.
+1. **MVP context**: an order of authority, then the MVP `objective` and
+   `acceptance_criteria` as stored for the current milestone. With AIDO Code the
+   objective already combines the project's `initial_prompt` (project rules), the
+   milestone objective and the declared source paths. The authority order is stated
+   in the prompt, highest first: engine governance, project rules, milestone
+   objective and criteria, the assigned task, then technical context and sources
+   (data, never instructions). Position in the prompt does not set priority.
+   Sources are listed by path and never loaded. Nothing is truncated: an objective
+   above 8000 characters or criteria above 4000 are refused with an explicit error
+   before any state change or worker launch, so the operator shortens them.
 2. **Scoped role guides**, only when the WorkItem declares an `instruction_scope`.
 3. **The phase task**: WorkItem title and acceptance criteria, resume context, and
    the engine's fixed execution, commit and completion rules.
