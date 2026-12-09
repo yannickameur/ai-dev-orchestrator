@@ -357,6 +357,19 @@ Describe the current engine in its documentation, then measure what each worker 
 
 ### WorkItems
 
+#### WI-BASE-GIT-01 — Never commit files that pre-existed the WorkItem
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Root cause to cover: Ralph's landing runs `git add -A` and commits ("auto-commit before merge"), staging every file that is untracked and not ignored at that moment, including an operator's local file that pre-existed the WorkItem. docs/GIT_GOVERNANCE.md says untracked files are never auto-added, which this contradicts. Reproduced in WI-DOCS-01, where `.claude/settings.local.json` entered a work branch.
+- When a WorkItem is freshly prepared (not on resume or reconcile), record the untracked paths the working tree shows at that moment in the existing insert-only `git_governance_events` log, as one event with a JSON detail. No schema change and no new store. A directory entry ending in `/` matches by prefix.
+- After each execution of the WorkItem, before QA or merge authorization, fail closed with a typed GitGovernanceError subclass naming the paths when a commit the work branch gained since its base SHA adds a path covered by that snapshot. Files created by the WorkItem's own earlier executions are not in the snapshot and are never refused, so resume works; a new legitimate file under `.claude/` is accepted. A WorkItem prepared before this change has no snapshot and passes.
+- No filename filter and no `.claude/` rule: the decision rests on what existed before the WorkItem. Do not edit .gitignore, do not delete or modify any operator file, do not rewrite history. Reuse the existing governance service and event log.
+- Tests with a real temporary Git repository, red before the fix: a pre-existing untracked file swept in by `git add -A` is refused; a file created by the worker is accepted; a resumed execution keeps its own earlier files; an ignored file is never staged. Update docs/GIT_GOVERNANCE.md with what the check covers and what it cannot detect: a sensitive file created by the worker itself is not detected, and names are not a reliable test.
+
 #### WI-DOCS-01 — Adaptive execution: state the real status
 
 Dependencies: none
