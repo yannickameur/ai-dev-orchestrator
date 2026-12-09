@@ -40,7 +40,7 @@ from orchestrator.git_governance import (
 from orchestrator.handoff import HandoffStore
 from orchestrator.internal_qa_engine import InternalQAEngine
 from orchestrator.mvp_manager import (
-    DEFAULT_TIMEOUT_SECONDS, MVPManager, MVPManagerError, _build_dev_instructions,
+    DEFAULT_TIMEOUT_SECONDS, MVPManager, MVPManagerError, _build_dev_instructions, _build_mvp_context_block,
     _build_dev_b_instructions,
 )
 from orchestrator.project_state import MVPStatus, ProjectStateStore, WorkItemStatus
@@ -100,11 +100,22 @@ def _git_repo(tmp_path: Path) -> Path:
     return repo
 
 
+# The composed objective AIDO Code stores: initial_prompt, milestone objective, sources.
+MVP_OBJECTIVE = (
+    "PROJECT-RULE: never push and never publish a release.\n\n"
+    "--- Current milestone objective (ROADMAP.md, m9) ---\nMILESTONE-GOAL: add a status command\n\n"
+    "--- Declared sources (ROADMAP.md, ## Sources) ---\nresources/spec.md"
+)
+
+
 def _stores(tmp_path: Path, repo: Path):
     project_store = ProjectStateStore(tmp_path / "project.sqlite3", clock=lambda: UTC_NOW)
     handoff_store = HandoffStore(tmp_path / "handoff.sqlite3", clock=lambda: UTC_NOW)
     project_store.create_project(project_id="proj-1", name="Demo", workspace=repo)
-    project_store.create_mvp(mvp_id="mvp-1", project_id="proj-1", objective="Ship it")
+    project_store.create_mvp(
+        mvp_id="mvp-1", project_id="proj-1", objective=MVP_OBJECTIVE,
+        acceptance_criteria=("MILESTONE-CRITERION: the CLI prints a status line",),
+    )
     return project_store, handoff_store
 
 
@@ -451,8 +462,9 @@ class TestWorkItemNominalFlow:
         asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
         item = stack["project_store"].get_work_item("wi-1")
         first, second = (request.instructions for request in stack["engine"].requests)
-        assert first == _build_dev_instructions(item, resume_context=None)
-        assert second == _build_dev_b_instructions(item, dev_a_worker_id="alice")
+        mvp = stack["project_store"].get_mvp("mvp-1")
+        assert first == _build_mvp_context_block(mvp) + _build_dev_instructions(item, resume_context=None)
+        assert second == _build_mvp_context_block(mvp) + _build_dev_b_instructions(item, dev_a_worker_id="alice")
 
     @pytest.mark.parametrize("review_has_memory", [True, False])
     def test_local_preference_runs_distinct_dev_executions_with_cloud_available(
@@ -2912,3 +2924,161 @@ class TestIndependentReviewerUnavailableIsExplicitAndResumable:
         assert resumed.work_item.status is WorkItemStatus.BLOCKED
         assert "not independent of the author (same model identity): twin" in resumed.work_item.blocked_reason
         assert [r.worker.worker_id for r in stack["engine"].requests] == ["alice"]  # twin never reviewed
+
+
+class TestMvpContextReachesEveryDevelopmentPhase:
+    """The project's initial prompt, the milestone objective, its acceptance
+    criteria and its declared source paths must reach DEV A, DEV B and DEV FIX
+    in the prompt the engine hands to Ralph, including after a resume."""
+
+    @staticmethod
+    def _assert_context(prompt: str) -> None:
+        assert "PROJECT-RULE: never push and never publish a release." in prompt
+        assert "MILESTONE-GOAL: add a status command" in prompt
+        assert "resources/spec.md" in prompt
+        assert "MILESTONE-CRITERION: the CLI prints a status line" in prompt
+        # Each category appears once: no duplicated objective.
+        assert prompt.count("MILESTONE-GOAL") == 1
+        assert prompt.count("PROJECT-RULE") == 1
+
+    def test_dev_a_and_dev_b_receive_the_context(self, tmp_path: Path) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "feature"), None],
+        )
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        first, second = (request.instructions for request in stack["engine"].requests)
+        self._assert_context(first)
+        self._assert_context(second)
+
+    def test_dev_fix_receives_the_context(self, tmp_path: Path) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "feature"), None, None],
+            qa_script=[lambda request: _qa_result(head_sha=request.head_sha, regressions=("boom",))],
+        )
+        first = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        assert first.work_item.status is WorkItemStatus.NEEDS_REWORK
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        fix_prompt = stack["engine"].requests[2].instructions
+        assert "QA findings" in fix_prompt
+        self._assert_context(fix_prompt)
+
+    def test_resumed_dev_b_receives_the_context(self, tmp_path: Path) -> None:
+        alice, victor = _worker("alice"), _worker("victor", provider="openai", backend="codex")
+        repo = _git_repo(tmp_path)
+        project_store, handoff_store = _stores(tmp_path, repo)
+        project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A")
+        git_service, _ = _git_service(tmp_path)
+        clock_box = {"now": UTC_NOW}
+        reset_at = UTC_NOW + timedelta(hours=2)
+        quota_error = NoEligibleWorkerError(
+            WorkerSelectionRequest(required_capabilities=frozenset({"developer"}), author_worker_id="alice"),
+            diagnostics=(ProviderSelectionDiagnostic(
+                provider="openai", available=False, reason="quota_exhausted", reset_at=(reset_at,),
+            ),),
+        )
+        engine = WorkItemFlowFakeEngine(dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None])
+        manager = MVPManager(
+            project_store, handoff_store, ScriptedWorkerSelector([alice, quota_error, victor]), engine,
+            git_governance_service=git_service, qa_engine=DynamicQAEngine(),
+            qa_policy=QAPolicy(required_invariant_ids=("workitem-qa-check",)),
+            qa_run_store=QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW),
+            wait_store=WaitStore(tmp_path / "wait.sqlite3", clock=lambda: clock_box["now"]),
+            clock=lambda: clock_box["now"], id_factory=_counting_id_factory(),
+        )
+        assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.WAITING
+        clock_box["now"] = reset_at + timedelta(minutes=1)
+        assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.COMPLETED
+        dev_b_prompt = engine.requests[1].instructions
+        assert engine.requests[1].worker.worker_id == "victor"
+        self._assert_context(dev_b_prompt)
+
+    def test_resumed_dev_a_after_a_quota_wait_receives_the_context(self, tmp_path: Path) -> None:
+        alice, victor = _worker("alice"), _worker("victor", provider="openai", backend="codex")
+        repo = _git_repo(tmp_path)
+        project_store, handoff_store = _stores(tmp_path, repo)
+        project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A")
+        git_service, _ = _git_service(tmp_path)
+        clock_box = {"now": UTC_NOW}
+        reset_at = UTC_NOW + timedelta(hours=2)
+        quota_error = NoEligibleWorkerError(
+            WorkerSelectionRequest(required_capabilities=frozenset({"developer"})),
+            diagnostics=(ProviderSelectionDiagnostic(
+                provider="anthropic", available=False, reason="quota_exhausted", reset_at=(reset_at,),
+            ),),
+        )
+        engine = WorkItemFlowFakeEngine(dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None])
+        manager = MVPManager(
+            project_store, handoff_store, ScriptedWorkerSelector([quota_error, alice, victor]), engine,
+            git_governance_service=git_service, qa_engine=DynamicQAEngine(),
+            qa_policy=QAPolicy(required_invariant_ids=("workitem-qa-check",)),
+            qa_run_store=QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW),
+            wait_store=WaitStore(tmp_path / "wait.sqlite3", clock=lambda: clock_box["now"]),
+            clock=lambda: clock_box["now"], id_factory=_counting_id_factory(),
+        )
+        assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.WAITING
+        assert not engine.requests
+        clock_box["now"] = reset_at + timedelta(minutes=1)
+        assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.COMPLETED
+        assert engine.requests[0].worker.worker_id == "alice"
+        self._assert_context(engine.requests[0].instructions)
+
+    def test_declared_sources_are_listed_never_loaded(self, tmp_path: Path) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "feature"), None],
+        )
+        source = stack["repo"] / "resources" / "spec.md"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("SOURCE-BODY-MUST-NOT-BE-INJECTED " * 500)
+        _run_git(stack["repo"], "add", "resources")
+        _run_git(stack["repo"], "commit", "-m", "spec")
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        assert all("SOURCE-BODY-MUST-NOT-BE-INJECTED" not in r.instructions for r in stack["engine"].requests)
+
+    @pytest.mark.parametrize("field", ["objective", "criteria"])
+    def test_oversized_context_is_refused_before_any_state_change_never_truncated(
+        self, tmp_path: Path, field: str,
+    ) -> None:
+        repo = _git_repo(tmp_path)
+        project_store = ProjectStateStore(tmp_path / "project.sqlite3", clock=lambda: UTC_NOW)
+        project_store.create_project(project_id="proj-1", name="Demo", workspace=repo)
+        project_store.create_mvp(
+            mvp_id="mvp-1", project_id="proj-1",
+            objective="OPERATOR-CONSTRAINT\n" + ("x" * 9000 if field == "objective" else ""),
+            acceptance_criteria=("y" * 5000,) if field == "criteria" else (),
+        )
+        project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A")
+        handoff_store = HandoffStore(tmp_path / "handoff.sqlite3", clock=lambda: UTC_NOW)
+        git_service, _ = _git_service(tmp_path)
+        engine = WorkItemFlowFakeEngine(dev_actions=[_commit_action("feature.py", "x = 1\n", "feature"), None])
+        manager = _manager(
+            project_store, handoff_store,
+            _real_worker_selector([_worker("alice"), _worker("victor", provider="openai", backend="codex")]), engine,
+            git_governance_service=git_service, qa_engine=DynamicQAEngine(),
+            qa_run_store=QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW),
+        )
+        before = project_store.get_work_item("wi-1").status
+        label = "objective" if field == "objective" else "acceptance criteria"
+        with pytest.raises(MVPManagerError, match=f"{label}.*nothing is truncated silently"):
+            asyncio.run(manager.run_next_work_item("mvp-1"))
+        assert not engine.requests
+        assert project_store.get_work_item("wi-1").status is before
+
+    def test_authority_order_is_stated_explicitly_in_every_phase(self, tmp_path: Path) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            dev_actions=[_commit_action("feature.py", "x = 1\n", "feature"), None],
+        )
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        for request in stack["engine"].requests:
+            prompt = request.instructions
+            levels = [
+                "1. Engine governance", "2. Project rules", "3. Milestone objective",
+                "4. Your assigned task", "5. Technical context and declared sources",
+            ]
+            positions = [prompt.index(level) for level in levels]
+            assert positions == sorted(positions)
+            assert "A lower item never lifts a higher one" in prompt
+            assert "Position in this prompt does not set priority" in prompt
