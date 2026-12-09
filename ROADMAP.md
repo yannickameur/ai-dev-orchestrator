@@ -382,6 +382,19 @@ Acceptance criteria:
 - Tests with a simulated OpenCode process, red before the fix: a run made only of tool events for longer than the inactivity delay produces output lines at the pace of the events; no emitted line contains the tool input, the tool output or the key; text events are unchanged; malformed records are still ignored; the exit code handling is unchanged.
 - Do not change the 300 second Ralph delay, the 900 second phase ceiling, the model, the permissions or any other bridge behavior. Update the docstring of the module and the relevant documentation so that they say what is forwarded and why.
 
+#### WI-BASE-BRIDGE-02 — Harden the OpenCode bridge against the real event stream
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Follow-up of WI-BASE-BRIDGE-01, whose fix works on a real OpenCode stream (`tool_use` produces `tool_use read`) but whose tests use invented event shapes. Real `opencode run --format json` events observed: `step_start`, `tool_use` (with `part.type` equal to `tool` and `part.tool` holding the tool name), `step_finish` and `text`.
+- Replace the invented event shapes in `tests/test_opencode_nvidia_bridge.py` by a fixture made only of the structural keys of a real stream (event `type`, `part.type`, `part.tool`, and a short `text`), with no session content. Keep the existing tests that still describe real behavior; remove those that only exercise shapes OpenCode does not emit.
+- Forward `step_start` and `step_finish` as one neutral line each (`step_start`, `step_finish`), so that a long model turn without tool call or text also feeds the inactivity watchdog.
+- Restrict a printed tool name to a conservative character set (letters, digits, `_`, `-`, `.`) and a maximum length; anything else prints the bare event type. Add a test where the tool name contains spaces, a path, a newline and the API key, and assert none of it is printed.
+- Do not change the Ralph inactivity delay, the phase ceiling, the model, the permissions or the forwarding of `text` events. Keep the module docstring and the documentation accurate.
+
 #### WI-BASE-GIT-02 — Make the pre-existing file check compatible with existing databases
 
 Dependencies: none
