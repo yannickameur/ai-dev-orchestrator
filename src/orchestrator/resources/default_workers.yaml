@@ -1,6 +1,6 @@
 # Worker Registry (Slice 15) — declarative, no code changes required to
 # add/adjust a worker or its execution profiles. See
-# docs/ADAPTIVE_EXECUTION.md sections 4-5 for the design behind this file,
+# docs/ADAPTIVE_EXECUTION.md for the design behind this file,
 # and src/orchestrator/worker_registry.py for the loader/validator.
 #
 # No secrets here: authentication stays with the Claude Code / Codex / Vibe /
