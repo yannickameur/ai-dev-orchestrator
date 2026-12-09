@@ -203,6 +203,7 @@ from orchestrator.worker_selector import (
     ProviderSelectionDiagnostic,
     UnknownWorkerError,
     Worker,
+    WorkerSelectionRequest,
     WorkerSelector,
 )
 
@@ -1031,7 +1032,7 @@ class MVPManager:
 
         try:
             dev_b_worker = await self._worker_selector.select(
-                prepare_work_item_selection(work_item, author_worker_id=dev_worker.worker_id)
+                self._review_selection(work_item, dev_worker.worker_id)
             )
         except NoEligibleWorkerError as exc:
             if self._wait_coordinator is not None:
@@ -1125,7 +1126,7 @@ class MVPManager:
 
         try:
             dev_b_worker = await self._worker_selector.select(
-                prepare_work_item_selection(work_item, author_worker_id=handoff.worker_id)
+                self._review_selection(work_item, handoff.worker_id)
             )
         except NoEligibleWorkerError as exc:
             return self._requeue_or_give_up(
@@ -1856,15 +1857,24 @@ class MVPManager:
         """DEV A already succeeded: only DEV B runs again, as a new
         execution by a worker independent from DEV A (never DEV A replayed)."""
         project = self._project_state_store.get_project(mvp.project_id)
-        request = prepare_work_item_selection(work_item, author_worker_id=dev_a_handoff.worker_id)
+        request = self._review_selection(work_item, dev_a_handoff.worker_id)
         try:
-            dev_b_worker = await self._worker_selector.select(
-                replace(request, excluded_worker_ids=prefer_not) if prefer_not else request
+            try:
+                dev_b_worker = await self._worker_selector.select(
+                    replace(request, excluded_worker_ids=prefer_not) if prefer_not else request
+                )
+            except NoEligibleWorkerError:
+                if not prefer_not:
+                    raise
+                dev_b_worker = await self._worker_selector.select(request)
+        except NoEligibleWorkerError as exc:
+            # Same explicit, resumable outcome as the fresh path: no review PASS, no QA.
+            blocked = self._project_state_store.mark_work_item_blocked(
+                work_item.work_item_id, reason=f"no eligible DEV B (independent developer) available: {exc}",
             )
-        except NoEligibleWorkerError:
-            if not prefer_not:
-                raise
-            dev_b_worker = await self._worker_selector.select(request)
+            return WorkItemRunResult(
+                work_item=blocked, handoff=self._handoff_store.latest_for_work_item(work_item.work_item_id),
+            )
         base_sha = dev_a_handoff.git_sha_after
         if self._git_governance_service is not None:
             base_sha = self._reconcile_governed_head(work_item.work_item_id, project.workspace).base_sha
@@ -1920,6 +1930,17 @@ class MVPManager:
             created_at=self._clock(),
         )
         return self._project_state_store.reopen_failed_work_item(work_item_id)
+
+    def _review_selection(self, work_item: WorkItem, author_worker_id: str) -> WorkerSelectionRequest:
+        """The one DEV B selection request: independence is judged on the models the
+        author really ran (its recorded executions), not only on its current registry entry."""
+        ran: frozenset[str] = frozenset()
+        if self._execution_store is not None:
+            ran = frozenset(
+                e.model for e in self._execution_store.list_for_task(work_item.work_item_id)
+                if e.role == DEFAULT_WORK_ITEM_ROLE and e.worker_id == author_worker_id and e.model
+            )
+        return prepare_work_item_selection(work_item, author_worker_id=author_worker_id, author_models=ran)
 
     def reopen_blocked_work_item(self, work_item_id: str, *, reason: str) -> list[WorkItem]:
         """Audited recovery of a terminal BLOCKED WorkItem (e.g. HUMAN_REVIEW_REQUIRED
