@@ -1,12 +1,18 @@
 # Cycle Instructions — maîtrise du contexte des workers
 
-**Statut : `instructions-engine` est le `Current milestone` du moteur, `APPROVED`
-(approbation du plan, distincte de la disponibilité des workers, qui ne conditionne
-que l'exécution).** Ce document porte les mesures
-de départ, le protocole et les conditions d'activation. Le contrat des
-WorkItems est dans `ROADMAP.md`. WI-INSTR-01 est livré en v0.2.17 (contexte du
-MVP transmis à chaque phase, ordre d'autorité, refus d'un contexte trop long) ;
-voir [PROJECT_CONFIG](PROJECT_CONFIG.md#what-a-development-worker-receives).
+**Statut : `instructions-measure` est le `Current milestone` du moteur, `APPROVED`.**
+Il documente l'état actuel (WI-DOCS-01 à 04) puis mesure ce que reçoit un worker
+(WI-MEAS-01). Le reste du cycle est **différé** : il se décide d'après la note de
+décision de WI-MEAS-01. Le contrat des WorkItems est dans `ROADMAP.md`.
+WI-INSTR-01 est livré en v0.2.17 (contexte du MVP transmis à chaque phase, ordre
+d'autorité, refus d'un contexte trop long) ; voir
+[PROJECT_CONFIG](PROJECT_CONFIG.md#what-a-development-worker-receives).
+
+Le premier MVP `instructions-engine` est abandonné : WI-DOC-01 s'est arrêté en
+`recovery_required` (deux itérations tuées par 300 s d'inactivité, tâche trop
+grosse pour une phase), WI-INSTR-02 à 05 n'ont pas démarré. L'état persisté
+n'est pas modifié ; le moteur ne relit pas les critères d'un WorkItem déjà
+créé, d'où un nouveau MVP avec de nouveaux identifiants.
 
 ## Principe
 
@@ -51,25 +57,59 @@ et les critères du jalon (environ 400 tokens sur AIDO Code). Constats :
   serait optimiser du code qui ne tourne pas.
 - **La redondance la plus coûteuse est à vérifier ailleurs** : un backend qui
   découvre `AGENTS.md` lui-même (Codex, OpenCode, à confirmer par version dans
-  WI-INSTR-02) le recevrait deux fois si le moteur l'injectait aussi, soit 468
+  WI-MEAS-01) le recevrait deux fois si le moteur l'injectait aussi, soit 468
   tokens en double. S'y ajoutent `initial_prompt` de `aido.yaml`, qui répète
   REUSE FIRST, KISS, YAGNI déjà présents dans `AGENTS.md`.
 
-Ordre de travail qui en découle : décider d'abord ce qui est chargé et
-découvert (WI-INSTR-02), puis factoriser (WI-INSTR-03), puis mesurer l'effet
-sur le travail (WI-INSTR-05).
+Ordre de travail qui en découle : mesurer d'abord ce qui est chargé, découvert
+et injecté, ainsi que le coût réel d'une phase (WI-MEAS-01), puis décider si la
+factorisation, l'isolation des environnements et les benchmarks (travail différé)
+valent leur coût.
 
 ## Dépendances
 
-```
-WI-DOC-01 → WI-INSTR-02 → WI-INSTR-03 ─┐
-                       └→ WI-INSTR-04 ─┴→ WI-INSTR-05
-```
+WI-DOCS-01 à 04 et WI-MEAS-01 sont indépendants. Un WorkItem du moteur ne
+modifie pas le dépôt AIDO Code, dont WI-DOC-02 (documentation) relève du jalon
+`instructions-frontend`.
 
-WI-INSTR-03 et WI-INSTR-04 sont indépendants entre eux. WI-DOC-01 est séparé
-entre les dépôts : celui du moteur (`ROADMAP.md` moteur) et WI-DOC-02 dans
-AIDO Code (`ROADMAP.md` d'AIDO Code), sans dépendance entre eux. Un WorkItem
-du moteur ne modifie pas le dépôt AIDO Code.
+## Travail différé (à décider d'après la note de WI-MEAS-01)
+
+Critères conservés tels que validés. Ordre si la note les justifie :
+WI-INSTR-03 puis WI-INSTR-04 (indépendants), puis WI-INSTR-05. Ils s'écriraient
+alors dans un nouveau jalon, avec de nouveaux identifiants. La décision sur
+`instruction_scope` et la double découverte d'`AGENTS.md` sont déjà couvertes par
+la mesure de WI-MEAS-01.
+
+### WI-INSTR-03 — Guide consolidation and deterministic factoring
+
+Dépendance : mesure de WI-MEAS-01
+
+Acceptance criteria:
+
+- Review the relevance of each guide, not only its location. Define a common base, specific instructions for DEV A, DEV B and DEV FIX, and specialized guides (UX, UI) loaded only when the task needs them. Each generic rule (REUSE CONTEXT FIRST, KISS, YAGNI, TDD, security) has one canonical source, shipped with the engine; specialized guides keep only their role-specific complements.
+- Deterministic deduplication only: remove strictly identical blocks of the same scope and authority, load each block once, read a resource once per SHA. Similar sentences with different responsibility or scope are kept. Deduplication never removes a negation, an operator constraint, a provenance or an acceptance criterion.
+- Measure the context of each phase before and after, with the real prompt builders. Tests prove full conservation of the protected constraints.
+- Packaging test outside the checkout: the wheel carries the guides and injects no development instruction of this repository into a third-party project.
+- Reasoned decision on instruction_scope: keep it only where a use is demonstrated, otherwise remove it while keeping historical WorkItems readable. Document the limits of the WI-INSTR-01 guards (characters rather than tokens, model windows, several responsibilities assembled in mvp.objective) without changing them before measurement.
+
+### WI-INSTR-04 — Progressive control of worker environments
+
+Dépendance : mesure de WI-MEAS-01
+
+Acceptance criteria:
+
+- Inventory the skills, MCP servers, plugins and instructions reachable by each backend. Opt-in, testable and reversible isolation using each backend's native mechanism; keep authentication, subscriptions and authorized capabilities. A different HOME is not a security boundary.
+- A mandatory skill that is absent is refused before launch, an optional one is not blocking, and a skill is never reported as used because it is present. Bounded trial per backend before any decision.
+
+### WI-INSTR-05 — Measure the real effect
+
+Dépendance : WI-INSTR-03 et WI-INSTR-04
+
+Acceptance criteria:
+
+- Comparative protocol over three configurations: reference, optimized guides, optimized guides with specialized skills. Measures: functional success, defects detected, observable tokens, duration, tool calls, failures and resumes.
+- Discriminating tasks whose result cannot be obtained by reading another copy of the instruction in the workspace. Decision on skills.enabled taken on measurements. Fix the Ralph 2.10.1 comment.
+- The consumption budget is approved by the operator before any real call that needs authorization.
 
 ## Limites connues des garde-fous de WI-INSTR-01
 
@@ -140,7 +180,7 @@ et de tokens approuvé par l'opérateur et selon ce que A a montré.
 ## Compaction native
 
 Les backends et Ralph ont chacun leurs mécanismes de compaction de contexte.
-WI-INSTR-02 les documente. Ni modification ni activation systématique dans ce
+WI-MEAS-01 les documente. Ni modification ni activation systématique dans ce
 cycle. Toute intégration future d'un outil externe de compression exige un
 audit de sécurité préalable.
 
@@ -158,10 +198,10 @@ distincts, jugés sur le modèle réellement exécuté.
   jamais modifié, et `aido.yaml` ne déclare aucun worker (contrat du frontend).
   Les workers Claude et Codex, payants, restent hors de l'exécution.
 - **Un WorkItem à la fois** : le pilotage appelle l'API publique avec
-  `max_cycles=1`, ce qui évite d'enchaîner WI-INSTR-05 après ses dépendances.
+  `max_cycles=1`, pour contrôler chaque WorkItem avant le suivant.
 - **Intégration Git :** la fusion gouvernée avance `main` en local. Chaque
   incrément est poussé sur une branche dédiée, passe par une PR et la CI, puis
   est fusionné en squash ; `main` local est ensuite réaligné sur `origin/main`
   après vérification que les arbres sont identiques. Les commits gouvernés
   restent atteignables par leur branche et leur tag `feature/<wi>/done`.
-- WI-DOC-01 s'exécute dans le moteur, WI-DOC-02 dans AIDO Code.
+- Les WorkItems du moteur s'exécutent dans le moteur, WI-DOC-02 dans AIDO Code.
