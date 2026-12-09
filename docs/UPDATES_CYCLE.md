@@ -235,17 +235,44 @@ installe le wheel moteur publié.
 - La vérification expose l'adresse IP aux services interrogés.
 - Le cloud n'est pas couvert : listes de modèles authentifiées, sonde Claude payante.
 
+## Transition et activation (audit du 2026-12-09)
+
+**La transition ne demande ni clôture de MVP ni release.** Constats vérifiés :
+
+- `ProjectRuntime.bootstrap()` crée le MVP et les WorkItems d'un nouvel
+  identifiant de jalon, puis appelle `set_current_mvp`. Il ne lit jamais l'état
+  des MVP précédents et ne réécrit rien d'historique. Simulé sur une copie de la
+  base d'AIDO Code : l'ancien MVP, ses 61 WorkItems et leurs statuts restent
+  identiques, le nouveau MVP est `planned`, le WorkItem `ready`.
+- Les 19 MVP du projet `aido-code` sont tous `running`, de M1 à M4. Aucun MVP n'a
+  jamais atteint `released` : `ReleaseManager.attempt_release` n'est appelé que
+  par les tests, et aucune base de release n'existe dans le dossier d'état. Le
+  statut `running` de `m4` n'est donc pas un échec de clôture mais l'état normal
+  du produit. Clore `m4` seul serait incohérent et inutile.
+- Les notions sont distinctes dans le moteur : WorkItem `completed`, MVP
+  `released` (la porte de release interne, jamais câblée), release publiée
+  (GitHub, absente du moteur), jalon clos (ROADMAP) et jalon activé
+  (`bootstrap` à la prochaine ouverture).
+
+La transition est donc une modification de `ROADMAP.md` : l'ancien bloc devient
+`## Archived milestone …` (preuve conservée) et le nouveau `Current milestone`
+est écrit en `Status: DRAFT`. `aido validate` l'accepte et `aido run` le refuse
+proprement (« Current milestone is DRAFT. Not executable. », aucun fichier créé).
+**L'activation est le passage de cette ligne à `Status: APPROVED`**, après
+validation par l'opérateur.
+
 ## Conditions d'activation
 
-1. L'état persisté de chaque projet autorise la transition (voir les propositions
-   d'activation du rapport de consolidation) : jamais de modification manuelle
-   de SQLite ni de réinitialisation.
-2. Cette spécification est validée par l'utilisateur.
-3. Côté moteur : la PR #78 est tranchée (fusion ou maintien explicite) et le
-   `Current milestone` du moteur est remplacé par le jalon Updates par une
-   activation gouvernée (proposition appliquée via le mécanisme existant, hash du
-   `ROADMAP.md` à jour).
-4. Côté AIDO Code : le MVP `m4`, resté `running` avec ses cinq WorkItems
-   `completed`, est clos par la tentative de release gouvernée existante avant de
-   changer de jalon.
-5. Les arbitrages restants du rapport sont tranchés.
+1. L'opérateur valide cette spécification et le passage à `APPROVED`, moteur
+   d'abord. AIDO Code ne s'active qu'après publication du moteur contenant
+   `check_updates()` (WI-UPD-04).
+2. **Autorisation de consommation des workers.** DEV A et DEV B doivent être
+   indépendants (modèles distincts). Avec la configuration actuelle, Vivi et
+   Vidia utilisent le même modèle Nemotron : le moteur ne les laisse pas se
+   relire et retomberait sur Claude ou Codex, qui sont payants. Il faut soit
+   autoriser cette consommation, soit configurer un second modèle distinct.
+3. La PR #78 (supervision, cycle 2) n'est **pas** une condition : elle touche
+   `mvp_manager`, `ralph_execution_engine`, `project_config`, `project_runtime`,
+   `execution_policy`, `posix_subprocess` et `stop_cause`, aucun fichier des
+   WorkItems Updates, et elle suit son propre cycle (elle conflit avec `main` en
+   quatre fichiers et devra être rebasée).

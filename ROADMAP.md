@@ -93,11 +93,10 @@ jour automatique, aucune inférence, aucun téléchargement.
 | WI-UPD-04 — `check_updates()`, cache 24 h, désactivation | moteur | WI-UPD-02, 03 |
 | WI-UPD-05 — Notifications et `--check` | AIDO Code | WI-UPD-04 publié |
 
-Ces WorkItems sont **spécifiés mais non créés** : aucun jalon n'est basculé et
-aucune base persistée n'est modifiée par cette mise à jour documentaire.
-L'activation passe par le mécanisme gouverné existant, une fois le
-`Current milestone` obsolète traité (voir « Jalon actif et preuves »). M6
-(`aido doctor`) réutilisera `check_updates()`.
+WI-UPD-01 à 04 forment le `Current milestone` `updates-engine`, en `DRAFT`
+(non exécutable). Aucun WorkItem n'est créé tant que le jalon n'est pas
+`APPROVED`. WI-UPD-05 relève du dépôt AIDO Code. M6 (`aido doctor`)
+réutilisera `check_updates()`.
 
 ## Routage dynamique — WI-ROUTING-01/02 LIVRÉS (v0.2.5), budget dynamique à qualifier
 
@@ -325,16 +324,97 @@ explicite de l'utilisateur.
 - [La PR #73](https://github.com/yannickameur/ai-dev-orchestrator/pull/73) a livré le contrat Ralph 2.12 et la supervision calibrée à 360 secondes sur `fbdfa67`. Les [contrats d'exécution](docs/ENGINE_EVENTS.md) décrivent les preuves retenues.
 - WI-R212-02 reste historiquement bloqué après les modifications non commitées sur `614e70c`. Les PR [#69](https://github.com/yannickameur/ai-dev-orchestrator/pull/69) et [#71](https://github.com/yannickameur/ai-dev-orchestrator/pull/71) conservent les essais précédents, dont les trois arrêts à 120 secondes.
 - [La PR #74](https://github.com/yannickameur/ai-dev-orchestrator/pull/74) prépare Python 3.14 et la prochaine version. [L'issue #67](https://github.com/yannickameur/ai-dev-orchestrator/issues/67) suit la migration.
-- **Réconciliation du 2026-12-09.** Le bloc `Current milestone` ci-dessous
-  (`opencode-unrestricted`, `APPROVED`) correspond à la livraison de la v0.2.9,
-  déjà publiée. L'état persisté du projet `ai-dev-orchestrator-p2` porte le même
-  identifiant et indique que le MVP n'a jamais été créé (`not yet created`) :
-  le bloc et la base concordent, il n'y a donc pas d'incohérence à réparer, mais
-  le jalon est obsolète. Il n'est ni modifié ni basculé ici. Le remplacer par le
-  jalon Updates est une transition gouvernée, à décider (voir la condition
-  d'activation de [UPDATES_CYCLE](docs/UPDATES_CYCLE.md)).
+- **Réconciliation du 2026-12-09.** Le jalon `opencode-unrestricted` (livré en
+  v0.2.9, MVP jamais créé dans la base) est archivé tel quel ci-dessous, sans
+  WorkItem de régularisation. Le `Current milestone` est `updates-engine` en
+  `Status: DRAFT` : `aido validate` l'accepte, `aido run` le refuse. L'activation
+  est le passage à `APPROVED` après validation de l'opérateur et autorisation de
+  consommation des workers (voir [UPDATES_CYCLE](docs/UPDATES_CYCLE.md)). Aucun
+  état historique n'est modifié : `bootstrap` ne fait qu'ajouter un MVP.
 
 ## Current milestone
+
+Status: DRAFT
+
+### ID
+
+updates-engine
+
+### Objective
+
+Let the engine verify and report available updates for AIDO Code, the engine, the Ollama runtime and installed Ollama models, with provenance, through one public `check_updates()`. Specification, data contract and decisions: docs/UPDATES_CYCLE.md. The engine produces the facts and AIDO Code only presents them. No automatic update, no LLM inference, no download, no paid call, cloud deferred. DRAFT until the operator approves the transition and the consumption of the workers; flipping this line to APPROVED is the activation.
+
+### Acceptance criteria
+
+- `OrchestratorEngine.check_updates()` returns a typed report with UPDATE_AVAILABLE, UP_TO_DATE, UNKNOWN or INCOMPATIBLE per subject, with source and observation time, and never raises for a network error.
+- A changed Ollama digest is reported as a detected change, never as a confirmed newer version. Cache of 24 hours, explicit opt-out, short timeouts. Nothing is downloaded or installed.
+- Existing independent DEV B, SHA-bound QA, governed Git, permissions and routing are unchanged. Historical state and delivery evidence are never rewritten.
+
+### WorkItems
+
+#### WI-UPD-01 — Types and version comparison
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Define UpdateStatus, ChangeEvidence, UpdateItem and UpdateReport as frozen dataclasses with validation: required fields, timezone-aware observed_at, and no UPDATE_AVAILABLE when the latest version is unknown.
+- Pure deterministic version comparison (equal, lower, higher, pre-release, unparseable gives UNKNOWN) and pure state decision including INCOMPATIBLE from a supplied specifier. No I/O.
+- Offline tests for the four states, pre-releases, missing or invalid specifier, and never UPDATE_AVAILABLE without a confirmed version.
+
+#### WI-UPD-02 — GitHub Releases verification
+
+Dependencies: WI-UPD-01
+Capabilities: development
+
+Acceptance criteria:
+
+- Read releases/latest for AIDO Code and the engine with the existing bounded GET primitive, one attempt, short timeout, bounded response size. No token, no asset download.
+- Degrade to UNKNOWN with a reason for offline, timeout, HTTP 403/429/404, invalid JSON and unparseable tag. Fill source_url and observed_at.
+- Offline tests with a simulated transport for each case. No network in tests.
+
+#### WI-UPD-03 — Ollama runtime and models
+
+Dependencies: WI-UPD-01, WI-UPD-02
+Capabilities: development
+
+Acceptance criteria:
+
+- First a bounded spike, without inference and without pulling any model, documents in docs/UPDATES_CYCLE.md whether the Ollama registry manifest gives a digest comparable to /api/tags. Without a reliable conclusion, limit the WorkItem to the runtime and keep models UNKNOWN.
+- Runtime: installed version from /api/version of the configured endpoint, latest from the official Ollama releases. Models: reuse ProviderState.installed_digests, no second inventory. A different digest gives UNKNOWN with DIGEST_DIFFERS, an equal digest gives UP_TO_DATE, never UPDATE_AVAILABLE from a digest alone.
+- No model pull, load or inference. Unreachable endpoint or absent model gives UNKNOWN. Offline tests for equal and different digest, registry unavailable, absent model and offline endpoint.
+
+#### WI-UPD-04 — Public check_updates(), cache and opt-out
+
+Dependencies: WI-UPD-02, WI-UPD-03
+Capabilities: development
+
+Acceptance criteria:
+
+- Expose OrchestratorEngine.check_updates() returning an UpdateReport, never raising for network errors, and document it in the engine contract.
+- Cache of 24 hours as an atomically written file in the engine state directory, no SQLite and no project write. An absent, stale, corrupt or unknown-schema cache is ignored without error.
+- Opt-out through global configuration and an environment variable: no connection and enabled is False. Bounded global timeout, a slow subject never blocks the others.
+- Offline tests for valid, stale and corrupt cache, opt-out, global timeout, each subject failing, and reuse by a future doctor command. Publish an engine release containing the API before the frontend work item starts.
+
+### QA
+
+#### QA-UPD-ENGINE — Full offline engine suite
+
+Kind: unit_test
+Required: true
+Timeout: 600
+Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+### Out of scope
+
+- Cloud model and version checks, NVIDIA included.
+- Any automatic update, installation or download.
+- The AIDO Code notification and commands (WI-UPD-05, in the AIDO Code repository).
+
+## Archived milestone OpenCode unrestricted
+
+Delivered in engine v0.2.9 (PR #96) outside this project's governed flow: the persisted state never created this MVP, and no WorkItem was created afterwards to regularize it. Kept as the historical contract.
 
 Status: APPROVED
 
