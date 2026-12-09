@@ -1188,6 +1188,54 @@ class GitGovernanceService:
                     pass
         return ()
 
+    def _archive_existing_tasks(
+        self, workspace: Path, work_item_id: str
+    ) -> None:
+        """Archive the existing tasks.jsonl file for a fresh WorkItem preparation.
+
+        Moves ``.ralph/agent/tasks.jsonl`` to
+        ``.ralph/agent/archive/<work_item_id>-<UTC timestamp>.jsonl``.
+        Never deletes the file. If the move fails, raises an error with a
+        clear message. Resumes and recoveries of the same WorkItem keep
+        their task list (this is only called for fresh preparations).
+        """
+        tasks_file = workspace / ".ralph" / "agent" / "tasks.jsonl"
+        if not tasks_file.exists():
+            return  # No existing tasks to archive
+
+        archive_dir = workspace / ".ralph" / "agent" / "archive"
+        try:
+            archive_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise GitGovernanceError(
+                f"failed to create tasks archive directory {archive_dir}: {exc}"
+            ) from exc
+
+        # Use UTC timestamp with seconds precision for the archive filename
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive_file = archive_dir / f"{work_item_id}-{timestamp}.jsonl"
+
+        # Never overwrite (and thus delete) an already-archived file: if the
+        # derived name exists, disambiguate with a monotonically increasing
+        # suffix so every archive is preserved.
+        if archive_file.exists():
+            counter = 1
+            while True:
+                candidate = archive_dir / f"{work_item_id}-{timestamp}-{counter}.jsonl"
+                if not candidate.exists():
+                    archive_file = candidate
+                    break
+                counter += 1
+
+        try:
+            # Use replace for an atomic move within the same filesystem.
+            # archive_file does not exist here, so nothing is ever deleted.
+            tasks_file.replace(archive_file)
+        except OSError as exc:
+            raise GitGovernanceError(
+                f"failed to archive existing tasks file {tasks_file} to {archive_file}: {exc}"
+            ) from exc
+
     def prepare_work_item(
         self, *, project_id: str, mvp_id: str, work_item_id: str, repository_path: str | Path,
     ) -> GitWorkItemRecord:
@@ -1199,6 +1247,13 @@ class GitGovernanceService:
         Only a genuinely new WorkItem goes through the full
         verify-repo/verify-base/verify-clean/capture-base-SHA/create-branch
         sequence.
+
+        At fresh preparation only, archives any existing
+        ``.ralph/agent/tasks.jsonl`` to
+        ``.ralph/agent/archive/<work_item_id>-<UTC timestamp>.jsonl`` so that
+        the new WorkItem starts with a clean task list. The archive is never
+        deleted. Resumes and recoveries of the same WorkItem keep their task
+        list (they go through ``reconcile``, not this path).
         """
         existing = self._store.try_get(work_item_id)
         if existing is not None:
@@ -1218,6 +1273,11 @@ class GitGovernanceService:
         status = ws.working_tree_status()
         if self._policy.require_clean_worktree and status.tracked_dirty:
             raise DirtyWorkingTreeError(status.tracked_dirty)
+
+        # Archive existing tasks.jsonl for fresh WorkItem preparation only,
+        # after every precondition has been validated: a refused start must
+        # never move the tasks file out from under the worker.
+        self._archive_existing_tasks(ws.repository_path, work_item_id)
 
         # Capture untracked snapshot for pre-existing file detection (fresh preparation only)
         # Use working_tree_status().untracked which respects git's ignore rules and

@@ -144,11 +144,21 @@ Part du coût imputable : le contexte initial est relu à chaque tour et représ
 Ralph seules en représentent environ 10 %, les mémoires seules environ 5 %
 (calcul sur la médiane de 7,2 k et 4,1 k tokens).
 
-Un fichier `tasks.jsonl` de 28 Ko persiste dans `.ralph/tasks/` d'un WorkItem à
+Un fichier `tasks.jsonl` de 28 Ko persiste dans `.ralph/agent/` d'un WorkItem à
 l'autre. Le prompt n'en embarque pas la liste (il cite seulement la commande) :
 l'effet éventuel est indirect, par exploration du worker. Mesuré : le prompt
 cite un identifiant de WorkItem dans 11 sessions sur 42 ; je n'ai pas vérifié
 s'il s'agit d'un autre WorkItem que celui exécuté (non établi).
+
+**Correction appliquée :** À la préparation fraîche d'un WorkItem
+uniquement (`GitGovernanceService.prepare_work_item` quand aucun enregistrement
+n'existe), le fichier `.ralph/agent/tasks.jsonl` existant est déplacé vers
+`.ralph/agent/archive/<work_item_id>-<UTC timestamp>.jsonl`. L'archive n'est
+jamais supprimée. Les reprises et récupérations du même WorkItem (via
+`reconcile`) conservent leur liste de tâches, assurant la continuité entre
+itérations à contexte frais. Si le déplacement échoue, la préparation refuse de
+démarrer avec un message clair (`GitGovernanceError`). Les mémoires, le
+scratchpad, les skills et tous les timeouts restent inchangés.
 
 ### Ce que cet inventaire statique ne voit pas
 

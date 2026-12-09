@@ -352,6 +352,251 @@ class TestPreparation:
             service.prepare_work_item(project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=plain)
 
 
+# --- Task archiving at fresh WorkItem preparation ---------------------------
+
+
+class TestTaskArchiving:
+    """Tests for archiving ``.ralph/agent/tasks.jsonl`` at fresh WorkItem preparation.
+
+    A fresh preparation moves any existing tasks file to
+    ``.ralph/agent/archive/<work_item_id>-<UTC timestamp>.jsonl``.
+    Resumes/reconciliations of the same WorkItem do NOT archive again.
+    The archive is never deleted.
+    """
+
+    def test_fresh_preparation_archives_existing_tasks(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Create a pre-existing tasks.jsonl with content from another WorkItem
+        ralph_agent = repo / ".ralph" / "agent"
+        ralph_agent.mkdir(parents=True)
+        tasks_file = ralph_agent / "tasks.jsonl"
+        tasks_file.write_text(
+            '{"id": "task-old-1", "title": "Old task", "status": "open"}\n'
+            '{"id": "task-old-2", "title": "Another old task", "status": "closed"}\n'
+        )
+
+        # Fresh preparation for wi-1
+        service.prepare_work_item(
+            project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo
+        )
+
+        # Original tasks.jsonl should be gone (moved to archive)
+        assert not tasks_file.exists(), "Original tasks.jsonl should have been archived"
+
+        # Archive directory should exist with one archived file
+        archive_dir = ralph_agent / "archive"
+        assert archive_dir.exists(), "Archive directory should be created"
+        archived_files = list(archive_dir.glob("wi-1-*.jsonl"))
+        assert len(archived_files) == 1, f"Expected exactly one archive file, found {archived_files}"
+
+        # Archived content should match original
+        archived_content = archived_files[0].read_text()
+        assert "task-old-1" in archived_content
+        assert "task-old-2" in archived_content
+        assert archived_files[0].name.startswith("wi-1-")
+        assert archived_files[0].name.endswith(".jsonl")
+
+    def test_resume_same_work_item_does_not_archive_again(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Create a pre-existing tasks.jsonl
+        ralph_agent = repo / ".ralph" / "agent"
+        ralph_agent.mkdir(parents=True)
+        tasks_file = ralph_agent / "tasks.jsonl"
+        tasks_file.write_text(
+            '{"id": "task-old-1", "title": "Old task", "status": "open"}\n'
+        )
+
+        # Fresh preparation for wi-1
+        service.prepare_work_item(
+            project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo
+        )
+
+        # First archive created
+        archive_dir = ralph_agent / "archive"
+        first_archived = list(archive_dir.glob("wi-1-*.jsonl"))
+        assert len(first_archived) == 1
+
+        # Resume the SAME WorkItem (simulate cold restart with new service)
+        store_b = GitWorkItemStore(tmp_path / "git_governance.sqlite3", clock=lambda: UTC_NOW)
+        service_b = GitGovernanceService(store_b, clock=lambda: UTC_NOW)
+        service_b.prepare_work_item(
+            project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo
+        )
+
+        # No new archive file should be created
+        second_archived = list(archive_dir.glob("wi-1-*.jsonl"))
+        assert len(second_archived) == 1, "Resume should not create a second archive"
+
+    def test_different_work_item_archives_separately(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Create pre-existing tasks.jsonl
+        ralph_agent = repo / ".ralph" / "agent"
+        ralph_agent.mkdir(parents=True)
+        tasks_file = ralph_agent / "tasks.jsonl"
+        tasks_file.write_text(
+            '{"id": "task-old-1", "title": "Old task", "status": "open"}\n'
+        )
+
+        # Fresh preparation for wi-1
+        service.prepare_work_item(
+            project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo
+        )
+
+        # First archive created
+        archive_dir = ralph_agent / "archive"
+        first_archived = list(archive_dir.glob("wi-1-*.jsonl"))
+        assert len(first_archived) == 1
+
+        # Now prepare a DIFFERENT WorkItem (wi-2) - this should also archive
+        # But wait - the tasks.jsonl was already moved, so there's nothing to archive
+        # Let's create a new tasks.jsonl first (simulating tasks from wi-1's run)
+        tasks_file.write_text(
+            '{"id": "task-wi1-1", "title": "WI-1 task", "status": "open"}\n'
+        )
+
+        service.prepare_work_item(
+            project_id="p", mvp_id="m", work_item_id="wi-2", repository_path=repo
+        )
+
+        # Both archives should exist
+        all_archived = list(archive_dir.glob("*.jsonl"))
+        assert len(all_archived) == 2, f"Expected two archive files (one per WorkItem), found {all_archived}"
+        assert any(f.name.startswith("wi-1-") for f in all_archived)
+        assert any(f.name.startswith("wi-2-") for f in all_archived)
+
+    def test_no_existing_tasks_file_is_not_an_error(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # No .ralph/agent/tasks.jsonl exists
+        ralph_agent = repo / ".ralph" / "agent"
+        # Don't create the tasks file
+
+        # Should succeed without error
+        service.prepare_work_item(
+            project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo
+        )
+
+        # No archive directory should be created (or it's empty)
+        archive_dir = ralph_agent / "archive"
+        # Archive dir might not exist, or if it does, it should be empty
+        if archive_dir.exists():
+            assert len(list(archive_dir.glob("*.jsonl"))) == 0
+
+    def test_archive_failure_refuses_to_start(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Create a pre-existing tasks.jsonl
+        ralph_agent = repo / ".ralph" / "agent"
+        ralph_agent.mkdir(parents=True)
+        tasks_file = ralph_agent / "tasks.jsonl"
+        tasks_file.write_text('{"id": "task-old-1", "title": "Old task"}\n')
+
+        # Make the archive directory unwritable to simulate failure
+        archive_dir = ralph_agent / "archive"
+        archive_dir.mkdir(parents=True)
+        archive_dir.chmod(0o444)  # read-only
+
+        try:
+            with pytest.raises(GitGovernanceError) as exc_info:
+                service.prepare_work_item(
+                    project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo
+                )
+            assert "failed to archive existing tasks file" in str(exc_info.value)
+        finally:
+            # Restore permissions for cleanup
+            archive_dir.chmod(0o755)
+
+    def test_dirty_worktree_refuses_before_archiving_tasks(self, tmp_path: Path) -> None:
+        """A refused fresh preparation (dirty worktree) must not move the tasks file.
+
+        Archiving happens only after every precondition has been validated, so
+        a refusal leaves tasks.jsonl in place and creates no archive.
+        """
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        # Pre-existing tasks.jsonl from another loop.
+        ralph_agent = repo / ".ralph" / "agent"
+        ralph_agent.mkdir(parents=True)
+        tasks_file = ralph_agent / "tasks.jsonl"
+        tasks_file.write_text('{"id": "task-old-1", "title": "Old task"}\n')
+
+        # Dirty a tracked file: preparation must refuse closed.
+        (repo / "README.md").write_text("dirty\n")
+
+        with pytest.raises(DirtyWorkingTreeError):
+            service.prepare_work_item(
+                project_id="p", mvp_id="m", work_item_id="wi-1", repository_path=repo,
+            )
+
+        # tasks.jsonl was NOT archived; it is still where the worker reads it.
+        assert tasks_file.exists()
+        assert tasks_file.read_text() == '{"id": "task-old-1", "title": "Old task"}\n'
+
+        # No archive was created for a refused start.
+        archive_dir = ralph_agent / "archive"
+        if archive_dir.exists():
+            assert len(list(archive_dir.glob("*.jsonl"))) == 0
+
+    def test_archive_never_overwrites_existing_archive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``replace`` must never delete an already-archived tasks file.
+
+        When the derived archive name already exists, the file is disambiguated
+        with a ``-<counter>`` suffix so every archive is preserved.
+        """
+        store = _store(tmp_path)
+        service = GitGovernanceService(store, clock=lambda: UTC_NOW)
+        repo = _init_repo(tmp_path)
+
+        ralph_agent = repo / ".ralph" / "agent"
+        ralph_agent.mkdir(parents=True)
+        tasks_file = ralph_agent / "tasks.jsonl"
+        tasks_file.write_text('{"id": "task-old-1", "title": "Old task"}\n')
+
+        archive_dir = ralph_agent / "archive"
+        archive_dir.mkdir(parents=True)
+
+        fixed = datetime(2026, 12, 9, 18, 0, tzinfo=timezone.utc)
+
+        class FixedDateTime:
+            @classmethod
+            def now(cls, tz):
+                return fixed
+
+        monkeypatch.setattr("orchestrator.git_governance.datetime", FixedDateTime)
+
+        # Pre-create an archive at the derived name (a prior archive for wi-1).
+        existing = archive_dir / "wi-1-20261209T180000Z.jsonl"
+        existing.write_text('{"id": "task-prior", "title": "Prior archive"}\n')
+
+        service._archive_existing_tasks(repo, "wi-1")
+
+        # The prior archive is preserved (never deleted).
+        assert existing.read_text() == '{"id": "task-prior", "title": "Prior archive"}\n'
+
+        # The current tasks file was moved to a disambiguated archive name.
+        assert not tasks_file.exists()
+        disambiguated = archive_dir / "wi-1-20261209T180000Z-1.jsonl"
+        assert disambiguated.exists()
+        assert "task-old-1" in disambiguated.read_text()
+
+
 # --- runtime/product git history boundary -----------------------------------
 
 
