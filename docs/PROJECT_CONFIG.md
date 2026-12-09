@@ -425,11 +425,15 @@ With an explicit UNRESTRICTED execution permission mode the bridge adds the
 native `--auto` flag (OpenCode 1.19.6: auto-approves permissions that are not
 explicitly denied, so native deny rules still apply). STANDARD is refused
 before launch, and an unconfigured (legacy) mode never adds the flag.
-Only assistant text events leave the bridge; diagnostics and tool output are
-suppressed, and the configured API key is redacted before text is forwarded.
-No live inference is part of installation or provider probing. This engine
-repository has no frontend registry or views, so no UI change is required;
-the operator enables the worker through the existing YAML registry.
+Assistant `text` events are forwarded with API key redaction. Non-text events
+(tool use, step start/finish) emit a short neutral progress line on stdout
+containing only the event type and tool name, so Ralph's inactivity watchdog
+observes activity while OpenCode runs tools. Tool input, output, file content,
+command lines, paths, and environment values are never printed. Diagnostics
+and other event types are ignored. No live inference is part of installation
+or provider probing. This engine repository has no frontend registry or views,
+so no UI change is required; the operator enables the worker through the
+existing YAML registry.
 
 The generic mode is translated into real CLI arguments exclusively at the
 execution/backend boundary (`orchestrator.ralph_execution_engine`) —

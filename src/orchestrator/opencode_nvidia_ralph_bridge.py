@@ -1,8 +1,12 @@
 """Translate Ralph's custom prompt-file invocation into OpenCode JSON mode.
 
-Only assistant text events are forwarded. OpenCode diagnostics, tool output,
-and malformed records stay private; Ralph remains the sole business-event
-and execution-verdict authority.
+Assistant text events are forwarded with API key redaction. Non-text events
+(tool use, step start/finish) emit a short neutral progress line on stdout
+containing only the event type and tool name, so Ralph's inactivity watchdog
+observes activity while OpenCode runs tools. Tool input, output, file content,
+command lines, paths, and environment values are never printed. Malformed
+records are ignored. Ralph remains the sole business-event and execution-verdict
+authority.
 """
 
 from __future__ import annotations
@@ -24,22 +28,88 @@ def build_opencode_command(*, model: str, prompt: str, unrestricted: bool = Fals
     return ["opencode", "run", "--format", "json", *auto, "--model", model, prompt]
 
 
-def _assistant_text(stdout: bytes) -> list[str]:
+def _extract_tool_name(event: dict) -> str | None:
+    """Extract tool name from a tool event, trying multiple known formats."""
+    # Format 1: {"type": "tool", "tool": "read", ...}
+    tool = event.get("tool")
+    if isinstance(tool, str) and tool.strip():
+        return tool.strip()
+
+    # Format 2: {"type": "tool", "part": {"tool": "read", ...}} or {"name": "read"}
+    part = event.get("part")
+    if isinstance(part, dict):
+        for key in ("tool", "name", "tool_name"):
+            val = part.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+
+    # Format 3: {"type": "tool_use", "name": "read", ...} (Anthropic-style)
+    if event.get("type") == "tool_use":
+        name = event.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+
+    return None
+
+
+def _extract_step_name(event: dict) -> str | None:
+    """Extract step phase from a step event."""
+    # Format: {"type": "step", "phase": "start"} or {"step": "start"}
+    phase = event.get("phase") or event.get("step")
+    if isinstance(phase, str) and phase.strip():
+        return phase.strip()
+    return None
+
+
+def _process_event_line(line: bytes, api_key: str) -> list[str]:
+    """Process a single JSON event line from OpenCode stdout.
+
+    Returns a list of output lines to print (empty if nothing to emit).
+    """
     try:
-        lines = stdout.decode("utf-8").splitlines()
+        decoded = line.decode("utf-8")
     except UnicodeDecodeError:
         return []
-    output = []
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        part = event.get("part") if isinstance(event, dict) else None
-        text = part.get("text") if isinstance(part, dict) and event.get("type") == "text" else None
-        if isinstance(text, str) and text.strip():
-            output.append(text)
-    return output
+
+    try:
+        event = json.loads(decoded)
+    except ValueError:
+        return []
+
+    if not isinstance(event, dict):
+        return []
+
+    event_type = event.get("type")
+    if not isinstance(event_type, str):
+        return []
+
+    # Assistant text event: forward with API key redaction
+    if event_type == "text":
+        part = event.get("part")
+        if isinstance(part, dict):
+            text = part.get("text")
+            if isinstance(text, str) and text.strip():
+                redacted = re.sub(re.escape(api_key), "[REDACTED]", text)
+                return [redacted]
+        return []
+
+    # Tool event: emit progress line with event type and tool name
+    if event_type in ("tool", "tool_use"):
+        tool_name = _extract_tool_name(event)
+        if tool_name:
+            return [f"{event_type} {tool_name}"]
+        # Fallback: just event type if tool name not found
+        return [event_type]
+
+    # Step event: emit progress line with step phase
+    if event_type == "step":
+        step_name = _extract_step_name(event)
+        if step_name:
+            return [f"step {step_name}"]
+        return ["step"]
+
+    # Other event types: ignore silently (diagnostics, etc.)
+    return []
 
 
 def main(argv: list[str]) -> int:
@@ -68,10 +138,8 @@ def main(argv: list[str]) -> int:
         )
         assert process.stdout is not None
         for line in process.stdout:
-            for text in _assistant_text(line):
-                # Emit progress while OpenCode runs so Ralph's inactivity
-                # timeout and output observers keep their existing meaning.
-                print(re.sub(re.escape(key), "[REDACTED]", text), flush=True)
+            for output in _process_event_line(line, key):
+                print(output, flush=True)
         returncode = process.wait()
     except (OSError, ValueError):
         print("opencode: launch_failed", file=sys.stderr)
