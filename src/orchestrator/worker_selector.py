@@ -507,6 +507,16 @@ class UnknownWorkerError(WorkerSelectorError):
         self.worker_id = worker_id
 
 
+def describe_provider_diagnostics(diagnostics: Sequence[ProviderSelectionDiagnostic]) -> str:
+    """One short, honest line per candidate provider (``name: reason``), with the
+    provider's own reset time when it reported one; never an invented deadline."""
+    parts = []
+    for diagnostic in sorted(diagnostics, key=lambda d: d.provider):
+        reset = f" (reset {min(diagnostic.reset_at).isoformat()})" if diagnostic.reset_at and not diagnostic.available else ""
+        parts.append(f"{diagnostic.provider}: {diagnostic.reason}{reset}")
+    return ", ".join(parts)
+
+
 class NoEligibleWorkerError(WorkerSelectorError):
     """Raised when no registered worker survives capability/governance/availability filters.
 
@@ -530,6 +540,7 @@ class NoEligibleWorkerError(WorkerSelectorError):
                 f"; not independent of the author (same model identity): {', '.join(same_model_worker_ids)}"
                 if same_model_worker_ids else ""
             )
+            + (f"; providers: {describe_provider_diagnostics(diagnostics)}" if diagnostics else "")
         )
         self.same_model_worker_ids = same_model_worker_ids
         self.request = request
@@ -787,7 +798,7 @@ class WorkerSelector:
                 reason = "available" if available else (
                     result.availability.reason.value if result.availability.reason else "unknown"
                 )
-                reset_at = tuple(w.reset_at for w in result.quota_windows if w.reset_at is not None)
+                reset_at = _provider_reset_times(result.quota_windows, available=available)
                 diagnostics.append(
                     ProviderSelectionDiagnostic(
                         provider=provider,
@@ -828,6 +839,19 @@ class WorkerSelector:
             ]
         # Deterministic legacy preference inside the quota tolerance band.
         return sorted(candidates, key=lambda w: (-w.priority, w.worker_id))[0]
+
+
+def _provider_reset_times(windows: Sequence[QuotaWindow], *, available: bool) -> tuple[datetime, ...]:
+    """Reset times a caller may wait for. An unavailable provider with windows observed at
+    full utilization is usable again only once the *last* of them resets (an earlier reset of
+    another window frees nothing); with no such window, every reported reset is kept, and
+    the earliest stays the conservative moment to look again. Never invents a time."""
+    resets = [w for w in windows if w.reset_at is not None]
+    if not available:
+        full = [w.reset_at for w in resets if w.utilization is not None and w.utilization >= 1.0]
+        if full:
+            return (max(full),)
+    return tuple(w.reset_at for w in resets)
 
 
 def _known_quota_pressure(windows: Sequence[QuotaWindow]) -> float | None:

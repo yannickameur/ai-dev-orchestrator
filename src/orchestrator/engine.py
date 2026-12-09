@@ -50,7 +50,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from orchestrator.worker_selector import WorkerSelectionRequest, WorkerSelector
+from orchestrator.worker_selector import NoEligibleWorkerError, WorkerSelectionRequest, WorkerSelector
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
 from orchestrator.git_governance import GitGovernanceError, GitWorkItemStatus, GitWorkItemStore, LocalGitWorkspace
 from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE, REOPEN_NEXT_ACTION
@@ -98,6 +98,13 @@ class EngineConfigError(EngineError):
     """The ``aido.yaml`` or its referenced worker registry is invalid, or a
     configured provider could not be resolved/configured (e.g. a missing
     API key for an enabled worker whose provider factory requires one)."""
+
+
+class EngineNoEligibleWorkerError(EngineError):
+    """No enabled worker is eligible right now and no provider reported a reset time to
+    wait for (an exhausted quota with a known reset becomes a durable WAITING instead).
+    The message names each provider's state; persisted state is untouched, so the next
+    ``run()`` simply selects again once a provider is back."""
 
 
 def validate_worker_registry(
@@ -690,6 +697,8 @@ class OrchestratorEngine:
                 return self._drive(runtime, max_cycles=max_cycles, on_event=on_event, interrupt=interrupt)
             except GitGovernanceError as exc:
                 raise EngineError(delivery_blocked_message(exc)) from exc
+            except NoEligibleWorkerError as exc:
+                raise EngineNoEligibleWorkerError(str(exc)) from exc
         finally:
             runtime.close()
 

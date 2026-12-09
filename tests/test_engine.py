@@ -28,6 +28,7 @@ from orchestrator.engine import (
     EngineConfigError,
     EngineError,
     EngineEvent,
+    EngineNoEligibleWorkerError,
     ExecutionTimeSnapshot,
     OrchestratorEngine,
     ProjectSnapshot,
@@ -1880,3 +1881,102 @@ class TestRetryHumanReviewQAProduction:
         assert retried.status == "completed"
         with pytest.raises(EngineError, match="already used"):
             engine.retry_human_review_qa("wi-1", candidate_sha=candidate, reason="again", confirm=True)
+
+
+class _LiveStateAdapter(ProviderAdapter):
+    """A provider whose state the test flips between runs (quota out, then renewed)."""
+
+    def __init__(self) -> None:
+        self.available = True
+        self.reason: UnavailabilityReason | None = None
+        self.reset_in: timedelta | None = None
+
+    async def probe(self) -> ProviderState:
+        from orchestrator.providers.contracts import QuotaWindow
+
+        now = datetime.now(timezone.utc)
+        windows = () if self.reset_in is None else (
+            QuotaWindow(window_type="five_hour", source="test", observed_at=now, utilization=1.0,
+                        reset_at=now + self.reset_in),
+        )
+        return ProviderState(
+            provider="anthropic", observed_at=now, quota_windows=windows,
+            availability=ProviderAvailability(
+                available=self.available, observed_at=now,
+                reason=None if self.available else (self.reason or UnavailabilityReason.UNKNOWN),
+            ),
+        )
+
+
+def _two_step_runner() -> _ScriptedRalphRunner:
+    return _ScriptedRalphRunner([
+        {"topic": "work.completed", "mutate": _commit_action("feature.py", "x = 1\n", "DEV A")},
+        {"topic": "work.completed"},
+    ])
+
+
+class TestDynamicAvailability:
+    """Eligibility follows the provider's live state; no registry edit is ever needed."""
+
+    def test_no_eligible_worker_is_a_typed_error_naming_the_provider_and_leaves_the_item_resumable(
+        self, tmp_path: Path,
+    ) -> None:
+        config_path = _write_config(tmp_path)
+        adapter = _LiveStateAdapter()
+        adapter.available, adapter.reason = False, UnavailabilityReason.PROVIDER_ERROR
+        idle = _ScriptedRalphRunner([])
+        engine = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=idle,
+        )
+
+        with pytest.raises(EngineNoEligibleWorkerError, match="anthropic: provider_error"):
+            engine.run()
+
+        assert idle.calls == []  # nothing ran, nothing passed
+        assert [wi.status for wi in engine.status().work_items] == ["ready"]  # still resumable as-is
+
+        adapter.available, adapter.reason = True, None  # provider is back; workers.yaml untouched
+        runner = _two_step_runner()
+        result = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=runner,
+        ).run()
+        assert result.work_items[0].status == "completed"
+        assert len(runner.calls) == 2  # DEV A then DEV B: no reviewer skipped
+
+    def test_quota_exhausted_with_a_reset_waits_then_resumes_once_it_is_renewed(self, tmp_path: Path) -> None:
+        import time
+
+        config_path = _write_config(tmp_path)
+        adapter = _LiveStateAdapter()
+        adapter.available, adapter.reason = False, UnavailabilityReason.QUOTA_EXHAUSTED
+        adapter.reset_in = timedelta(seconds=1.5)
+        idle = _ScriptedRalphRunner([])
+        waiting = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=idle,
+        ).run()
+
+        assert [wi.status for wi in waiting.work_items] == ["waiting"]
+        assert "wait_eligible_at" in waiting.events[0].payload  # the provider's own reset, not an invented one
+        assert idle.calls == []
+
+        time.sleep(1.7)
+        adapter.available, adapter.reason, adapter.reset_in = True, None, None  # quota renewed
+        runner = _two_step_runner()
+        result = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=runner,
+        ).run()
+        assert result.work_items[0].status == "completed"
+        assert len(runner.calls) == 2
+
+    def test_probe_workers_reports_the_state_the_selector_decides_on(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path)
+        adapter = _LiveStateAdapter()
+        adapter.available, adapter.reason = False, UnavailabilityReason.QUOTA_EXHAUSTED
+        engine = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=_ScriptedRalphRunner([]),
+        )
+        (snapshot,) = engine.probe_workers()
+        assert (snapshot.provider, snapshot.available, snapshot.reason) == ("anthropic", False, "quota_exhausted")
+        assert snapshot.reset_at == ()  # unknown stays unknown in status as in the engine's decision
+        with pytest.raises(EngineNoEligibleWorkerError, match="anthropic: quota_exhausted"):
+            engine.run()
