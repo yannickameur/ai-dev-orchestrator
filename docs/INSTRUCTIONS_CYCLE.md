@@ -199,6 +199,32 @@ backend. Avec les mesures réelles :
 - WI-INSTR-04 et WI-INSTR-05 restent différés. Aucun compresseur, SkillManager
   ni gestionnaire de contexte n'est justifié par ces mesures.
 
+## Prompt composé par Ralph 2.12.0 (mesuré hors ligne)
+
+Mesures faites avec Ralph 2.12.0 et un backend qui capture le prompt sans appeler de modèle
+(`src/orchestrator/capture_prompt_bridge.py`, `tests/test_prompt_composition.py`, ignoré
+automatiquement si le binaire n'est pas en 2.12.x). Pour un prompt AIDO de 5 177 caractères, la
+configuration de référence compose 52 647 caractères :
+
+| Section | Caractères |
+|---|---|
+| Mémoires (34 entrées) | 16 500 |
+| Prompt AIDO, présent trois fois (objectif, événement, rappel final) | 15 500 |
+| Skill commun `ralph-tools` | 5 500 |
+| Skill `ralph-tools-memories` (en grande partie une répétition du skill commun) | 4 900 |
+| Orientation et gestion d'état | 4 400 |
+| Skill `ralph-tools-tasks` | 2 600 |
+| Reste | environ 3 200 |
+
+Leviers de configuration vérifiés : `memories.enabled`, `tasks.enabled`, `skills.enabled`,
+`skills.overrides.<nom>.enabled: false` (retire un seul skill ; `auto_inject: false` est sans effet)
+et `memories.budget`, exprimé en tokens, qui garde les entrées dans l'ordre de Ralph et non les plus
+récentes d'abord. Aucune clé ne retire les copies supplémentaires du prompt AIDO.
+
+Aucun tokenizer hors ligne n'existe pour les modèles NVIDIA. Le ratio d'environ 3,58 caractères par
+token vient de deux premiers tours mesurés (18 205 tokens pour 52 647 caractères, 11 810 pour
+29 723) : tout chiffre en tokens déduit de ce ratio est une estimation.
+
 ## Dépendances
 
 WI-DOCS-01 à 04 et WI-MEAS-01 sont indépendants. Un WorkItem du moteur ne
