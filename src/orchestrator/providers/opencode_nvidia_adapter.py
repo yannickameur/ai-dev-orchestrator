@@ -23,12 +23,14 @@ class OpenCodeNvidiaAdapter(ProviderAdapter):
 
     async def probe(self) -> ProviderState:
         now = self._clock()
-        available = shutil.which(self.cli) is not None and bool(os.environ.get("NVIDIA_API_KEY"))
+        if shutil.which(self.cli) is None:
+            reason = UnavailabilityReason.PROVIDER_ERROR
+        elif not os.environ.get("NVIDIA_API_KEY"):
+            reason = UnavailabilityReason.AUTH_ERROR
+        else:
+            reason = None
         return ProviderState(
             provider="nvidia",
-            availability=ProviderAvailability(
-                available=available, observed_at=now,
-                reason=None if available else UnavailabilityReason.UNKNOWN,
-            ),
+            availability=ProviderAvailability(available=reason is None, observed_at=now, reason=reason),
             observed_at=now,
         )

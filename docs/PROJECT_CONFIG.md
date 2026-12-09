@@ -313,14 +313,39 @@ raised to `unrestricted`. `aido validate` and `aido run` apply the same rule
 has a verified translation for `unrestricted`, so an OpenCode worker must
 declare it.
 
+### Worker availability
+
+`enabled` is the operator's decision and is the only thing that switches a
+worker off. Everything else is observed again at every selection, so a quota
+that runs out never disables a worker and no registry edit is needed when it
+comes back:
+
+| State | Where it comes from | What the engine does |
+| --- | --- | --- |
+| Disabled | `enabled: false` | never probed, never selected |
+| Available | the provider's probe | eligible; ranked by quota pressure, then priority |
+| Quota unknown | available, no usable window | eligible, treated as neutral, never as unlimited |
+| Quota exhausted | the provider reports it | not eligible; with a provider-reported reset the WorkItem becomes `WAITING` until then |
+| Provider unavailable | probe error, missing CLI/credentials (`provider_error`, `auth_error`) | not eligible; no deadline is invented |
+| Technical failure of a worker | a failed execution | recovery prefers another worker for that WorkItem; the worker stays enabled |
+
+When an exhausted provider reports several windows, the wait ends at the reset
+of the window that is exhausted (the last one if several are), not at the
+earliest reset of any window. With no reset reported there is no wait: `aido
+run` stops with an error naming each provider's state, the WorkItem stays
+`READY` (or `BLOCKED` with the same cause for DEV B) and the next run selects
+again. A due wait is re-checked against the live probe before it resumes.
+
 ### Independent review
 
 A reviewer (DEV B) must not run the author's model: two workers on the same
 effective model (case, provider prefix, `#variant` and `:latest` ignored) are
 not an independent review, whatever their `worker_id` or provider. Such
 reviewers are excluded; without any other eligible model the WorkItem waits
-or is blocked with the cause and stays resumable. No paid provider or free
-tier is used as an implicit fallback.
+or is blocked with the cause and stays resumable. Any other *enabled* worker
+that is eligible may review, including a paid provider's: the selector has no
+budget rule. To keep a paid provider out of a project, leave its workers out of
+that project's worker registry (`workers.registry`) or disable them.
 
 The author's model is the one recorded for its executions (plus its current
 profiles), so editing the worker registry between DEV A and DEV B cannot make
