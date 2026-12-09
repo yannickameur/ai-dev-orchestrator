@@ -90,7 +90,7 @@ class QualityTier(IntEnum):
     """A provider-agnostic minimum capability level (Slice 15).
 
     Expresses "how demanding is this task", never a provider or a model —
-    see ``docs/ADAPTIVE_EXECUTION.md`` section 6. Ordered (``IntEnum``) so
+    see ``docs/ADAPTIVE_EXECUTION.md``. Ordered (``IntEnum``) so
     "tier >= minimum" comparisons used by later slices (16/17) are trivial
     and require no separate ranking table.
     """
