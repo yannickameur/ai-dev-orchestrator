@@ -463,6 +463,31 @@ Acceptance criteria:
 - Fix only what this measurement proves, each with a test: bound Ralph's memory injection with its existing configuration keys; never inject AGENTS.md twice for a backend that discovers it. Other changes are listed, not made.
 - Write the decision memo in docs/INSTRUCTIONS_CYCLE.md: figures, ranking of the cost sources, and whether the deferred work below is justified.
 
+#### WI-RALPH-01 — Offline qualification of the prompt Ralph composes
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Measured with Ralph 2.12.0 and a capturing custom backend (no model call): for a 5,177 character AIDO prompt, the reference configuration composes a 52,647 character prompt. Sections: memory entries 16.5k characters, shared `ralph-tools` skill 5.5k, tasks skill 2.6k, memories skill 4.9k (about three quarters of its lines repeat the shared skill, which is why `Memory Commands` appears twice), orientation and state management 4.4k, and the AIDO prompt itself present three times (objective, pending event, closing reminder). Disabling `memories`, `tasks` or `skills` removes sections; `skills.overrides.<name>.enabled: false` removes one skill (`auto_inject` has no effect); `memories.budget` is in tokens and keeps entries in Ralph's own order, not the newest first.
+- Add tests and fixtures that compose the prompt for a fixture workspace (synthetic memories and tasks, nothing taken from this repository) under named configurations: reference, memory budget, one skill disabled, memories off, tasks off, skills off. Report characters per section, the number of exact copies of the AIDO prompt and the number of memory entries kept. Skip with an explicit reason when the `ralph` binary is missing or is not 2.12.x. No test calls a model.
+- For every configuration assert that the AIDO prompt is present verbatim, including its acceptance criteria and its completion and failure instructions, and that the completion topic is present. No configuration may alter the AIDO part.
+- Document that no offline tokenizer exists for the NVIDIA models. The ratio of about 3.58 characters per token comes from two measured first-turn token counts (18,205 and 11,810) for prompts of 52,647 and 29,723 characters; every figure derived from it is an estimate.
+- Do not change engine behavior or defaults in this WorkItem.
+
+#### WI-RALPH-02 — Isolate Ralph's persisted tasks at the WorkItem boundary
+
+Dependencies: none
+Capabilities: development
+
+Acceptance criteria:
+
+- Measured: Ralph keeps tasks in `.ralph/agent/tasks.jsonl` of the workspace, which is excluded from Git and shared by every WorkItem. The composed prompt does not embed them, but the tasks skill tells the worker to run `ralph tools task list` at each iteration, and on this repository that listing shows 17 tasks that are not closed and belong to other WorkItems and loops. Workers ran task commands 118 times in 20 of 59 sessions.
+- Red test first: a workspace whose task file holds tasks of another loop, then a fresh WorkItem preparation: the task file the worker reads must not contain them.
+- At fresh WorkItem preparation only, move the task file to `.ralph/agent/archive/<work_item_id>-<UTC timestamp>.jsonl`. Never delete it. Resumes, recoveries and later iterations of the same WorkItem keep their list, which carries the continuity between fresh-context iterations. Reuse the existing distinction between a fresh and a resumed WorkItem and the existing `.ralph` exclusion. If the move fails, refuse to start with a clear message.
+- Memories, scratchpad, skills and every timeout stay unchanged. Document the behavior and the archive location.
+
 ### QA
 
 #### QA-MEAS-ENGINE — Full offline engine suite
