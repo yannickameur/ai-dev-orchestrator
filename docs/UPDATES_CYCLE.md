@@ -261,6 +261,11 @@ proprement (« Current milestone is DRAFT. Not executable. », aucun fichier cr�
 **L'activation est le passage de cette ligne à `Status: APPROVED`**, après
 validation par l'opérateur.
 
+À la date du 2026-12-09, le jalon `instructions-engine` (voir
+[INSTRUCTIONS_CYCLE](INSTRUCTIONS_CYCLE.md)) précède celui-ci : `updates-engine`
+reste intact sous `## Next milestone` et devient `Current milestone` quand
+`instructions-engine` est terminé.
+
 ## Conditions d'activation
 
 1. L'opérateur valide cette spécification et le passage à `APPROVED`, moteur
