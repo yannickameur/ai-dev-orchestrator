@@ -66,7 +66,48 @@ GRACE_PERIOD_SECONDS = 5.0
 
 
 class SubprocessInactivityError(asyncio.TimeoutError):
-    """No stdout or stderr bytes arrived within the configured interval."""
+    """Neither output bytes nor authentic worker activity arrived within the
+    configured silence window."""
+
+
+#: Authentic-activity probe: returns a monotonically non-decreasing event
+#: counter that only the supervised execution itself can advance, or raises.
+ActivityProbe = Callable[[], int]
+
+#: Upper bound for one probe call. A probe that does not answer in time is an
+#: interrupted probe: it renews nothing.
+_PROBE_CALL_TIMEOUT_SECONDS = 5.0
+
+
+class _ProbeState:
+    def __init__(self, probe: ActivityProbe) -> None:
+        self.probe = probe
+        self.last: int | None = None  # None until the baseline has been read
+
+
+async def _poll_probe(state: _ProbeState, interval: float) -> bool:
+    """One probe reading. ``True`` only if the counter strictly advanced.
+
+    Everything else renews nothing: the first reading (baseline), a probe that
+    raises, answers late, returns a non-integer, or goes backwards. A
+    cancellation is never swallowed (``CancelledError`` is not an
+    ``Exception``), so an interrupted probe cannot be mistaken for activity."""
+    try:
+        value = await asyncio.wait_for(
+            asyncio.to_thread(state.probe), timeout=min(_PROBE_CALL_TIMEOUT_SECONDS, max(interval, 0.01)),
+        )
+    except Exception:
+        logger.debug("activity probe failed; no renewal", exc_info=True)
+        return False
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return False
+    if state.last is None:
+        state.last = value
+        return False
+    if value > state.last:
+        state.last = value
+        return True
+    return False
 
 
 async def run_in_new_process_group(
@@ -75,6 +116,8 @@ async def run_in_new_process_group(
     on_heartbeat: HeartbeatObserver | None = None,
     heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     inactivity_timeout: float | None = None,
+    activity_probe: ActivityProbe | None = None,
+    probe_interval: float = 60.0,
 ) -> tuple[int, bytes, bytes]:
     """Runs ``argv`` in its own POSIX session/process group
     (``start_new_session=True``) so the whole group — not just the
@@ -104,9 +147,26 @@ async def run_in_new_process_group(
     it and outside this project's control — ``ralph``/a provider CLI are
     external binaries already treated as such elsewhere in this
     codebase.
+
+    Four notions are kept apart here, never merged:
+
+    - the display heartbeat (``on_heartbeat``): "still running", proves
+      nothing and never renews the silence window;
+    - proof of worker output: real stdout/stderr bytes, and — only when
+      ``activity_probe`` is given — a strict advance of that probe's counter;
+    - the silence window (``inactivity_timeout``): sliding, renewed only by
+      proof of worker output;
+    - the absolute limit (``timeout``): never extended by anything.
+
+    ``activity_probe`` is read at most once per ``probe_interval`` and only
+    while the process runs; it requires ``inactivity_timeout``.
     """
     if inactivity_timeout is not None and inactivity_timeout <= 0:
         raise ValueError("inactivity_timeout must be positive")
+    if activity_probe is not None and inactivity_timeout is None:
+        raise ValueError("activity_probe requires inactivity_timeout")
+    if probe_interval <= 0:
+        raise ValueError("probe_interval must be positive")
     process = await asyncio.create_subprocess_exec(
         *argv, cwd=str(cwd), env=dict(env) if env is not None else None,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -123,8 +183,22 @@ async def run_in_new_process_group(
                 process, on_output, on_heartbeat, heartbeat_interval, output_activity,
             ))
             deadline = started + timeout
+            probe_state = _ProbeState(activity_probe) if activity_probe is not None else None
+            next_probe = started
             while True:
                 now = time.monotonic()
+                if (
+                    probe_state is not None and now >= next_probe
+                    and now < min(deadline, output_activity[0] + inactivity_timeout)
+                    and process.returncode is None
+                ):
+                    next_probe = now + probe_interval
+                    active = await _poll_probe(probe_state, probe_interval)
+                    now = time.monotonic()
+                    if active and process.returncode is None and now < min(
+                        deadline, output_activity[0] + inactivity_timeout,
+                    ):
+                        output_activity[0] = now
                 if now >= deadline:
                     raise asyncio.TimeoutError
                 if now >= output_activity[0] + inactivity_timeout:
@@ -132,11 +206,11 @@ async def run_in_new_process_group(
                 if communication.done():
                     stdout, stderr = communication.result()
                     break
+                wake = min(deadline, output_activity[0] + inactivity_timeout)
+                if probe_state is not None:
+                    wake = min(wake, next_probe)
                 try:
-                    await asyncio.wait_for(
-                        asyncio.shield(communication),
-                        min(deadline - now, output_activity[0] + inactivity_timeout - now),
-                    )
+                    await asyncio.wait_for(asyncio.shield(communication), max(wake - now, 0.001))
                 except asyncio.TimeoutError:
                     continue
         else:

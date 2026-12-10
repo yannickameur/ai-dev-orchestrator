@@ -389,3 +389,155 @@ class TestHeartbeat:
                 on_heartbeat=beats.append, heartbeat_interval=0.2,
             ))
         assert beats
+
+
+# A worker that "does something" at a steady pace without printing anything:
+# one byte appended to a counter file per tick (a stand-in for the bridge marker).
+_TICKER = (
+    "import sys, time\n"
+    "path, period, total = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])\n"
+    "end = time.time() + total\n"
+    "while time.time() < end:\n"
+    "    open(path, 'ab').write(b'.')\n"
+    "    time.sleep(period)\n"
+)
+
+
+def _counter(tmp_path: Path):
+    path = tmp_path / "counter"
+    path.touch()
+    return path, (lambda: os.stat(path).st_size)
+
+
+def _ticker(path: Path, period: float, total: float) -> list[str]:
+    return [sys.executable, "-c", _TICKER, str(path), str(period), str(total)]
+
+
+class TestActivityProbe:
+    """Accelerated clock: the production 60 s / 900 s / 1800 s trio is scaled
+    to 0.1 s / 0.5 s / 1 s, with real subprocesses and real signals."""
+
+    def test_authentic_activity_slides_the_window_far_beyond_one_window(self, tmp_path: Path) -> None:
+        path, probe = _counter(tmp_path)
+        started = time.monotonic()
+        code, out, err = asyncio.run(run_in_new_process_group(
+            _ticker(path, 0.1, 1.6), tmp_path, 10,
+            inactivity_timeout=0.5, activity_probe=probe, probe_interval=0.1,
+        ))
+        assert (code, out, err) == (0, b"", b"")
+        assert time.monotonic() - started > 1.5  # three windows long, never killed
+
+    def test_silence_without_authentic_activity_is_still_killed(self, tmp_path: Path) -> None:
+        _, probe = _counter(tmp_path)
+        started = time.monotonic()
+        with pytest.raises(SubprocessInactivityError):
+            asyncio.run(run_in_new_process_group(
+                ["sh", "-c", _SPAWN_CHILD_SCRIPT], tmp_path, 10,
+                inactivity_timeout=0.5, activity_probe=probe, probe_interval=0.1,
+            ))
+        assert time.monotonic() - started < 3
+        time.sleep(0.2)
+        assert not _pid_alive(_read_child_pid(tmp_path))
+
+    def test_absolute_limit_is_distinct_and_never_extended_by_activity(self, tmp_path: Path) -> None:
+        path, probe = _counter(tmp_path)
+        started = time.monotonic()
+        with pytest.raises(asyncio.TimeoutError) as exc:
+            asyncio.run(run_in_new_process_group(
+                _ticker(path, 0.1, 30), tmp_path, 1.0,
+                inactivity_timeout=0.5, activity_probe=probe, probe_interval=0.1,
+            ))
+        assert not isinstance(exc.value, SubprocessInactivityError)
+        assert 0.9 < time.monotonic() - started < 4
+
+    def test_display_heartbeat_never_renews_the_window(self, tmp_path: Path) -> None:
+        _, probe = _counter(tmp_path)
+        beats: list[float] = []
+        with pytest.raises(SubprocessInactivityError):
+            asyncio.run(run_in_new_process_group(
+                ["sh", "-c", "sleep 5"], tmp_path, 10, on_heartbeat=beats.append, heartbeat_interval=0.1,
+                inactivity_timeout=0.5, activity_probe=probe, probe_interval=0.1,
+            ))
+        assert beats
+
+    def test_output_bytes_still_renew_the_window_alongside_the_probe(self, tmp_path: Path) -> None:
+        _, probe = _counter(tmp_path)
+        code, out, _ = asyncio.run(run_in_new_process_group(
+            ["sh", "-c", "for i in 1 2 3 4 5 6; do sleep 0.2; echo $i; done"], tmp_path, 10,
+            inactivity_timeout=0.5, activity_probe=probe, probe_interval=0.1,
+        ))
+        assert code == 0 and out.split() == [b"1", b"2", b"3", b"4", b"5", b"6"]
+
+    def test_a_failing_probe_renews_nothing(self, tmp_path: Path) -> None:
+        path, _ = _counter(tmp_path)
+
+        def broken() -> int:
+            raise OSError("marker unreadable")
+
+        with pytest.raises(SubprocessInactivityError):
+            asyncio.run(run_in_new_process_group(
+                _ticker(path, 0.1, 30), tmp_path, 10,
+                inactivity_timeout=0.5, activity_probe=broken, probe_interval=0.1,
+            ))
+
+    def test_a_probe_that_answers_too_late_renews_nothing(self, tmp_path: Path) -> None:
+        calls = []
+
+        def slow() -> int:
+            calls.append(1)
+            time.sleep(0.6)  # longer than the bounded probe call
+            return len(calls)
+
+        with pytest.raises(SubprocessInactivityError):
+            asyncio.run(run_in_new_process_group(
+                ["sh", "-c", "sleep 5"], tmp_path, 10,
+                inactivity_timeout=0.5, activity_probe=slow, probe_interval=0.1,
+            ))
+
+    @pytest.mark.parametrize("values", [[5, 5, 5], [5, 4, 3, 2], [5, "6", 7.5, None, True]])
+    def test_only_a_strict_advance_counts(self, tmp_path: Path, values: list) -> None:
+        iterator = iter(values)
+
+        def probe():
+            return next(iterator, values[-1])
+
+        with pytest.raises(SubprocessInactivityError):
+            asyncio.run(run_in_new_process_group(
+                ["sh", "-c", "sleep 5"], tmp_path, 10,
+                inactivity_timeout=0.6, activity_probe=probe, probe_interval=0.1,
+            ))
+
+    def test_probe_is_read_at_most_once_per_interval(self, tmp_path: Path) -> None:
+        reads = []
+
+        def probe() -> int:
+            reads.append(time.monotonic())
+            return 0
+
+        asyncio.run(run_in_new_process_group(
+            ["sh", "-c", "sleep 1"], tmp_path, 10,
+            inactivity_timeout=5, activity_probe=probe, probe_interval=0.25,
+        ))
+        assert 3 <= len(reads) <= 6
+        assert all(later - earlier >= 0.2 for earlier, later in zip(reads, reads[1:]))
+
+    def test_cancellation_is_never_swallowed_by_the_probe_loop(self, tmp_path: Path) -> None:
+        async def _drive() -> None:
+            task = asyncio.create_task(run_in_new_process_group(
+                ["sh", "-c", _SPAWN_CHILD_SCRIPT], tmp_path, 30,
+                inactivity_timeout=5, activity_probe=lambda: 0, probe_interval=0.1,
+            ))
+            for _ in range(100):
+                if (tmp_path / "child.pid").exists():
+                    break
+                await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_drive())
+        assert not _pid_alive(_read_child_pid(tmp_path))
+
+    def test_probe_requires_a_silence_window(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError):
+            asyncio.run(run_in_new_process_group(["true"], tmp_path, 5, activity_probe=lambda: 0))

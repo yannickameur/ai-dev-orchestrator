@@ -79,6 +79,7 @@ import inspect
 import json
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1203,10 +1204,63 @@ def _guard_heartbeat(observer: HeartbeatObserver | None) -> HeartbeatObserver | 
 
 _RALPH_INACTIVITY_TIMEOUT_SECONDS = 360.0  # BMAX quiet DEV A took 276.9s; margin 83.1s.
 
+# An OpenAI/Codex execution can prove activity even when Ralph is quiet.
+PROGRESS_PROBE_INTERVAL_SECONDS = 60.0
+
+_CODEX_BRIDGE = Path(__file__).resolve().parent / "codex_ralph_bridge.py"
+
+
+@dataclass(frozen=True, slots=True)
+class _CodexActivityBridge:
+    """Per-execution launcher + private event counter for the real ``codex``."""
+
+    shim_dir: Path
+    marker: Path
+
+    def path_value(self) -> str:
+        return os.pathsep.join((str(self.shim_dir), os.environ.get("PATH", os.defpath)))
+
+    def activity(self) -> int:
+        """Number of valid Codex events the bridge has seen (the marker's size)."""
+        return self.marker.stat().st_size
+
+
+def _prepare_codex_bridge(runtime_dir: Path, request: ExecutionRequest) -> _CodexActivityBridge | None:
+    """Arms the bridge for provider ``openai`` + backend ``codex`` only.
+
+    Never for Ollama (same backend, different provider, own supervisor and own
+    shorter limit), nor any other provider, nor a run shorter than the silence
+    window (explicitly short profiles keep their behavior), nor when no real
+    ``codex`` is found: Ralph then fails exactly as before."""
+    worker = request.worker
+    if worker.backend != "codex" or worker.provider != "openai":
+        return None
+    if request.timeout_seconds <= _RALPH_INACTIVITY_TIMEOUT_SECONDS:
+        return None
+    real = shutil.which("codex")  # resolved BEFORE the PATH is changed
+    if real is None:
+        return None
+    shim_dir = runtime_dir / "codex-bridge"
+    marker = runtime_dir / "codex-activity"
+    try:
+        shim_dir.mkdir(mode=0o700)
+        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        launcher = shim_dir / "codex"
+        launcher.write_text(
+            "#!/bin/sh\nexec "
+            + shlex.join([sys.executable, "-I", "-B", str(_CODEX_BRIDGE), real, str(marker), str(shim_dir)])
+            + ' "$@"\n'
+        )
+        launcher.chmod(0o700)
+    except OSError as exc:
+        raise RalphLaunchError(f"could not prepare the Codex activity bridge: {exc}") from exc
+    return _CodexActivityBridge(shim_dir=shim_dir, marker=marker)
+
 
 async def _default_subprocess_runner(
     args: Sequence[str], cwd: Path, timeout: float, *, env: Mapping[str, str] | None = None,
     on_output: OutputObserver | None = None, on_heartbeat: HeartbeatObserver | None = None,
+    activity_probe: Callable[[], int] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """``env`` is keyword-only with a ``None`` default so this remains a
     drop-in ``SubprocessRunner`` (3 positional args) for any caller
@@ -1231,19 +1285,25 @@ async def _default_subprocess_runner(
 
     ``PYTHONDONTWRITEBYTECODE=1`` (same as the governed QA runner): a
     worker running Python must not leave ``__pycache__/`` behind for
-    Ralph's auto-commit to version."""
+    Ralph's auto-commit to version.
+
+    ``activity_probe`` (only supplied for a bridge-armed OpenAI/Codex
+    execution) lets a strict advance of the private counter renew the existing
+    silence window. The absolute ``timeout`` is unchanged."""
+    window = _RALPH_INACTIVITY_TIMEOUT_SECONDS
+    armed = timeout > window
+    extra = (
+        {"activity_probe": activity_probe, "probe_interval": PROGRESS_PROBE_INTERVAL_SECONDS}
+        if armed and activity_probe is not None else {}
+    )
     try:
         return await run_in_new_process_group(
             args, cwd, timeout, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})},
             on_output=on_output, on_heartbeat=on_heartbeat,
-            inactivity_timeout=(
-                _RALPH_INACTIVITY_TIMEOUT_SECONDS if timeout > _RALPH_INACTIVITY_TIMEOUT_SECONDS else None
-            ),
+            inactivity_timeout=window if armed else None, **extra,
         )
     except SubprocessInactivityError as exc:
-        raise RalphInactivityError(
-            f"ralph produced no output for {_RALPH_INACTIVITY_TIMEOUT_SECONDS:g}s"
-        ) from exc
+        raise RalphInactivityError(f"ralph produced no output for {window:g}s") from exc
     except asyncio.TimeoutError:
         raise RalphTimeoutError(f"ralph run timed out after {timeout}s")
 
@@ -1347,6 +1407,7 @@ class RalphExecutionEngine:
         try:
             with identity_ctx:
                 try:
+                    bridge = _prepare_codex_bridge(runtime_dir, request) if is_real_runner else None
                     args = self._build_ralph_args(runtime_dir, request)
                     if is_real_runner:
                         # Only the real implementation actually spawns a
@@ -1354,6 +1415,8 @@ class RalphExecutionEngine:
                         # `subprocess_runner` stays a plain 3-arg runner
                         # unless an output observer is explicitly set.
                         env = _worker_git_identity_env(request.worker)
+                        if bridge is not None:
+                            env["PATH"] = bridge.path_value()
                         if request.worker.provider == "ollama":
                             admission = request.worker.local_admission
                             supervisor = self._local_supervisor
@@ -1380,6 +1443,7 @@ class RalphExecutionEngine:
                             exit_code, stdout, stderr = await _default_subprocess_runner(
                                 args, request.workspace, request.timeout_seconds, env=env,
                                 on_output=observer, on_heartbeat=heartbeat,
+                                **({"activity_probe": bridge.activity} if bridge is not None else {}),
                             )
                     elif (observer is not None and _accepts_on_output(self._run_subprocess)) or (
                         heartbeat is not None and _accepts_kwarg(self._run_subprocess, "on_heartbeat")
@@ -1529,7 +1593,7 @@ class RalphExecutionEngine:
 
     def _build_ralph_args(self, runtime_dir: Path, request: ExecutionRequest) -> list[str]:
         config_path, hats_path, prompt_path = _write_runtime_config(
-            runtime_dir, request, self._effective_permission_mode(request.worker)
+            runtime_dir, request, self._effective_permission_mode(request.worker),
         )
         args = [self._ralph_binary, "run", "-a", "-q", "-c", str(config_path)]
         if hats_path is not None:
