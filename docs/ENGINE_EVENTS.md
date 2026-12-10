@@ -13,7 +13,7 @@ Optional fields are `execution_id`, `phase`, `status`, `worker_id`,
 | `execution.output` | `stream` (`stdout` or `stderr`), `text` | Bounded public subprocess output. Activity only. |
 | `execution.output_truncated` | `reason`, `delivered_events`, `delivered_chars` | Live output display limit reached; subprocess draining continues. |
 | `execution.heartbeat` | `elapsed_seconds` | Subprocess is still running during output silence. Activity only. |
-| `execution.inactivity` | `reason: "no_subprocess_output"` | Ralph produced no stdout/stderr bytes for 360 seconds and its process session was terminated. |
+| `execution.inactivity` | `reason: "no_subprocess_output"` | No Ralph output or attributable Codex progress (when enabled) arrived for 360 seconds, and the process session was terminated. |
 
 `execution.inactivity` is followed by the phase's `*.interrupted` event.
 The run's `FailureDiagnostic.interruption_reason` is `"inactivity"` or
@@ -30,6 +30,33 @@ limit leaves 83.1 seconds beyond the observed 276.9 second quiet BMAX
 iteration and applies to Ralph executions with an absolute deadline above 360
 seconds; shorter executions keep their absolute deadline. Heartbeats do
 not reset inactivity, and output does not extend the absolute deadline.
+
+### OpenAI/Codex activity bridge
+
+Four notions stay separate: the display heartbeat ("still running", proves
+nothing), proof of worker output, the silence window and the absolute limit.
+
+Only an execution of a worker with provider `openai` and backend `codex`, whose
+absolute limit exceeds 360 seconds, runs `codex` through a per-execution
+bridge (`orchestrator/codex_ralph_bridge.py`). AIDO resolves the real `codex`
+first, then puts a private launcher named `codex` first on the PATH of that one
+Ralph process. The bridge changes nothing but `codex exec ...`: it adds
+`--json` once, keeps the other arguments, working directory, stdin, stderr,
+environment, session/process group and exit status (a signal death is
+reproduced; termination signals are forwarded), prints on stdout only the last
+agent message of a completed turn, as native `codex exec` does, and appends
+one byte to a private per-execution marker for every valid Codex event
+(`thread.started`, `turn.*` except failure, `item.started|updated|completed`).
+The bridge does not relay commands, tool output, reasoning or files from
+the JSON stdout stream. It keeps Codex stderr intact, reads no session
+history, and persists only the event counter.
+
+AIDO reads the marker at most every 60 seconds, only while Ralph runs. Each
+strict advance renews the existing 360 second silence window, as does
+Ralph output. A failing, late, cancelled or non-advancing probe renews
+nothing. The absolute request limit (900 seconds by default) and Ralph's
+`max_runtime_seconds` are unchanged. Ollama, other providers, shorter
+executions and hosts without `codex` keep their existing behavior.
 
 ## Ralph 2.12.0 CLI contract
 
