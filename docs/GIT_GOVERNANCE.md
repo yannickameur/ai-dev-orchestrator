@@ -165,16 +165,20 @@ engine.reconcile_delivery("wi-1", reason="merged by hand after review")
 It requires: no run holding the project lock and no execution or QA run
 recorded as running; a clean checkout; a divergence incident; a terminal
 final-QA `PASS` observed on the exact recorded candidate; a work branch still
-at that candidate; and the candidate an ancestor of `base_branch`. A failed
-requirement is refused without changing anything.
+at that candidate; the candidate an ancestor of `base_branch`; and no file
+changed by the candidate left in its original state (`merge -s ours` or a
+revert keep the ancestry but drop the work). A failed requirement is refused
+without changing anything.
 
 **When is a new QA run needed?** Whenever the base branch tip differs from the
 candidate by anything other than the engine's non-executable records
-(`.ralph/*.md|json|jsonl|txt`). `requalify=True` runs the configured final QA,
-with no worker, on the checked-out base tip and records that verdict next to
-the candidate's. If a protected test file or the QA commands changed,
-`accept_changed_checks=True` is also required: review those changes first,
-because the merged checks become the authority. A failing requalification
+(`.ralph/*.md|json|jsonl|txt`). `requalify_with_merged_checks=True` runs the
+configured final QA, with no worker, on the checked-out base tip and records
+that verdict next to the candidate's. Review the listed files first: the QA
+commands, protected list and test scripts **of the merged commit** are the
+authority, and a weakened check would pass. The new PASS proves only that
+those commands pass on that commit, not that every behaviour of the candidate
+survived the merge. A failing requalification keeps its QA run and results and
 leaves the WorkItem blocked.
 
 On success the engine records the reason, the incident, both commits and the

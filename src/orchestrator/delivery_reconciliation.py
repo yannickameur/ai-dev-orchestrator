@@ -41,8 +41,8 @@ _REGULAR_FILE_MODE = "100644"
 
 
 class DeliveryReconciliationError(Exception):
-    """A refusal. Nothing was changed, except a recorded failing QA run when
-    requalification itself did not pass."""
+    """A refusal. No WorkItem, Git or delivery state was changed; a
+    requalification that did not pass keeps its QA run and results."""
 
 
 class ProjectBusyError(DeliveryReconciliationError):
@@ -59,7 +59,6 @@ class DeliveryReconciliation:
     candidate_sha: str
     integrated_sha: str
     differing_files: tuple[str, ...] = ()
-    changed_checks: tuple[str, ...] = ()
     qa_sha: str | None = None
     incident: str | None = None
 
@@ -95,19 +94,22 @@ def _refuse(message: str) -> None:
     raise DeliveryReconciliationError(message)
 
 
-def _has_running_qa(db_path: Path, work_item_id: str, candidate: str | None) -> bool:
-    """A RUNNING run of this WorkItem on another commit than its candidate can
-    only be a requalification that was killed: the exclusive lock now held
-    proves it is dead."""
+def _has_running_qa(db_path: Path, git_store: GitWorkItemStore) -> bool:
+    """A RUNNING run on another commit than its WorkItem's candidate can only
+    be a requalification that was killed: the exclusive lock now held proves
+    it is dead."""
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     try:
-        row = conn.execute(
-            "SELECT 1 FROM qa_runs WHERE status = ? AND NOT (work_item_id = ? AND expected_head_sha != ?) LIMIT 1",
-            (QARunStatus.RUNNING.value, work_item_id, candidate or ""),
-        ).fetchone()
+        rows = conn.execute(
+            "SELECT work_item_id, expected_head_sha FROM qa_runs WHERE status = ?", (QARunStatus.RUNNING.value,),
+        ).fetchall()
     finally:
         conn.close()
-    return row is not None
+    for work_item_id, head_sha in rows:
+        record = git_store.try_get(work_item_id)
+        if record is None or record.current_head_sha == head_sha:
+            return True
+    return False
 
 
 def _is_tracking_only(ws: LocalGitWorkspace, path: str, refs: tuple[str, str]) -> bool:
@@ -118,7 +120,10 @@ def _is_tracking_only(ws: LocalGitWorkspace, path: str, refs: tuple[str, str]) -
 
 def _require_clean(ws: LocalGitWorkspace) -> None:
     status = ws.working_tree_status()
-    dirty = [f for f in (*status.tracked_dirty, *status.untracked) if not f.startswith(_TRACKING_PREFIX)]
+    dirty = [
+        f for f in (*status.tracked_dirty, *status.untracked)
+        if not all(part.startswith(_TRACKING_PREFIX) for part in f.split(" -> "))  # renames
+    ]
     if dirty:
         _refuse(f"the checkout is not clean: {dirty!r}")
 
@@ -144,7 +149,7 @@ def _inspect(config: ProjectConfig, work_item_id: str) -> _Facts:
         workspace = Path(config.project.workspace).resolve()
         if Path(record.repository_path).resolve() != workspace or record.base_branch != config.git.base_branch:
             _refuse("the recorded repository or base branch differs from the project configuration")
-        if execution_store.list_running() or _has_running_qa(paths["qa_runs"], work_item_id, record.current_head_sha):
+        if execution_store.list_running() or _has_running_qa(paths["qa_runs"], git_store):
             _refuse("a worker execution or a QA run is still recorded as running")
 
         ws = LocalGitWorkspace(workspace)
@@ -203,20 +208,20 @@ def _inspect(config: ProjectConfig, work_item_id: str) -> _Facts:
         if tagged not in (None, base_tip):
             _refuse(f"tag {tag_name!r} already points to another commit")
 
+        # Ancestry alone does not prove the work is there: `merge -s ours` or a
+        # later revert keep the candidate as an ancestor and drop its changes.
+        lost = sorted(
+            set(ws.changed_files(record.base_sha, candidate)) - set(ws.changed_files(record.base_sha, base_tip))
+        )
+        if lost:
+            _refuse(f"changes of the candidate are missing from {record.base_branch!r}: {lost!r}")
+
         differing = ws.changed_files(candidate, base_tip)
-        uncovered = tuple(f for f in differing if not _is_tracking_only(ws, f, (candidate, base_tip)))
-        changed_checks = tuple(f for f in differing if f in config.qa_protected_paths)
-        # Targeted pytest commands are selected per change; every other command
-        # of the evaluated manifest is the project's configured QA.
-        evaluated = {c for c in run.manifest.deterministic_commands if " -m pytest -q " not in c}
-        configured = {" ".join(c.argv) for c in config.qa_commands if " -m pytest -q " not in " ".join(c.argv)}
-        if evaluated != configured:
-            changed_checks += ("<QA commands>",)
+        uncovered = any(not _is_tracking_only(ws, f, (candidate, base_tip)) for f in differing)
         return _Facts(
             DeliveryReconciliation(
-                work_item_id, "requalification_required" if uncovered or changed_checks else "ready",
-                candidate, base_tip, differing_files=differing, changed_checks=changed_checks,
-                qa_sha=candidate, incident=incident,
+                work_item_id, "requalification_required" if uncovered else "ready",
+                candidate, base_tip, differing_files=differing, qa_sha=candidate, incident=incident,
             ),
             tag_name, record.base_sha, run.run_id,
         )
@@ -244,7 +249,7 @@ def _close(config: ProjectConfig, facts: _Facts) -> None:
 
 def reconcile(
     config: ProjectConfig, work_item_id: str, *, reason: str | None, dry_run: bool,
-    requalify: Callable[[str], str] | None = None, accept_changed_checks: bool = False,
+    requalify: Callable[[str], str] | None = None,
 ) -> DeliveryReconciliation:
     """``requalify(head_sha)`` runs the final QA on that exact commit and
     returns the passing run id, or raises ``DeliveryReconciliationError``."""
@@ -264,13 +269,8 @@ def reconcile(
         if result.outcome == "requalification_required":
             if requalify is None:
                 _refuse(
-                    f"the merged commit differs from the evaluated candidate by {list(result.differing_files)!r} "
-                    f"(changed checks: {list(result.changed_checks)!r}); a new QA run is required"
-                )
-            if result.changed_checks and not accept_changed_checks:
-                _refuse(
-                    f"QA checks changed since the candidate was evaluated: {list(result.changed_checks)!r}; "
-                    "review them, then accept them explicitly to requalify with the merged checks"
+                    f"the merged commit differs from the evaluated candidate by {list(result.differing_files)!r}; "
+                    "a new QA run is required: review these files, then requalify with the merged checks"
                 )
             ws = LocalGitWorkspace(config.project.workspace)
             if ws.current_branch() != config.git.base_branch:
@@ -285,7 +285,7 @@ def reconcile(
                 {
                     "reason": reason.strip(), "incident": result.incident,
                     "candidate_sha": result.candidate_sha, "integrated_sha": result.integrated_sha,
-                    "differing_files": result.differing_files, "changed_checks": result.changed_checks,
+                    "differing_files": result.differing_files,
                     "qa_sha": qa_sha, "qa_run_id": qa_run_id,
                 },
                 sort_keys=True,
@@ -301,6 +301,6 @@ def reconcile(
         _close(config, facts)
         return DeliveryReconciliation(
             work_item_id, "reconciled", result.candidate_sha, result.integrated_sha,
-            differing_files=result.differing_files, changed_checks=result.changed_checks,
+            differing_files=result.differing_files,
             qa_sha=qa_sha, incident=result.incident,
         )

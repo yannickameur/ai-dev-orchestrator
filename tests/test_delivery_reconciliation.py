@@ -281,7 +281,7 @@ def test_other_differences_require_and_then_record_a_new_qa(tmp_path):
     assert engine.reconcile_delivery("wi-1", dry_run=True).outcome == "requalification_required"
     _refused(engine, state, repo, "new QA run is required")
 
-    result = engine.reconcile_delivery("wi-1", reason=REASON, requalify=True)
+    result = engine.reconcile_delivery("wi-1", reason=REASON, requalify_with_merged_checks=True)
 
     assert (result.outcome, result.qa_sha, result.integrated_sha) == ("reconciled", merged, merged)
     conn = sqlite3.connect(state / "qa_runs.sqlite3")
@@ -290,37 +290,49 @@ def test_other_differences_require_and_then_record_a_new_qa(tmp_path):
     assert runs == [(candidate, "pass"), (merged, "pass")]
 
 
+def _failing_qa(engine) -> None:
+    command = engine._config.qa_commands[0]
+    engine._config.qa_commands = (type(command)(
+        validation_id=command.validation_id, kind=command.kind,
+        argv=(sys.executable, "-c", "raise SystemExit(1)"), required=True,
+    ),)
+
+
 def test_a_failing_requalification_leaves_the_work_item_blocked(tmp_path):
     engine, repo, state, candidate = _blocked(tmp_path, advance="extra.py")
     _merge(repo)
-    command = engine._config.qa_commands[0]
-    failing = type(command)(
-        validation_id=command.validation_id, kind=command.kind,
-        argv=(sys.executable, "-c", "raise SystemExit(1)"), required=True,
-    )
-    engine._config.qa_commands = (failing,)
+    _failing_qa(engine)
+    project_before = _snapshot(state, repo)[0]["project.sqlite3"]
 
-    with pytest.raises(EngineError, match="QA checks changed"):
-        engine.reconcile_delivery("wi-1", reason=REASON, requalify=True)
     with pytest.raises(EngineError, match="did not pass"):
-        engine.reconcile_delivery("wi-1", reason=REASON, requalify=True, accept_changed_checks=True)
+        engine.reconcile_delivery("wi-1", reason=REASON, requalify_with_merged_checks=True)
 
+    assert _snapshot(state, repo)[0]["project.sqlite3"] == project_before
     assert _record(state).status.value == "conflict"
-    assert engine.status().work_items[0].status == "integration_pending"
     assert engine.reconcile_delivery("wi-1", dry_run=True).candidate_sha == candidate
 
 
-def test_a_changed_protected_check_is_never_accepted_silently(tmp_path):
-    engine, repo, state, _ = _blocked(tmp_path, advance="checks/verify.py")
+@pytest.mark.parametrize("how", ["ours", "revert"])
+def test_refuses_a_merge_that_dropped_the_candidate(tmp_path, how):
+    engine, repo, state, _ = _blocked(tmp_path)
+    if how == "ours":
+        _git(repo, "merge", "--no-ff", "-s", "ours", "-m", "manual merge", "work/wi-1")
+    else:
+        _merge(repo)
+        _git(repo, "revert", "--no-edit", "-m", "1", "HEAD")
+    _refused(engine, state, repo, "missing from", requalify_with_merged_checks=True)
+
+
+def test_a_killed_requalification_does_not_block(tmp_path):
+    engine, repo, state, _ = _blocked(tmp_path)
     _merge(repo)
-    engine._config.qa_protected_paths = ("checks/verify.py",)
-
-    preflight = engine.reconcile_delivery("wi-1", dry_run=True)
-    assert preflight.changed_checks == ("checks/verify.py",)
-    _refused(engine, state, repo, "QA checks changed", requalify=True)
-
-    result = engine.reconcile_delivery("wi-1", reason=REASON, requalify=True, accept_changed_checks=True)
-    assert result.outcome == "reconciled"
+    _sql(
+        state / "qa_runs.sqlite3",
+        "INSERT INTO qa_runs SELECT 'killed', project_id, mvp_id, work_item_id, engine_id, phase, "
+        "expected_base_sha, expected_base_sha, policy_json, manifest_json, 'running', created_at, updated_at, "
+        "NULL, NULL, NULL, NULL, NULL FROM qa_runs",
+    )
+    assert engine.reconcile_delivery("wi-1", dry_run=True).outcome == "ready"
 
 
 def test_normal_fast_forward_is_unchanged(tmp_path):

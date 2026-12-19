@@ -746,12 +746,14 @@ class OrchestratorEngine:
 
     def reconcile_delivery(
         self, work_item_id: str, *, reason: str | None = None, dry_run: bool = False,
-        requalify: bool = False, accept_changed_checks: bool = False,
+        requalify_with_merged_checks: bool = False,
     ) -> DeliveryReconciliation:
         """Recognize a candidate that passed QA and was merged outside the
         engine after a base-branch divergence. ``dry_run`` checks everything
-        and writes nothing. ``requalify`` allows a new deterministic QA run on
-        the merged commit when it differs from the candidate. Never launches a
+        and writes nothing. ``requalify_with_merged_checks`` allows a new
+        deterministic QA run on the merged commit when it differs from the
+        candidate: the QA commands and test files of that commit are then the
+        authority, so the caller must have reviewed them. Never launches a
         worker and never changes a branch. Raises ``EngineError`` on refusal."""
 
         def run_final_qa(head_sha: str) -> str:
@@ -760,7 +762,8 @@ class OrchestratorEngine:
                 provider_adapters={}, subprocess_runner=self._subprocess_runner,
             )
             try:
-                runtime.bootstrap()
+                # No bootstrap: the WorkItem exists, and a refusal must not
+                # apply the merged roadmap to the project state.
                 run = asyncio.run(runtime.manager.requalify_delivery(
                     project=runtime.project_store.get_project(self._config.project.id),
                     work_item=runtime.project_store.get_work_item(work_item_id),
@@ -777,8 +780,7 @@ class OrchestratorEngine:
         try:
             return delivery_reconciliation.reconcile(
                 self._config, work_item_id, reason=reason, dry_run=dry_run,
-                requalify=run_final_qa if requalify else None,
-                accept_changed_checks=accept_changed_checks,
+                requalify=run_final_qa if requalify_with_merged_checks else None,
             )
         except (
             DeliveryReconciliationError, ConfigRuntimeConflictError, ProjectRuntimeError,
