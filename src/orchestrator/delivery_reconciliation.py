@@ -217,7 +217,10 @@ def _inspect(config: ProjectConfig, work_item_id: str) -> _Facts:
             _refuse(f"changes of the candidate are missing from {record.base_branch!r}: {lost!r}")
 
         differing = ws.changed_files(candidate, base_tip)
-        uncovered = any(not _is_tracking_only(ws, f, (candidate, base_tip)) for f in differing)
+        uncovered = any(
+            f in config.qa_protected_paths or not _is_tracking_only(ws, f, (candidate, base_tip))
+            for f in differing
+        )
         return _Facts(
             DeliveryReconciliation(
                 work_item_id, "requalification_required" if uncovered else "ready",

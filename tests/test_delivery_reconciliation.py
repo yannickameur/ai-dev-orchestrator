@@ -274,6 +274,13 @@ def test_tracking_files_alone_need_no_new_qa(tmp_path):
     assert result.qa_sha == candidate
 
 
+def test_a_protected_file_is_never_mere_tracking(tmp_path):
+    engine, repo, _, _ = _blocked(tmp_path, advance=".ralph/notes.md")
+    _merge(repo)
+    engine._config.qa_protected_paths = (".ralph/notes.md",)
+    assert engine.reconcile_delivery("wi-1", dry_run=True).outcome == "requalification_required"
+
+
 def test_other_differences_require_and_then_record_a_new_qa(tmp_path):
     engine, repo, state, candidate = _blocked(tmp_path, advance="extra.py")
     merged = _merge(repo)
