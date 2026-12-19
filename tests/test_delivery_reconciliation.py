@@ -20,7 +20,7 @@ from orchestrator.execution_store import ExecutionStore
 from orchestrator.git_governance import GitWorkItemStore
 from orchestrator.project_state import ProjectStateStore
 from orchestrator.engine import OrchestratorEngine
-from tests.test_engine import _commit_action, _FakeAdapter, _ScriptedRalphRunner, _write_config
+from test_engine import _commit_action, _FakeAdapter, _ScriptedRalphRunner, _write_config
 
 REASON = "merged by hand after review"
 
