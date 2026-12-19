@@ -94,7 +94,9 @@ from orchestrator.execution_policy import ExecutionPermissionMode, PermissionPol
 from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
 from orchestrator.local_inference import LocalAdmissionError, LocalCleanupError, LocalInferenceSupervisor
-from orchestrator.posix_subprocess import HeartbeatObserver, OutputObserver, SubprocessInactivityError, run_in_new_process_group
+from orchestrator.posix_subprocess import (
+    HeartbeatObserver, OutputObserver, SubprocessInactivityError, TimedObservation, run_in_new_process_group,
+)
 from orchestrator.qa_protection import hash_file
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND
 from orchestrator.worker_selector import Worker
@@ -466,6 +468,7 @@ class ExecutionRequest:
     #: Optional temporal heartbeat ``(elapsed_seconds)`` (P21-03): only
     #: "still running"; failure-isolated like the output observer.
     heartbeat_observer: HeartbeatObserver | None = field(default=None, compare=False, repr=False)
+    observation: TimedObservation | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.heartbeat_observer is not None and not callable(self.heartbeat_observer):
@@ -1261,6 +1264,7 @@ async def _default_subprocess_runner(
     args: Sequence[str], cwd: Path, timeout: float, *, env: Mapping[str, str] | None = None,
     on_output: OutputObserver | None = None, on_heartbeat: HeartbeatObserver | None = None,
     activity_probe: Callable[[], int] | None = None,
+    observation: TimedObservation | None = None,
 ) -> tuple[int, bytes, bytes]:
     """``env`` is keyword-only with a ``None`` default so this remains a
     drop-in ``SubprocessRunner`` (3 positional args) for any caller
@@ -1296,9 +1300,13 @@ async def _default_subprocess_runner(
         {"activity_probe": activity_probe, "probe_interval": PROGRESS_PROBE_INTERVAL_SECONDS}
         if armed and activity_probe is not None else {}
     )
+    if observation is not None:
+        extra["observation"] = observation
+    child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
+    child_env.pop("AIDO_DEV_DEADLINE_DIR", None)
     try:
         return await run_in_new_process_group(
-            args, cwd, timeout, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})},
+            args, cwd, timeout, env=child_env,
             on_output=on_output, on_heartbeat=on_heartbeat,
             inactivity_timeout=window if armed else None, **extra,
         )
@@ -1415,6 +1423,7 @@ class RalphExecutionEngine:
                         # `subprocess_runner` stays a plain 3-arg runner
                         # unless an output observer is explicitly set.
                         env = _worker_git_identity_env(request.worker)
+                        timed = {"observation": request.observation} if request.observation is not None else {}
                         if bridge is not None:
                             env["PATH"] = bridge.path_value()
                         if request.worker.provider == "ollama":
@@ -1435,14 +1444,14 @@ class RalphExecutionEngine:
                                 exit_code, stdout, stderr = await supervisor.run(
                                     admission, args, request.workspace, request.timeout_seconds, env,
                                     _default_subprocess_runner, runtime_dir,
-                                    on_output=observer, on_heartbeat=heartbeat,
+                                    on_output=observer, on_heartbeat=heartbeat, **timed,
                                 )
                             except OSError as exc:
                                 raise LocalAdmissionError("inference supervisor could not start") from exc
                         else:
                             exit_code, stdout, stderr = await _default_subprocess_runner(
                                 args, request.workspace, request.timeout_seconds, env=env,
-                                on_output=observer, on_heartbeat=heartbeat,
+                                on_output=observer, on_heartbeat=heartbeat, **timed,
                                 **({"activity_probe": bridge.activity} if bridge is not None else {}),
                             )
                     elif (observer is not None and _accepts_on_output(self._run_subprocess)) or (

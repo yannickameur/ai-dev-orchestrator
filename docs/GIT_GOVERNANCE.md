@@ -145,6 +145,53 @@ meanwhile diverged incompatibly is still caught separately, by
 introduced, this is a minimal, fail-closed re-check, never a distributed
 lock. See `tests/test_git_governance.py::TestMergeHeadDriftHardening`.
 
+## Reconciling a delivery merged outside the engine
+
+A candidate can pass final QA and still fail to fast-forward because
+`base_branch` moved. The WorkItem stays `integration_pending` with a
+`conflict` incident, and merging the branch by hand does not clear it: the
+incident is checked before ancestry. `OrchestratorEngine.reconcile_delivery`
+(CLI: `aido reconcile`) is the supported way to close it.
+
+Two facts stay distinct. **QA PASS** says a given commit passed the checks.
+**Integration** says that commit is part of `base_branch`. Reconciliation
+records the second without moving the first to another commit.
+
+```python
+engine.reconcile_delivery("wi-1", dry_run=True)          # checks only, writes nothing
+engine.reconcile_delivery("wi-1", reason="merged by hand after review")
+```
+
+It requires: no run holding the project lock and no execution or QA run
+recorded as running; a clean checkout; a divergence incident; a terminal
+final-QA `PASS` observed on the exact recorded candidate; a work branch still
+at that candidate; the candidate an ancestor of `base_branch`; and no file
+changed by the candidate left in its original state (`merge -s ours` or a
+revert keep the ancestry but drop the work). A failed requirement is refused
+without changing anything.
+
+**When is a new QA run needed?** Whenever the base branch tip differs from the
+candidate by anything other than the engine's non-executable records
+(`.ralph/*.md|json|jsonl|txt`). `requalify_with_merged_checks=True` runs the
+configured final QA, with no worker, on the checked-out base tip and records
+that verdict next to the candidate's. Review the listed files first: the QA
+commands, protected list and test scripts **of the merged commit** are the
+authority, and a weakened check would pass. The new PASS proves only that
+those commands pass on that commit, not that every behaviour of the candidate
+survived the merge. A failing requalification keeps its QA run and results and
+leaves the WorkItem blocked.
+
+On success the engine records the reason, the incident, both commits and the
+QA run in a `reconciled` event, tags the integrated commit and completes the
+WorkItem. An interrupted call is finished by repeating it; a later call
+reports `already_integrated`.
+
+The run lock only exists from engine 0.2.21: stop older AIDO processes before
+reconciling. Nothing rewrites Git history, and there is no command to undo the
+record. To back out of the change itself, revert it on `base_branch` with a
+normal commit. A copy of the project's state directory taken beforehand keeps
+the previous records.
+
 ## Restart recovery
 
 For a stranded DEV B identity failure after successful DEV A, callers may

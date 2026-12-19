@@ -601,12 +601,16 @@ class QARunStore:
     QA run, plus an insert-only audit event log — restart-safe by
     construction (see module docstring)."""
 
-    def __init__(self, db_path: str | Path, *, clock: Clock | None = None) -> None:
+    def __init__(self, db_path: str | Path, *, clock: Clock | None = None, read_only: bool = False) -> None:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._conn = sqlite3.connect(str(db_path))
+        if read_only:
+            self._conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+        else:
+            self._conn = sqlite3.connect(str(db_path))
         self._conn.row_factory = sqlite3.Row
-        with self._conn:
-            self._conn.executescript(_CREATE_TABLES_SQL)
+        if not read_only:
+            with self._conn:
+                self._conn.executescript(_CREATE_TABLES_SQL)
 
     def close(self) -> None:
         self._conn.close()

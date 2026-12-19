@@ -45,16 +45,24 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import sqlite3
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from orchestrator import delivery_reconciliation
+from orchestrator.delivery_reconciliation import (
+    DeliveryReconciliation,
+    DeliveryReconciliationError,
+    ProjectBusyError,
+    project_lock,
+)
 from orchestrator.worker_selector import NoEligibleWorkerError, WorkerSelectionRequest, WorkerSelector
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
-from orchestrator.git_governance import GitGovernanceError, GitWorkItemStatus, GitWorkItemStore, LocalGitWorkspace
+from orchestrator.git_governance import GitCommandError, GitGovernanceError, GitWorkItemStatus, GitWorkItemStore, LocalGitWorkspace
 from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE, REOPEN_NEXT_ACTION
-from orchestrator.qa import QAError
+from orchestrator.qa import QAError, QAVerdictStatus
 from orchestrator.project_config import ProjectConfig, ProjectConfigError
 from orchestrator.project_runtime import (
     ConfigRuntimeConflictError,
@@ -679,6 +687,16 @@ class OrchestratorEngine:
         merged) and ``KeyboardInterrupt`` is raised to the caller. No new
         cycle starts once it is set."""
         try:
+            with project_lock(self._config.project.state_dir, exclusive=False):
+                return self._run_locked(max_cycles=max_cycles, on_event=on_event, interrupt=interrupt)
+        except ProjectBusyError as exc:
+            raise EngineError(str(exc)) from exc
+
+    def _run_locked(
+        self, *, max_cycles: int, on_event: Callable[[EngineEvent], None] | None,
+        interrupt: threading.Event | None,
+    ) -> RunResult:
+        try:
             runtime = ProjectRuntime.open(
                 self._config,
                 worker_registry=self._worker_registry,
@@ -725,6 +743,50 @@ class OrchestratorEngine:
             return WorkItemSnapshot(work_item_id=wi.work_item_id, status=wi.status.value, blocked_reason=wi.blocked_reason)
         finally:
             runtime.close()
+
+    def reconcile_delivery(
+        self, work_item_id: str, *, reason: str | None = None, dry_run: bool = False,
+        requalify_with_merged_checks: bool = False,
+    ) -> DeliveryReconciliation:
+        """Recognize a candidate that passed QA and was merged outside the
+        engine after a base-branch divergence. ``dry_run`` checks everything
+        and writes nothing. ``requalify_with_merged_checks`` allows a new
+        deterministic QA run on the merged commit when it differs from the
+        candidate: the QA commands and test files of that commit are then the
+        authority, so the caller must have reviewed them. Never launches a
+        worker and never changes a branch. Raises ``EngineError`` on refusal."""
+
+        def run_final_qa(head_sha: str) -> str:
+            runtime = ProjectRuntime.open(
+                self._config, worker_registry=self._worker_registry,
+                provider_adapters={}, subprocess_runner=self._subprocess_runner,
+            )
+            try:
+                # No bootstrap: the WorkItem exists, and a refusal must not
+                # apply the merged roadmap to the project state.
+                run = asyncio.run(runtime.manager.requalify_delivery(
+                    project=runtime.project_store.get_project(self._config.project.id),
+                    work_item=runtime.project_store.get_work_item(work_item_id),
+                    head_sha=head_sha,
+                ))
+            finally:
+                runtime.close()
+            verdict = run.verdict
+            if verdict is None or verdict.status is not QAVerdictStatus.PASS:
+                detail = "no verdict" if verdict is None else f"{verdict.status.value}: {verdict.reason}"
+                raise DeliveryReconciliationError(f"requalification of {head_sha} did not pass ({detail})")
+            return run.run_id
+
+        try:
+            return delivery_reconciliation.reconcile(
+                self._config, work_item_id, reason=reason, dry_run=dry_run,
+                requalify=run_final_qa if requalify_with_merged_checks else None,
+            )
+        except (
+            DeliveryReconciliationError, ConfigRuntimeConflictError, ProjectRuntimeError,
+            ProjectStateError, GitGovernanceError, GitCommandError, QAError, sqlite3.Error,
+        ) as exc:
+            raise EngineError(str(exc)) from exc
 
     def recover_failed_dev_b(
         self, work_item_id: str, *, confirmed: bool, reason: str, approved_dev_a_sha: str,

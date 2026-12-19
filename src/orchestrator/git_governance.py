@@ -273,6 +273,12 @@ class LocalGitWorkspace:
             raise GitGovernanceError("marker revert did not restore the candidate tree")
         return restored
 
+    def file_mode(self, ref: str, path: str) -> str | None:
+        """Git mode of ``path`` at ``ref`` (``100644``, ``100755``, ``120000``...)."""
+        self._require_repository()
+        output = self._run(["ls-tree", ref, "--", path]).stdout
+        return output.split()[0] if output else None
+
     def branch_exists(self, name: str) -> bool:
         self._require_repository()
         result = self._run(["show-ref", "--verify", "--quiet", f"refs/heads/{name}"], check=False)
@@ -698,6 +704,12 @@ class PreExistingUntrackedFileError(GitGovernanceError):
         self.matching_paths = tuple(matching_paths)
 
 
+#: Incidents that only mean "the base branch moved": the sole ones an
+#: explicit reconciliation may close (``orchestrator.delivery_reconciliation``).
+DIVERGENCE_INCIDENT_PREFIXES = ("base branch advanced incompatibly", "git merge --ff-only failed")
+RECONCILED_EVENT = "reconciled"
+
+
 # --- GitWorkItemStore: sqlite3, mutable current-state row + insert-only audit log --
 
 
@@ -850,6 +862,32 @@ class GitWorkItemStore:
         return self._update(
             work_item_id, status=GitWorkItemStatus.CONFLICT, conflict_reason=reason, event=("merge_conflict", reason),
         )
+
+    def mark_reconciled(
+        self, work_item_id: str, *, candidate_sha: str, merged_sha: str, detail: str,
+    ) -> GitWorkItemRecord:
+        """CONFLICT -> MERGED for a merge verified by an explicit
+        reconciliation, with its audit event in the same transaction. Not part
+        of ``_GIT_WORK_ITEM_TRANSITIONS``: no automatic path may do this. The
+        incident stays in ``conflict_reason`` and in the event log."""
+        now = self._now().isoformat()
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE git_work_items SET status = ?, merged_sha = ?, merged_at = ?, updated_at = ? "
+                "WHERE work_item_id = ? AND status = ? AND current_head_sha = ?",
+                (GitWorkItemStatus.MERGED.value, merged_sha, now, now,
+                 work_item_id, GitWorkItemStatus.CONFLICT.value, candidate_sha),
+            )
+            if cursor.rowcount != 1:
+                raise InvalidGitWorkItemTransitionError(
+                    work_item_id, self.get(work_item_id).status, GitWorkItemStatus.MERGED,
+                )
+            self._conn.execute(
+                "INSERT INTO git_governance_events (work_item_id, event_type, detail, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (work_item_id, RECONCILED_EVENT, detail, now),
+            )
+        return self.get(work_item_id)
 
     def mark_failed(self, work_item_id: str, *, reason: str) -> GitWorkItemRecord:
         _require_non_empty_str(reason, field_name="reason")

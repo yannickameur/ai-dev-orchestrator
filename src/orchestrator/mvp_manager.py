@@ -145,6 +145,7 @@ from typing import Callable
 
 from orchestrator.adaptive_execution import AdaptiveExecutionSelector, prepare_work_item_selection
 from orchestrator.complexity_estimation import ComplexityEstimationRequest, assess_work_item
+from orchestrator.deadline_observation import dev_deadline_observation
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
 from orchestrator.execution_store import ExecutionRecord, ExecutionStatus, ExecutionStore
 from orchestrator.git_governance import (
@@ -883,6 +884,10 @@ class MVPManager:
             failure_topics=frozenset({FAILURE_TOPIC}), timeout_seconds=timeout_seconds,
             model=model, reasoning_effort=reasoning_effort,
             output_observer=observe_output, heartbeat_observer=observe_heartbeat,
+            observation=(
+                dev_deadline_observation(phase, execution_id, project.workspace)
+                if timeout_seconds == DEFAULT_TIMEOUT_SECONDS else None
+            ),
             local_responsibility="REVIEW" if phase == "dev_b" else (
                 worker.local_admission.responsibility if worker.local_admission else None
             ),
@@ -1349,6 +1354,19 @@ class MVPManager:
         handoff = self._create_qa_handoff(project=project, mvp_id=mvp_id, work_item=work_item, run=run, head_sha=head_sha)
         rework = self._project_state_store.mark_work_item_needs_rework(work_item.work_item_id)
         return WorkItemRunResult(work_item=rework, handoff=handoff)
+
+    async def requalify_delivery(self, *, project: Project, work_item: WorkItem, head_sha: str) -> QARun:
+        """Runs the same deterministic, read-only final QA on an already
+        integrated commit (``orchestrator.delivery_reconciliation``). No
+        worker, no WorkItem transition: it only records the QA evidence bound
+        to ``head_sha``, leaving the candidate's own run untouched."""
+        request = QARequest(
+            project_id=project.project_id, mvp_id=work_item.mvp_id, work_item_id=work_item.work_item_id,
+            workspace=str(project.workspace), base_sha=head_sha, head_sha=head_sha,
+            objective=work_item.title, acceptance_criteria=work_item.acceptance_criteria,
+            phase=QAPhase.FINAL_VERIFICATION,
+        )
+        return await self._run_qa_cycle(request=request, phase=QAPhase.FINAL_VERIFICATION)
 
     def _try_resume_pending_merge(
         self, mvp_id: str, *, on_event: Callable[[EngineEvent], None] | None = None,
