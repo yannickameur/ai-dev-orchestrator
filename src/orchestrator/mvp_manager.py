@@ -145,6 +145,7 @@ from typing import Callable
 
 from orchestrator.adaptive_execution import AdaptiveExecutionSelector, prepare_work_item_selection
 from orchestrator.complexity_estimation import ComplexityEstimationRequest, assess_work_item
+from orchestrator.deadline_observation import dev_deadline_observation
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
 from orchestrator.execution_store import ExecutionRecord, ExecutionStatus, ExecutionStore
 from orchestrator.git_governance import (
@@ -883,6 +884,10 @@ class MVPManager:
             failure_topics=frozenset({FAILURE_TOPIC}), timeout_seconds=timeout_seconds,
             model=model, reasoning_effort=reasoning_effort,
             output_observer=observe_output, heartbeat_observer=observe_heartbeat,
+            observation=(
+                dev_deadline_observation(phase, execution_id, project.workspace)
+                if timeout_seconds == DEFAULT_TIMEOUT_SECONDS else None
+            ),
             local_responsibility="REVIEW" if phase == "dev_b" else (
                 worker.local_admission.responsibility if worker.local_admission else None
             ),

@@ -35,9 +35,10 @@ import codecs
 import logging
 import os
 import signal
+import threading
 import time
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Mapping, NamedTuple, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,34 @@ ActivityProbe = Callable[[], int]
 _PROBE_CALL_TIMEOUT_SECONDS = 5.0
 
 
+class TimedObservation(NamedTuple):
+    after_seconds: float
+    observe: Callable[[float], None]
+
+
+_observation_slot = threading.Lock()
+
+
+def _dispatch_observation(observation: TimedObservation, elapsed: float) -> None:
+    # Neither the loop nor asyncio.run() at shutdown may wait for a stuck
+    # observer. Bound the outstanding work to one daemon, with no backlog.
+    if not _observation_slot.acquire(blocking=False):
+        return
+
+    def run() -> None:
+        try:
+            observation.observe(elapsed)
+        except Exception:
+            pass  # No retries or exception text in any journal.
+        finally:
+            _observation_slot.release()
+
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except Exception:
+        _observation_slot.release()
+
+
 class _ProbeState:
     def __init__(self, probe: ActivityProbe) -> None:
         self.probe = probe
@@ -118,6 +147,7 @@ async def run_in_new_process_group(
     inactivity_timeout: float | None = None,
     activity_probe: ActivityProbe | None = None,
     probe_interval: float = 60.0,
+    observation: TimedObservation | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Runs ``argv`` in its own POSIX session/process group
     (``start_new_session=True``) so the whole group — not just the
@@ -160,6 +190,8 @@ async def run_in_new_process_group(
 
     ``activity_probe`` is read at most once per ``probe_interval`` and only
     while the process runs; it requires ``inactivity_timeout``.
+    In this same supervision loop, an optional one-shot observation
+    receives elapsed time only and never counts as activity.
     """
     if inactivity_timeout is not None and inactivity_timeout <= 0:
         raise ValueError("inactivity_timeout must be positive")
@@ -207,6 +239,13 @@ async def run_in_new_process_group(
                     stdout, stderr = communication.result()
                     break
                 wake = min(deadline, output_activity[0] + inactivity_timeout)
+                if observation is not None and process.returncode is None:
+                    due = started + observation.after_seconds
+                    if now >= due:
+                        _dispatch_observation(observation, now - started)
+                        observation = None
+                        continue  # re-read the clock before waiting
+                    wake = min(wake, due)
                 if probe_state is not None:
                     wake = min(wake, next_probe)
                 try:
