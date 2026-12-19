@@ -1355,6 +1355,19 @@ class MVPManager:
         rework = self._project_state_store.mark_work_item_needs_rework(work_item.work_item_id)
         return WorkItemRunResult(work_item=rework, handoff=handoff)
 
+    async def requalify_delivery(self, *, project: Project, work_item: WorkItem, head_sha: str) -> QARun:
+        """Runs the same deterministic, read-only final QA on an already
+        integrated commit (``orchestrator.delivery_reconciliation``). No
+        worker, no WorkItem transition: it only records the QA evidence bound
+        to ``head_sha``, leaving the candidate's own run untouched."""
+        request = QARequest(
+            project_id=project.project_id, mvp_id=work_item.mvp_id, work_item_id=work_item.work_item_id,
+            workspace=str(project.workspace), base_sha=head_sha, head_sha=head_sha,
+            objective=work_item.title, acceptance_criteria=work_item.acceptance_criteria,
+            phase=QAPhase.FINAL_VERIFICATION,
+        )
+        return await self._run_qa_cycle(request=request, phase=QAPhase.FINAL_VERIFICATION)
+
     def _try_resume_pending_merge(
         self, mvp_id: str, *, on_event: Callable[[EngineEvent], None] | None = None,
     ) -> WorkItemRunResult | None:
