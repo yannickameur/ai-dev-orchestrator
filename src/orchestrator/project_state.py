@@ -114,6 +114,8 @@ class WorkItemStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     BLOCKED = "blocked"
+    #: Terminal, set only by an explicit operator cancellation (``orchestrator.cancellation``).
+    CANCELLED = "cancelled"
 
 
 class MVPStatus(str, Enum):
@@ -181,6 +183,13 @@ _WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, frozenset[WorkItemStatus]] = {
     WorkItemStatus.COMPLETED: frozenset(),
     WorkItemStatus.FAILED: frozenset(),
     WorkItemStatus.BLOCKED: frozenset(),
+    WorkItemStatus.CANCELLED: frozenset(),
+}
+# An operator may cancel any WorkItem that was not delivered.
+_WORK_ITEM_TRANSITIONS = {
+    status: targets if status in (WorkItemStatus.COMPLETED, WorkItemStatus.CANCELLED)
+    else targets | {WorkItemStatus.CANCELLED}
+    for status, targets in _WORK_ITEM_TRANSITIONS.items()
 }
 
 _MVP_TRANSITIONS: dict[MVPStatus, frozenset[MVPStatus]] = {
@@ -641,7 +650,7 @@ class ProjectStateStore:
     def refresh_readiness(self, mvp_id: str) -> list[WorkItem]:
         """Promotes PLANNED WorkItems to READY or BLOCKED based on dependencies.
 
-        - Unknown dependency, or a dependency that is FAILED/BLOCKED, or a
+        - Unknown dependency, or a dependency that is FAILED/BLOCKED/CANCELLED, or a
           dependency cycle -> BLOCKED (with a reason), never a silent,
           forever-PLANNED deadlock.
         - Every dependency COMPLETED -> READY.
@@ -678,7 +687,8 @@ class ProjectStateStore:
 
             unresolvable = sorted(
                 d for d in item.dependencies
-                if items[d].status in (WorkItemStatus.FAILED, WorkItemStatus.BLOCKED)
+                if items[d].status
+                in (WorkItemStatus.FAILED, WorkItemStatus.BLOCKED, WorkItemStatus.CANCELLED)
             )
             if unresolvable:
                 updated.append(
@@ -705,6 +715,11 @@ class ProjectStateStore:
 
     def mark_work_item_failed(self, work_item_id: str) -> WorkItem:
         return self._transition_work_item(work_item_id, WorkItemStatus.FAILED)
+
+    def mark_work_item_cancelled(self, work_item_id: str, *, reason: str) -> WorkItem:
+        """``reason`` is kept in ``blocked_reason``: why this WorkItem will not be delivered."""
+        _require_non_empty_str(reason, field_name="reason")
+        return self._transition_work_item(work_item_id, WorkItemStatus.CANCELLED, reason=reason)
 
     def mark_work_item_reviewing(self, work_item_id: str) -> WorkItem:
         """Historical/decode-support transition only — see

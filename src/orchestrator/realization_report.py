@@ -83,6 +83,7 @@ class RealizationReportStatus(str, Enum):
     COMPLETED = "completed"
     BLOCKED = "blocked"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 # --- timeline entry type vocabulary (extensible, not a strict enum) --------
@@ -619,6 +620,8 @@ def _derive_status(work_item_status: WorkItemStatus, *, has_handoffs: bool) -> R
         return RealizationReportStatus.FAILED
     if work_item_status is WorkItemStatus.BLOCKED:
         return RealizationReportStatus.BLOCKED
+    if work_item_status is WorkItemStatus.CANCELLED:
+        return RealizationReportStatus.CANCELLED
     if has_handoffs:
         return RealizationReportStatus.HANDOFF_READY
     return RealizationReportStatus.IN_PROGRESS
@@ -861,6 +864,8 @@ def _collect_incidents(
             incidents.append(f"review {r.review_id} rejected the work")
     if work_item.status is WorkItemStatus.BLOCKED and work_item.blocked_reason:
         incidents.append(f"work item blocked: {work_item.blocked_reason}")
+    if work_item.status is WorkItemStatus.CANCELLED and work_item.blocked_reason:
+        incidents.append(f"work item {work_item.blocked_reason}")
     return tuple(incidents)
 
 
@@ -966,6 +971,7 @@ def _status_color(status: RealizationReportStatus) -> str:
         RealizationReportStatus.IN_PROGRESS: "#0969da",
         RealizationReportStatus.BLOCKED: "#cf222e",
         RealizationReportStatus.FAILED: "#cf222e",
+        RealizationReportStatus.CANCELLED: "#57606a",
     }[status]
 
 
