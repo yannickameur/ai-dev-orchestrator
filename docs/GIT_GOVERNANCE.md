@@ -192,6 +192,32 @@ record. To back out of the change itself, revert it on `base_branch` with a
 normal commit. A copy of the project's state directory taken beforehand keeps
 the previous records.
 
+## Cancelling a WorkItem
+
+A WorkItem delivered or dropped outside the engine stays open: the next run
+recovers its orphaned execution and starts a new worker. Changing or drafting
+the roadmap milestone does not close the record.
+`OrchestratorEngine.cancel_work_item` (CLI: `aido cancel`) does.
+
+```python
+engine.cancel_work_item("wi-1", dry_run=True)          # checks only, writes nothing
+engine.cancel_work_item("wi-1", reason="delivered outside the engine")
+```
+
+It requires: no run or reconciliation holding the project lock; a WorkItem that
+is not completed; a Git record that is not merged; and no WorkItem still
+depending on it (cancel dependents first). Records still marked running are
+then orphaned by definition: executions and QA runs become `interrupted`,
+pending waits are resolved, the Git record becomes `abandoned` and the
+WorkItem `cancelled`, with the previous status and the reason kept on it.
+
+`cancelled` is terminal: no run resumes it, it cannot be reopened, and a
+release of its MVP still reports it as not completed. No branch, commit or
+worktree is changed or deleted. An interrupted call is finished by repeating
+it; a later call reports `already_cancelled`. A project state that holds a
+cancelled WorkItem cannot be read by an engine older than 0.2.22; a copy of the
+state directory taken beforehand keeps the previous records.
+
 ## Restart recovery
 
 For a stranded DEV B identity failure after successful DEV A, callers may

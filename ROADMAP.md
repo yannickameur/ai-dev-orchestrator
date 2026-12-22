@@ -2,7 +2,10 @@
 
 ## Livré
 
-- **v0.2.19** (2026-12-09) : version stable courante, publiée avec
+- **v0.2.22** (2026-12-22) : annulation auditée d'un WorkItem livré ou
+  abandonné hors du moteur (`cancel_work_item`, `aido cancel` avec AIDO Code
+  0.2.13), sans worker ni changement Git.
+- **v0.2.19** (2026-12-09) : publiée avec
   AIDO Code v0.2.10. Python 3.14 et Ralph 2.12.0.
 - Depuis v0.2.3 (`d7092c4`) : v0.2.4 sélection des workers Ollama par modèle
   installé (#77) ; v0.2.5 estimation de complexité et admission par profil

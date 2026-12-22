@@ -51,7 +51,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from orchestrator import delivery_reconciliation
+from orchestrator import cancellation, delivery_reconciliation
+from orchestrator.cancellation import CancellationError, WorkItemCancellation
 from orchestrator.delivery_reconciliation import (
     DeliveryReconciliation,
     DeliveryReconciliationError,
@@ -62,7 +63,9 @@ from orchestrator.worker_selector import NoEligibleWorkerError, WorkerSelectionR
 from orchestrator.engine_events import EngineEvent, FailureDiagnostic
 from orchestrator.git_governance import GitCommandError, GitGovernanceError, GitWorkItemStatus, GitWorkItemStore, LocalGitWorkspace
 from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE, REOPEN_NEXT_ACTION
+from orchestrator.execution_store import ExecutionStoreError
 from orchestrator.qa import QAError, QAVerdictStatus
+from orchestrator.wait import WaitStoreError
 from orchestrator.project_config import ProjectConfig, ProjectConfigError
 from orchestrator.project_runtime import (
     ConfigRuntimeConflictError,
@@ -90,7 +93,7 @@ _PROBE_STATE_TTL = timedelta(seconds=1)
 # decide when a project is done: a plain frozenset literal, not logic
 # imported from the CLI.
 _TERMINAL_STATUSES = frozenset(
-    {WorkItemStatus.COMPLETED, WorkItemStatus.FAILED, WorkItemStatus.BLOCKED}
+    {WorkItemStatus.COMPLETED, WorkItemStatus.FAILED, WorkItemStatus.BLOCKED, WorkItemStatus.CANCELLED}
 )
 
 
@@ -743,6 +746,21 @@ class OrchestratorEngine:
             return WorkItemSnapshot(work_item_id=wi.work_item_id, status=wi.status.value, blocked_reason=wi.blocked_reason)
         finally:
             runtime.close()
+
+    def cancel_work_item(
+        self, work_item_id: str, *, reason: str | None = None, dry_run: bool = False,
+    ) -> WorkItemCancellation:
+        """Close a WorkItem that must not run again (delivered or dropped
+        outside the engine). ``dry_run`` checks everything and writes nothing.
+        Never launches a worker and never changes Git. Raises ``EngineError``
+        on refusal."""
+        try:
+            return cancellation.cancel(self._config, work_item_id, reason=reason, dry_run=dry_run)
+        except (
+            CancellationError, DeliveryReconciliationError, ProjectStateError, ExecutionStoreError,
+            WaitStoreError, QAError, GitGovernanceError, sqlite3.Error,
+        ) as exc:
+            raise EngineError(str(exc)) from exc
 
     def reconcile_delivery(
         self, work_item_id: str, *, reason: str | None = None, dry_run: bool = False,

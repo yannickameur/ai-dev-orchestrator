@@ -78,7 +78,7 @@ DEFAULT_CONFIG_PATH = "./aido.yaml"
 DEFAULT_MAX_CYCLES = 50
 
 _TERMINAL_STATUSES = frozenset(
-    {WorkItemStatus.COMPLETED, WorkItemStatus.FAILED, WorkItemStatus.BLOCKED}
+    {WorkItemStatus.COMPLETED, WorkItemStatus.FAILED, WorkItemStatus.BLOCKED, WorkItemStatus.CANCELLED}
 )
 # Reported status counts — REVIEWING is legacy decode-only (see
 # WorkItemStatus's own docstring), never a current WorkItem Flow phase,
