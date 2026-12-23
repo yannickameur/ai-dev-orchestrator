@@ -345,6 +345,19 @@ explicite de l'utilisateur.
   consommation des workers (voir [UPDATES_CYCLE](docs/UPDATES_CYCLE.md)). Aucun
   état historique n'est modifié : `bootstrap` ne fait qu'ajouter un MVP.
 
+## Priorités à préparer
+
+Ces priorités ne sont pas un milestone exécutable. Chaque changement du moteur doit partir d'un défaut constaté, reproductible et non résoluble dans le projet cible.
+
+1. **Reprise après intervention manuelle (P0)** : préserver la possibilité de débloquer manuellement Git ou la livraison ; utiliser `reconcile_delivery` ou `cancel_work_item` selon leur contrat pour rétablir un état cohérent. Ne pas interdire cette voie de secours.
+2. **QA proportionnée (P1)** : distinguer une régression introduite par le WorkItem des diagnostics préexistants et des preuves de recette manquantes. Préférer une règle de QA dans le projet cible ; n'étendre le moteur que si une limitation commune est démontrée. Ne jamais ignorer une nouvelle erreur ou affaiblir une preuve requise.
+3. **Instructions et compétences spécialisées (P2)** : vérifier au cours des lots réels le chargement des guides `instruction_scope` et la découverte native des skills par chaque backend. Les maquettes sont choisies et déclarées dans le projet ; AIDO ne les découvre pas automatiquement. Ne pas créer de SkillManager ni de routage parallèle sans besoin établi.
+4. **Efficacité d'exécution (P3)** : mesurer les reprises, erreurs, délais, consommation et blocages à partir des événements existants ; corriger uniquement les causes prouvées.
+5. **Updates (P4)** : conserver le lot `updates-engine` DRAFT ci-dessous ; pas de téléchargement ni de mise à jour automatique.
+6. **Diagnostics et intégrations (P5)** : réévaluer `aido doctor` et les sorties structurées après les besoins du pilote ; aucune activation implicite.
+
+Avant tout nouveau cycle, relire la roadmap et les résultats du pilote, soumettre le périmètre à validation, puis seulement activer un milestone. Les WorkItems et états persistés ne sont pas modifiés par cette liste.
+
 ## Current milestone
 
 Status: APPROVED
