@@ -22,7 +22,7 @@ Le moteur supporte le chargement des guides de rôle via un champ optionnel `ins
 
 Le chargement s'effectue au SHA de base Git gouverné du WorkItem, compose un bloc unique et le transmet via le prompt Ralph existant. Un guide obligatoire manquant ou illisible produit un diagnostic avant le lancement de la phase.
 
-**Aucun WorkItem actif ne déclare `instruction_scope`**. Par conséquent, les guides de rôle ne sont pas chargés dans l'exécution courante. La compatibilité avec l'absence de périmètre est préservée (données, roadmaps, appels historiques). `WorkerSelector` reste seul responsable de la sélection du worker. [Moteur](../src/orchestrator/mvp_manager.py) [Passation](../src/orchestrator/handoff.py)
+Un WorkItem sans `instruction_scope` ne reçoit pas les guides de rôle par ce mécanisme. Pour un lot d'interface, le projet déclare `Instruction scope: frontend` et versionne les guides requis avant le SHA de base du WorkItem. Ce chargement ne garantit ni la découverte des skills natifs du backend ni la consultation effective d'une maquette : les références approuvées doivent être déclarées dans la roadmap et vérifiées pendant la recette. La compatibilité avec l'absence de périmètre est préservée (données, roadmaps, appels historiques). `WorkerSelector` reste seul responsable de la sélection du worker. [Moteur](../src/orchestrator/mvp_manager.py) [Passation](../src/orchestrator/handoff.py)
 
 ## Sécurité et TDD
 
