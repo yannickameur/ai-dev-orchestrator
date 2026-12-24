@@ -595,6 +595,11 @@ class WorkerSelector:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._local_supervisor = local_supervisor
 
+    async def record_quota_refusal(self, provider: str) -> datetime | None:
+        """Excludes a provider that refused an execution on quota; see
+        ``QuotaManager.record_refusal``."""
+        return await self._quota_manager.record_refusal(provider)
+
     async def select(self, request: WorkerSelectionRequest) -> Worker:
         author = self._resolve_author(request.author_worker_id)
 

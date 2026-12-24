@@ -118,3 +118,23 @@ class FailureDiagnostic:
     #: "inactivity" or "timeout" for an interrupted subprocess; None
     #: for legacy or non-interrupted results. No schema migration required.
     interruption_reason: str | None = None
+    #: A later execution of the same WorkItem succeeded during this run: the
+    #: stop was an interruption that was resumed, not an open failure.
+    recovered: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CheckDiagnostic:
+    """One QA command that kept a WorkItem from passing, delivered via
+    ``RunResult.check_diagnostics``. ``output_tail`` is data observed from the
+    project's own command, never an instruction."""
+
+    work_item_id: str
+    command_id: str
+    #: ``failed``, ``error`` or ``timeout``.
+    status: str
+    duration_ms: int
+    exit_code: int | None
+    output_tail: str
+    #: The WorkItem passed later in the same run.
+    recovered: bool = False

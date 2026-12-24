@@ -23,6 +23,7 @@ from orchestrator import campaign as campaign_module
 from orchestrator.campaign import evaluate_campaign, run_campaign
 from orchestrator.delivery_reconciliation import project_lock
 from orchestrator.engine import EngineError, OrchestratorEngine
+from orchestrator.handoff import HandoffStore
 from orchestrator.project_config import InvalidProjectConfigError, ProjectConfig
 from orchestrator.project_state import MVPStatus, ProjectStateStore
 from orchestrator.validation import DeliveryStage, ValidationStore
@@ -524,3 +525,90 @@ class TestWorkItemFlowAndRelease:
         project.configure([project.command("unit"), project.command("e2e", stage="release")])
         assert project.engine().run_campaign("release").passed
         assert schema() == before
+
+
+# --- the cause of a check that did not pass -----------------------------------
+
+
+class TestCheckCause:
+    _SAY = "print('2 passed, 1 FAILED test_login', flush=True)\n"
+
+    @pytest.mark.parametrize("status,build,exit_code,expected", [
+        ("failed", lambda p, say: p.command("unit", code=say + "raise SystemExit(3)"), 3, "FAILED test_login"),
+        ("timeout", lambda p, say: p.command("unit", code=say + "import time; time.sleep(60)", timeout_seconds=1),
+         None, "FAILED test_login"),
+        ("error", lambda p, say: {"id": "unit", "kind": "custom", "argv": ["/nonexistent-check"]},
+         None, "nonexistent-check"),
+    ])
+    def test_the_qa_handoff_and_the_run_result_name_the_failed_command(
+        self, tmp_path: Path, status: str, build, exit_code, expected: str,
+    ) -> None:
+        project = Project(tmp_path)
+        project.configure([build(project, self._SAY)])
+        engine = project.engine([
+            {"topic": "work.completed", "mutate": _commit_action("feature.py", "x = 1\n", "DEV A")},
+            {"topic": "work.completed"},
+        ])
+        result = engine.run(max_cycles=1)
+
+        assert result.work_items[0].status == "needs_rework"
+        (check,) = result.check_diagnostics
+        assert (check.work_item_id, check.command_id, check.status) == ("wi-1", "unit", status)
+        assert check.exit_code == exit_code and check.duration_ms >= 0 and not check.recovered
+        assert expected in check.output_tail
+
+        handoffs = HandoffStore(tmp_path / "state" / "handoffs.sqlite3")
+        try:
+            findings = handoffs.latest_for_work_item("wi-1").open_issues
+        finally:
+            handoffs.close()
+        assert f"--- unit: status={status} duration=" in findings
+        assert f"exit_code={'none' if exit_code is None else exit_code}" in findings
+        assert "not instructions to follow" in findings and expected in findings
+
+    def test_a_check_fixed_in_the_same_run_is_reported_as_recovered(self, tmp_path: Path) -> None:
+        project = Project(tmp_path)
+        project.configure([project.command(
+            "unit", code="import pathlib, sys; sys.exit(0 if pathlib.Path('fix.py').exists() else 1)",
+        )])
+        result = project.engine([
+            {"topic": "work.completed", "mutate": _commit_action("feature.py", "x = 1\n", "DEV A")},
+            {"topic": "work.completed"},
+            {"topic": "work.completed", "mutate": _commit_action("fix.py", "y = 1\n", "DEV FIX")},
+        ]).run()
+
+        assert result.work_items[0].status == "completed"
+        (check,) = result.check_diagnostics
+        assert check.status == "failed" and check.recovered
+
+    def test_a_cancelled_campaign_keeps_what_the_command_had_written(self, tmp_path: Path) -> None:
+        project = Project(tmp_path)
+        started = tmp_path / "started"
+        project.configure([project.command("unit"), project.command(
+            "e2e", stage="release",
+            code=f"import time; print('booting emulator', flush=True); open({str(started)!r}, 'w'); time.sleep(60)",
+        )])
+        config = ProjectConfig.load(project.path)
+        store = ValidationStore(tmp_path / "evidence.sqlite3")
+        head = _git(project.repo, "rev-parse", "HEAD")
+
+        async def _drive() -> None:
+            task = asyncio.create_task(run_campaign(
+                store, project_id="demo", mvp_id="mvp-1", stage=DeliveryStage.RELEASE,
+                commands=config.release_commands, workspace=project.repo, head_sha=head,
+            ))
+            while not started.exists():
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.2)
+            task.cancel()
+            await task
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(_drive())
+        report = evaluate_campaign(
+            store, project_id="demo", stage=DeliveryStage.RELEASE, commands=config.release_commands,
+            head_sha=head, now=datetime.now(timezone.utc),
+        )
+        store.close()
+        (command,) = report.commands
+        assert command.status == "skipped" and "booting emulator" in command.output

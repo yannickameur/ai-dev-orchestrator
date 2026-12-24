@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.posix_subprocess import SubprocessInactivityError, run_in_new_process_group
+from orchestrator.posix_subprocess import SubprocessInactivityError, run_in_new_process_group, partial_output
 
 # A shell that backgrounds a real child (`sleep`), records its PID, then
 # waits on it — so the *direct* child (`sh`) has its own real descendant,
@@ -541,3 +541,23 @@ class TestActivityProbe:
     def test_probe_requires_a_silence_window(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             asyncio.run(run_in_new_process_group(["true"], tmp_path, 5, activity_probe=lambda: 0))
+
+
+class TestPartialOutput:
+    def test_a_timeout_carries_what_was_written_including_on_sigterm(self, tmp_path: Path) -> None:
+        script = (
+            "import signal, sys, time\n"
+            "def stop(*_):\n"
+            "    print('stopping', flush=True)\n"
+            "    sys.exit(1)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "print('started', flush=True)\n"
+            "print('warning', file=sys.stderr, flush=True)\n"
+            "sys.stdout.write('no newline'); sys.stdout.flush()\n"
+            "time.sleep(60)\n"
+        )
+        with pytest.raises(asyncio.TimeoutError) as caught:
+            asyncio.run(run_in_new_process_group([sys.executable, "-c", script], tmp_path, 1.0))
+        stdout, stderr = partial_output(caught.value)
+        assert stdout == b"started\nno newlinestopping\n"
+        assert stderr == b"warning\n"

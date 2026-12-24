@@ -29,13 +29,20 @@ A second private file next to the marker receives one digest per tool action
 that succeeded (command, file change, tool call), taken from its input only.
 AIDO uses it to tell new work from repetition before extending a time budget.
 
-It writes no log, reads no Codex session or history files, and never emits an
-event of its own: if Codex is silent, the marker does not move. Ralph remains
-the sole business-event and execution-verdict authority.
+``codex exec --json`` reports a refused turn as prose only. After a failed turn,
+and only then, the shim reads the structured error code Codex recorded in this
+thread's own rollout file, and nothing else of it. On a quota refusal it writes
+that code to a third private file and waits to be terminated, so that Ralph
+cannot start another iteration.
+
+It writes no log and never emits an event of its own: if Codex is silent, the
+marker does not move. Ralph remains the sole business-event and execution-verdict
+authority.
 """
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -43,6 +50,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 
 #: Codex ``exec --json`` event types that prove the worker did something.
 #: ``error`` and ``turn.failed`` are deliberately absent: a failure is not progress.
@@ -57,6 +65,13 @@ MAX_LINE_BYTES = 1 << 20
 
 #: ``item`` fields that describe *what was done*; results never take part.
 _ACTION_KEYS = ("command", "changes", "server", "tool", "arguments", "query")
+
+#: Structured ``codex_error_info`` codes that mean the provider refused on quota.
+REFUSAL_CODES = frozenset({"usage_limit_exceeded"})
+#: How long a refused invocation waits for AIDO to end the session.
+REFUSAL_HOLD_SECONDS = 20.0
+_ROLLOUT_TAIL_BYTES = 1 << 18
+_THREAD_ID = re.compile(r"[0-9a-fA-F-]{8,64}")
 
 _PREFIX = re.compile(rb'^\{\s*"type"\s*:\s*"([a-z_.]{1,40})"')
 _FORWARDED_SIGNALS = tuple(
@@ -124,6 +139,55 @@ def action_digest(line: bytes) -> str | None:
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return None
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def thread_id(line: bytes) -> str | None:
+    """The thread id of a ``thread.started`` line, else ``None``."""
+    try:
+        event = json.loads(line)
+        value = event["thread_id"] if event["type"] == "thread.started" else None
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return None
+    return value if isinstance(value, str) and _THREAD_ID.fullmatch(value) else None
+
+
+def turn_failed(line: bytes) -> bool:
+    match = _PREFIX.match(line[:128])
+    return match is not None and match.group(1) == b"turn.failed"
+
+
+def refusal_code(codex_home: str, thread: str) -> str | None:
+    """The quota refusal code Codex recorded for this thread's last turn."""
+    paths = glob.glob(os.path.join(glob.escape(codex_home), "sessions", "*", "*", "*", f"rollout-*-{thread}.jsonl"))
+    if not paths:
+        return None
+    try:
+        with open(paths[0], "rb") as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - _ROLLOUT_TAIL_BYTES))
+            tail = handle.read()
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        try:
+            record = json.loads(line)
+            if record["type"] != "event_msg" or record["payload"]["type"] != "task_complete":
+                continue
+            code = record["payload"]["error"]["codex_error_info"]
+        except (ValueError, TypeError, KeyError, RecursionError):
+            continue
+        return code if isinstance(code, str) and code in REFUSAL_CODES else None
+    return None
+
+
+def _report_refusal(path: str, code: str) -> None:
+    try:
+        with open(path, "x", encoding="ascii") as handle:
+            handle.write(code)
+    except OSError:
+        return  # nobody to wait for
+    for number in _FORWARDED_SIGNALS:
+        signal.signal(number, signal.SIG_DFL)
+    time.sleep(REFUSAL_HOLD_SECONDS)
 
 
 def _lines(stream):
@@ -223,7 +287,12 @@ def main(argv: list[str]) -> int:
     actions = _open_marker(marker_path + "-actions")
     last_message: str | None = None
     completed = False
+    thread: str | None = None
+    failed = False
     for line, overlong in _lines(child.stdout):
+        if not overlong:
+            thread = thread or thread_id(line)
+        failed = failed or turn_failed(line)
         event_type, text = classify(line, overlong)
         if event_type is None:
             continue
@@ -249,6 +318,11 @@ def main(argv: list[str]) -> int:
             sys.stdout.buffer.flush()
         except (OSError, ValueError):
             pass
+    if failed and thread is not None:
+        codex_home = env.get("CODEX_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".codex")
+        code = refusal_code(codex_home, thread)
+        if code is not None:
+            _report_refusal(marker_path + "-refusal", code)
     return _die_like(returncode)
 
 

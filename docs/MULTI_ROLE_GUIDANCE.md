@@ -45,6 +45,7 @@ Le workflow reste DEV A → DEV B indépendant → QA déterministe au SHA → i
 
 ## Périmètre de recette et reprise
 
+- Lot d'écran : le WorkItem liste les maquettes approuvées et les états à comparer ; DEV B ouvre chaque référence des écrans touchés et rend un verdict par écran (conforme, écart accepté, bloquant), sans archive de captures. Le moteur transmet les chemins sans les ouvrir et ne vérifie pas ce verdict ([modèle de WorkItem](https://github.com/yannickameur/aido-code/blob/main/docs/CREATE_PROJECT.md)).
 - La recette manuelle couvre les critères du lot, les comportements modifiés et les dépendances réellement affectées. Les parcours inchangés sont couverts par la non-régression automatisée. Un changement transversal (composant commun, stockage, droits, navigation) justifie d'élargir la recette aux impacts identifiés.
 - DEV A vérifie les changements ; DEV B contrôle indépendamment le diff, la pertinence des tests et les résultats, puis rejoue les scénarios nécessaires à son verdict. Une revue ne consiste pas à reproduire intégralement la campagne manuelle du développeur.
 - À la reprise, utiliser les résultats vérifiables déjà obtenus, associés au candidat (SHA ou périmètre d'impact inchangé démontré). Rejouer uniquement les vérifications manuelles encore manquantes ou invalidées. Signaler les limites ; ne jamais déduire un PASS de l'absence de résultat. Réutiliser la passation existante, sans dossier de preuves supplémentaire.

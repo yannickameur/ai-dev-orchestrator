@@ -410,6 +410,24 @@ class TestRepositoryGuidesReachTheWorkers:
         assert _DEV_A_RECIPE in dev_a and _DEV_A_RECIPE not in dev_b
         assert _DEV_B_RECIPE in dev_b and _DEV_B_RECIPE not in dev_a
 
+    def test_screen_work_item_asks_dev_b_for_a_verdict_per_mockup(self, tmp_path: Path) -> None:
+        criteria = (
+            "Maquettes approuvées : `resources/mockups/accueil.png` (rempli, vide).",
+            "DEV B ouvre chaque maquette des écrans touchés et donne un verdict par écran.",
+        )
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            work_item_options={"title": "A", "instruction_scope": "frontend", "acceptance_criteria": criteria},
+        )
+        _commit_real_guides(stack["repo"])
+
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+
+        dev_a, dev_b = (request.instructions for request in stack["engine"].requests)
+        rule = "conforme, écart accepté (prévu par les critères ou une décision du projet, à citer) ou bloquant"
+        assert rule in dev_b and rule not in dev_a
+        assert "resources/mockups/accueil.png" in dev_a and "resources/mockups/accueil.png" in dev_b
+
     def test_a_resumed_worker_gets_the_handoff_with_the_guidance(self, tmp_path: Path) -> None:
         stack = _stop_stack(tmp_path, workers=_pool(), script=[("timeout", None), "ok", "ok"])
         stack["project_store"]._conn.execute(
@@ -2403,6 +2421,11 @@ class StopScriptEngine:
             return RalphEvent(topic=topic, timestamp=UTC_NOW, payload=payload)
 
         eid = request.execution_id
+        if kind == "quota":
+            return ExecutionResult(
+                record=self.store.mark_interrupted(eid, finished_at=UTC_NOW),
+                interruption_reason="quota_refused", quota_refusal="usage_limit_exceeded",
+            )
         if kind == "cancel":
             self.store.mark_interrupted(eid, finished_at=UTC_NOW)
             raise asyncio.CancelledError()
@@ -3138,3 +3161,173 @@ class TestMvpContextReachesEveryDevelopmentPhase:
             assert positions == sorted(positions)
             assert "A lower item never lifts a higher one" in prompt
             assert "Position in this prompt does not set priority" in prompt
+
+
+# --- a provider refusing on quota during an execution -------------------------
+
+
+class TestQuotaRefusalFallback:
+    """Two workers of one provider, one of another: the refused provider is not
+    used again, the recovery budget is untouched, nothing becomes FAILED."""
+
+    @staticmethod
+    def _stack(tmp_path: Path, script: list, *, priorities: dict[str, int], extra: tuple = (), reset=None,
+               other_provider: bool = True):
+        from orchestrator.providers.adapter import ProviderAdapter
+        from orchestrator.providers.contracts import (
+            ProviderAvailability, ProviderState, QuotaWindow, UnavailabilityReason,
+        )
+        from orchestrator.quota_manager import QuotaManager, QuotaPolicy
+        from orchestrator.wait import WaitStore
+        from orchestrator.worker_selector import WorkerSelector
+
+        clock = {"now": UTC_NOW}
+        refused: set[str] = set()
+
+        class _Adapter(ProviderAdapter):
+            def __init__(self, provider: str) -> None:
+                self.provider = provider
+
+            async def probe(self) -> ProviderState:
+                now = clock["now"]
+                if reset is None or self.provider not in refused or now >= reset:
+                    return ProviderState(
+                        provider=self.provider, observed_at=now,
+                        availability=ProviderAvailability(available=True, observed_at=now),
+                    )
+                return ProviderState(
+                    provider=self.provider, observed_at=now,
+                    availability=ProviderAvailability(
+                        available=False, observed_at=now, reason=UnavailabilityReason.QUOTA_EXHAUSTED,
+                    ),
+                    quota_windows=(QuotaWindow(
+                        window_type="primary", source="fake", observed_at=now, utilization=1.0, reset_at=reset,
+                    ),),
+                )
+
+        specs = [("victor", "openai", "codex"), ("yannick", "openai", "codex")]
+        if other_provider:
+            specs.append(("alice", "anthropic", "claude_code"))
+        specs += list(extra)
+        workers = [
+            _worker(worker_id, provider=provider, backend=backend, priority=priorities.get(worker_id, 0))
+            for worker_id, provider, backend in specs
+        ]
+        manager_of_quota = QuotaManager(
+            {w.provider: _Adapter(w.provider) for w in workers},
+            QuotaPolicy(state_ttl=timedelta(hours=1)), clock=lambda: clock["now"],
+        )
+        stack = _stop_stack(
+            tmp_path, workers=workers, script=script, selector=WorkerSelector(workers, manager_of_quota),
+            wait_store=WaitStore(tmp_path / "wait.sqlite3", clock=lambda: clock["now"]),
+        )
+        original = stack["engine"].execute
+
+        async def execute(request):
+            result = await original(request)
+            if result.quota_refusal is not None:
+                refused.add(request.worker.provider)
+            return result
+
+        stack["engine"].execute = execute
+        stack.update(clock=clock, workers=workers, wait_path=tmp_path / "wait.sqlite3")
+        return stack
+
+    @staticmethod
+    def _drive(stack, events: list | None = None) -> None:
+        for _ in range(8):
+            run = stack["manager"].run_next_work_item(
+                "mvp-1", on_event=None if events is None else events.append,
+            )
+            if asyncio.run(run) is None:
+                return
+
+    @staticmethod
+    def _ran(stack) -> list[str]:
+        return [request.worker.worker_id for request in stack["engine"].requests]
+
+    def test_dev_a_refusal_uses_the_other_provider_and_keeps_the_budget(self, tmp_path: Path) -> None:
+        stack = self._stack(tmp_path, ["quota", "ok"], priorities={"victor": 10, "yannick": 9})
+        budget = stack["manager"]._recovery_attempts_left("wi-1")
+        events: list = []
+        self._drive(stack, events)
+
+        assert self._ran(stack) == ["victor", "alice"]  # yannick shares the refused provider
+        assert stack["manager"]._recovery_attempts_left("wi-1") == budget
+        # No independent reviewer is left: resumable, never failed.
+        item = stack["project_store"].get_work_item("wi-1")
+        assert item.status is WorkItemStatus.BLOCKED
+        assert "no eligible DEV B" in item.blocked_reason and "quota_exhausted" in item.blocked_reason
+        (refusal,) = [e for e in events if e.kind == "provider.quota_refused"]
+        assert refusal.payload == {"provider": "openai", "code": "usage_limit_exceeded", "resets_at": None}
+        assert (refusal.worker_id, refusal.phase) == ("victor", "dev_a")
+
+        reread = ProjectStateStore(tmp_path / "project.sqlite3", read_only=True)
+        assert reread.get_work_item("wi-1").status is WorkItemStatus.BLOCKED
+        reread.close()
+
+    def test_dev_b_refusal_skips_the_provider_and_takes_another_reviewer(self, tmp_path: Path) -> None:
+        stack = self._stack(
+            tmp_path, ["ok", "quota", "ok"], priorities={"alice": 20, "victor": 10, "yannick": 9},
+            extra=(("nina", "nvidia", "opencode"),),
+        )
+        budget = stack["manager"]._recovery_attempts_left("wi-1")
+        self._drive(stack)
+
+        assert self._ran(stack) == ["alice", "victor", "nina"]
+        assert stack["manager"]._recovery_attempts_left("wi-1") == budget
+        assert _status(stack) is WorkItemStatus.COMPLETED
+
+    def test_a_known_reset_waits_and_resumes_after_a_restart_with_the_same_author(self, tmp_path: Path) -> None:
+        reset = UTC_NOW + timedelta(hours=3)
+        stack = self._stack(
+            tmp_path, ["ok", "quota", "ok"], priorities={"alice": 20, "victor": 10}, reset=reset,
+        )
+        events: list = []
+        self._drive(stack, events)
+
+        assert self._ran(stack) == ["alice", "victor"]
+        assert _status(stack) is WorkItemStatus.WAITING
+        (refusal,) = [e for e in events if e.kind == "provider.quota_refused"]
+        assert refusal.payload["resets_at"] == reset.isoformat()
+
+        # Restart after the reset: a new manager, the persisted wait, no refusal in memory.
+        from orchestrator.quota_manager import QuotaManager
+        from orchestrator.wait import WaitStore
+        from orchestrator.worker_selector import WorkerSelector
+
+        old = stack["manager"]._worker_selector._quota_manager
+        stack["clock"]["now"] = reset + timedelta(minutes=1)
+        restarted = QuotaManager(old._adapters, old._policy, clock=lambda: stack["clock"]["now"])
+        kwargs = {
+            **stack["kwargs"], "clock": lambda: stack["clock"]["now"],
+            "wait_store": WaitStore(stack["wait_path"], clock=lambda: stack["clock"]["now"]),
+        }
+        manager = MVPManager(
+            stack["project_store"], stack["handoff_store"],
+            WorkerSelector(stack["workers"], restarted), stack["engine"], **kwargs,
+        )
+        (wait,) = kwargs["wait_store"].list_pending()
+        assert wait.eligible_at == reset and wait.providers == ("openai",)
+
+        asyncio.run(manager.run_next_work_item("mvp-1"))
+
+        # DEV B again, independent from DEV A (alice), not from the refused reviewer.
+        assert self._ran(stack)[2] in {"victor", "yannick"}
+        assert "alice" in stack["engine"].requests[2].instructions
+        assert _status(stack) is WorkItemStatus.COMPLETED
+
+    @pytest.mark.parametrize("reset,status", [
+        (None, WorkItemStatus.BLOCKED), (UTC_NOW + timedelta(hours=3), WorkItemStatus.WAITING),
+    ])
+    def test_dev_a_with_no_other_provider_stays_resumable(self, tmp_path: Path, reset, status) -> None:
+        stack = self._stack(
+            tmp_path, ["quota"], priorities={"victor": 10}, other_provider=False, reset=reset,
+        )
+        self._drive(stack)
+        assert self._ran(stack) == ["victor"]
+        assert _status(stack) is status
+
+        reread = ProjectStateStore(tmp_path / "project.sqlite3", read_only=True)
+        assert reread.get_work_item("wi-1").status is status
+        reread.close()

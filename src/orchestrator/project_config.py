@@ -87,7 +87,7 @@ _TOP_LEVEL_KEYS = frozenset({
 })
 _PROJECT_KEYS = frozenset({"id", "name", "workspace", "state_dir"})
 _WORKERS_KEYS = frozenset({"registry"})
-_EXECUTION_KEYS = frozenset({"permission_mode", "dev_budget"})
+_EXECUTION_KEYS = frozenset({"permission_mode", "dev_budget", "tmp_dir"})
 _GIT_KEYS = frozenset({"base_branch"})
 _MVP_KEYS = frozenset({"id", "objective", "acceptance_criteria"})
 _WORK_ITEM_KEYS = frozenset({"id", "title", "required_capabilities", "dependencies", "acceptance_criteria", "instruction_scope"})
@@ -264,9 +264,14 @@ class ExecutionConfig:
     then launched in the mode its registry entry declares (``STANDARD`` when it
     declares none). An ``aido.yaml`` must still state it explicitly."""
 
-    __slots__ = ("permission_mode", "dev_budget")
+    __slots__ = ("permission_mode", "dev_budget", "tmp_dir")
 
-    def __init__(self, *, permission_mode: ExecutionPermissionMode | None, dev_budget: DevBudget | None = None) -> None:
+    def __init__(
+        self, *, permission_mode: ExecutionPermissionMode | None, dev_budget: DevBudget | None = None,
+        tmp_dir: Path | None = None,
+    ) -> None:
+        #: Base of the per-execution private ``TMPDIR``s; ``None`` = under the state dir.
+        self.tmp_dir = tmp_dir
         self.permission_mode = permission_mode
         self.dev_budget = dev_budget if dev_budget is not None else DevBudget()
 
@@ -450,6 +455,11 @@ class ProjectConfig:
         self.release_commands = tuple(release_commands)
         self.source_path = source_path
 
+    @property
+    def exec_tmp_base(self) -> Path:
+        """Where each execution's private ``TMPDIR`` is created."""
+        return self.execution.tmp_dir or self.project.state_dir / "tmp"
+
     @classmethod
     def load(cls, path: str | Path) -> "ProjectConfig":
         """Fail-closed: any structural problem raises before a single
@@ -527,7 +537,14 @@ class ProjectConfig:
             dev_budget = parse_dev_budget(execution_data["dev_budget"]) if "dev_budget" in execution_data else None
         except ValueError as exc:
             raise InvalidProjectConfigError(f"execution.dev_budget: {exc}") from exc
-        execution = ExecutionConfig(permission_mode=permission_mode, dev_budget=dev_budget)
+        tmp_dir = None
+        if "tmp_dir" in execution_data:
+            tmp_dir = _resolve_path(
+                _require_str(execution_data, "tmp_dir", context="execution"), base_dir=base_dir,
+            )
+            if tmp_dir.is_relative_to(workspace):
+                raise InvalidProjectConfigError("execution.tmp_dir must be outside project.workspace")
+        execution = ExecutionConfig(permission_mode=permission_mode, dev_budget=dev_budget, tmp_dir=tmp_dir)
 
         git_data = top.get("git", {})
         git_data = _require_mapping(git_data, context="git")

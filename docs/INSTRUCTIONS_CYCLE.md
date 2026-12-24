@@ -1,9 +1,8 @@
 # Cycle Instructions — maîtrise du contexte des workers
 
-**Statut : `instructions-measure` est le `Current milestone` du moteur, `APPROVED`.**
-Il documente l'état actuel (WI-DOCS-01 à 04) puis mesure ce que reçoit un worker
-(WI-MEAS-01). Le reste du cycle est **différé** : il se décide d'après la note de
-décision de WI-MEAS-01. Le contrat des WorkItems est dans `ROADMAP.md`.
+**Statut : `instructions-measure` est livré** (WI-DOCS-01 à 04, WI-MEAS-01 et les
+correctifs qu'il a motivés). Le reste du cycle est **différé** et suivi dans le
+backlog de `ROADMAP.md`.
 WI-INSTR-01 est livré en v0.2.17 (contexte du MVP transmis à chaque phase, ordre
 d'autorité, refus d'un contexte trop long) ; voir
 [PROJECT_CONFIG](PROJECT_CONFIG.md#what-a-development-worker-receives).

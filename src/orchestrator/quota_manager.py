@@ -50,7 +50,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Mapping
 
 from orchestrator.providers.adapter import ProviderAdapter
-from orchestrator.providers.contracts import ProviderState
+from orchestrator.providers.contracts import (
+    ProviderAvailability,
+    ProviderState,
+    QuotaWindow,
+    UnavailabilityReason,
+)
 
 Clock = Callable[[], datetime]
 
@@ -117,6 +122,46 @@ class QuotaManager:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._states: dict[str, ProviderState] = {}
         self._inflight: dict[str, asyncio.Task[ProviderState]] = {}
+        #: Providers that refused an execution: until when, or ``None`` for as
+        #: long as this manager lives (one run).
+        self._refused: dict[str, datetime | None] = {}
+
+    async def record_refusal(self, provider: str) -> datetime | None:
+        """A provider refused an execution on quota. It is treated as
+        exhausted, whatever a cached or a fresh probe says, until the reset its
+        probe announces for a full window, else for the life of this manager.
+        Returns that reset, never an invented one. Nothing is persisted and no
+        worker configuration is touched."""
+        try:
+            windows = (await self.refresh(provider)).quota_windows
+        except QuotaManagerError:
+            windows = ()
+        now = self._now()
+        full = [
+            w.reset_at for w in windows
+            if w.reset_at is not None and w.reset_at > now and w.utilization is not None and w.utilization >= 1.0
+        ]
+        self._refused[provider] = until = max(full) if full else None
+        self._states.pop(provider, None)
+        return until
+
+    def _refusal_state(self, provider: str) -> ProviderState | None:
+        if provider not in self._refused:
+            return None
+        now, until = self._now(), self._refused[provider]
+        if until is not None and now >= until:
+            del self._refused[provider]
+            return None
+        windows = () if until is None else (QuotaWindow(
+            window_type="refusal", source="execution_refusal", observed_at=now, utilization=1.0, reset_at=until,
+        ),)
+        return ProviderState(
+            provider=provider,
+            availability=ProviderAvailability(
+                available=False, observed_at=now, reason=UnavailabilityReason.QUOTA_EXHAUSTED,
+            ),
+            observed_at=now, quota_windows=windows,
+        )
 
     async def get(self, provider: str) -> ProviderState:
         """Return a sufficiently fresh ProviderState, probing only if needed.
@@ -127,6 +172,9 @@ class QuotaManager:
         ROUTING — see module docstring).
         """
         adapter = self._require_adapter(provider)
+        refused = self._refusal_state(provider)
+        if refused is not None:
+            return refused
         now = self._now()
         cached = self._states.get(provider)
         if cached is not None and self._is_fresh(cached, now=now):
@@ -136,7 +184,8 @@ class QuotaManager:
     async def refresh(self, provider: str) -> ProviderState:
         """Force a real probe for ``provider``, regardless of cache freshness."""
         adapter = self._require_adapter(provider)
-        return await self._probe_and_cache(provider, adapter)
+        state = await self._probe_and_cache(provider, adapter)
+        return self._refusal_state(provider) or state
 
     async def refresh_all(self) -> dict[str, ProviderState]:
         """Force a real probe for every registered provider, concurrently.

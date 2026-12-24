@@ -37,6 +37,7 @@ Design invariants:
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import os
@@ -45,18 +46,23 @@ import shutil
 import sqlite3
 import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Awaitable, Callable, Sequence
 
-from orchestrator.posix_subprocess import run_in_new_process_group
+from orchestrator.exec_tmp import ExecutionTmp
+from orchestrator.posix_subprocess import partial_output, run_in_new_process_group
 
 Clock = Callable[[], datetime]
 IdFactory = Callable[[], str]
 
 _MAX_CAPTURED_OUTPUT_CHARS = 4000
+#: A long output keeps its start and, mostly, its end: a test runner reports
+#: its failures last.
+_CAPTURED_HEAD_CHARS = 1000
+_CUT_MARK = "\n...<truncated>...\n"
 
 
 def _require_non_empty_str(value: object, *, field_name: str) -> None:
@@ -72,7 +78,21 @@ def _require_aware(moment: datetime, *, field_name: str) -> None:
 def _bounded(text: str) -> str:
     if len(text) <= _MAX_CAPTURED_OUTPUT_CHARS:
         return text
-    return text[:_MAX_CAPTURED_OUTPUT_CHARS] + "...<truncated>"
+    tail = _MAX_CAPTURED_OUTPUT_CHARS - _CAPTURED_HEAD_CHARS - len(_CUT_MARK)
+    return text[:_CAPTURED_HEAD_CHARS] + _CUT_MARK + text[-tail:]
+
+
+def _decoded(data: bytes) -> str:
+    return _bounded(data.decode("utf-8", errors="replace"))
+
+
+def output_tail(stdout: str, stderr: str, limit: int) -> str:
+    """The end of both streams of one command, at most ``limit`` characters."""
+    out, err = stdout.strip(), stderr.strip()
+    if not out or not err:
+        return (out or err)[-limit:]
+    kept_err = err[-(limit // 3):]
+    return f"{out[-(limit - len(kept_err) - 1):]}\n{kept_err}"
 
 
 class ValidationKind(str, Enum):
@@ -275,6 +295,11 @@ class CorruptValidationResultError(ValidationError):
 
 class ValidationTimeoutError(ValidationError):
     """Internal: a validation command exceeded its bounded timeout."""
+
+    def __init__(self, message: str, *, stdout: bytes = b"", stderr: bytes = b"") -> None:
+        super().__init__(message)
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 class ReadOnlyValidationViolationError(ValidationError):
@@ -671,7 +696,7 @@ SubprocessRunner = Callable[[Sequence[str], Path, float], Awaitable[tuple[int, b
 
 
 async def _default_subprocess_runner(
-    argv: Sequence[str], cwd: Path, timeout: float
+    argv: Sequence[str], cwd: Path, timeout: float, *, tmp: ExecutionTmp | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Delegates to ``orchestrator.posix_subprocess.run_in_new_process_group``
     (P18-03): the configured validation command (``pytest``/``ruff``/
@@ -689,10 +714,16 @@ async def _default_subprocess_runner(
     untracked ``__pycache__/`` behind, which the governed merge would
     then (rightly) refuse as a dirty working tree."""
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    session = None
+    if tmp is not None:
+        env["TMPDIR"], session = str(tmp.path), tmp.session
     try:
-        return await run_in_new_process_group(argv, cwd, timeout, env=env)
-    except asyncio.TimeoutError:
-        raise ValidationTimeoutError(f"validation command timed out after {timeout}s: {list(argv)!r}")
+        return await run_in_new_process_group(argv, cwd, timeout, env=env, session=session)
+    except asyncio.TimeoutError as exc:
+        stdout, stderr = partial_output(exc)
+        raise ValidationTimeoutError(
+            f"validation command timed out after {timeout}s: {list(argv)!r}", stdout=stdout, stderr=stderr,
+        )
 
 
 EnvironmentProbe = Callable[[Sequence[str], Path], ValidationEnvironmentEvidence]
@@ -844,7 +875,11 @@ class QualityGateRunner:
         id_factory: IdFactory | None = None,
         subprocess_runner: SubprocessRunner | None = None,
         environment_probe: EnvironmentProbe | None = None,
+        tmp_base: Path | None = None,
     ) -> None:
+        # Each real command gets a private TMPDIR under ``tmp_base``; an
+        # injected runner launches nothing the engine could clean up.
+        self._tmp_base = tmp_base if subprocess_runner is None else None
         self._store = store
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._id_factory = id_factory or (lambda: uuid.uuid4().hex)
@@ -885,7 +920,15 @@ class QualityGateRunner:
 
         results: list[ValidationResult] = []
         for command in commands:
-            result = await self._run_one(run_id, command, cwd)
+            started_at = self._clock()
+            try:
+                result = await self._run_one(run_id, command, cwd)
+            except asyncio.CancelledError as exc:
+                self._store.record_result(
+                    run_id, project_id, self.interrupted_result(run_id, command, exc, started_at=started_at),
+                    mvp_id=mvp_id, work_item_id=work_item_id, git_sha=git_sha,
+                )
+                raise
             self._store.record_result(
                 run_id, project_id, result, mvp_id=mvp_id, work_item_id=work_item_id, git_sha=git_sha,
             )
@@ -925,21 +968,61 @@ class QualityGateRunner:
         check the workspace before trusting and recording the outcome."""
         return await self._run_one(validation_run_id, command, cwd)
 
+    def interrupted_result(
+        self, validation_run_id: str, command: ValidationCommand, cancelled: BaseException, *,
+        started_at: datetime,
+    ) -> ValidationResult:
+        """The ``skipped`` record of a command a cancellation cut, with what it
+        had written."""
+        stdout, stderr = partial_output(cancelled)
+        note = "interrupted before completion"
+        error = stderr.decode("utf-8", errors="replace")
+        return ValidationResult(
+            validation_run_id=validation_run_id, validation_id=command.validation_id,
+            kind=command.kind, required=command.required, argv=command.argv,
+            status=ValidationStatus.SKIPPED, started_at=started_at, finished_at=self._clock(),
+            stdout=_decoded(stdout), stderr=_bounded(f"{note}\n{error}" if error else note),
+        )
+
     async def _run_one(
         self, validation_run_id: str, command: ValidationCommand, cwd: Path
+    ) -> ValidationResult:
+        if self._tmp_base is None:
+            return await self._launch(validation_run_id, command, cwd, self._run_subprocess)
+        try:
+            tmp = ExecutionTmp(self._tmp_base)
+        except OSError as exc:
+            now = self._clock()
+            return ValidationResult(
+                validation_run_id=validation_run_id, validation_id=command.validation_id,
+                kind=command.kind, required=command.required, argv=command.argv,
+                status=ValidationStatus.ERROR, started_at=now, finished_at=now,
+                stderr=_bounded(f"could not create a private TMPDIR under {self._tmp_base}: {exc}"),
+            )
+        try:
+            result = await self._launch(
+                validation_run_id, command, cwd, functools.partial(self._run_subprocess, tmp=tmp),
+            )
+        finally:
+            notes = tmp.close()
+        if not notes:
+            return result
+        note = "".join(f"\n[engine] {each}" for each in notes)
+        return replace(result, stderr=_bounded(result.stderr + note))
+
+    async def _launch(
+        self, validation_run_id: str, command: ValidationCommand, cwd: Path, run: SubprocessRunner,
     ) -> ValidationResult:
         environment = self._capture_environment(command.argv, cwd)
         started_at = self._clock()
         try:
-            exit_code, stdout, stderr = await self._run_subprocess(
-                command.argv, cwd, command.timeout_seconds
-            )
-        except ValidationTimeoutError:
+            exit_code, stdout, stderr = await run(command.argv, cwd, command.timeout_seconds)
+        except ValidationTimeoutError as exc:
             return ValidationResult(
                 validation_run_id=validation_run_id, validation_id=command.validation_id,
                 kind=command.kind, required=command.required, argv=command.argv,
                 status=ValidationStatus.TIMEOUT, started_at=started_at, finished_at=self._clock(),
-                environment=environment,
+                stdout=_decoded(exc.stdout), stderr=_decoded(exc.stderr), environment=environment,
             )
         except FileNotFoundError as exc:
             return ValidationResult(
@@ -955,7 +1038,6 @@ class QualityGateRunner:
             validation_run_id=validation_run_id, validation_id=command.validation_id,
             kind=command.kind, required=command.required, argv=command.argv,
             status=status, started_at=started_at, finished_at=finished_at, exit_code=exit_code,
-            stdout=_bounded(stdout.decode("utf-8", errors="replace")),
-            stderr=_bounded(stderr.decode("utf-8", errors="replace")),
+            stdout=_decoded(stdout), stderr=_decoded(stderr),
             environment=environment,
         )
