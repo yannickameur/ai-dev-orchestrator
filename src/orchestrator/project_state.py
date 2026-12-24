@@ -177,7 +177,7 @@ _WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, frozenset[WorkItemStatus]] = {
     # a defensive escape hatch for an invariant violation (e.g. no
     # recovery handoff found), never the expected path.
     WorkItemStatus.RECOVERY_REQUIRED: frozenset(
-        {WorkItemStatus.RUNNING, WorkItemStatus.REVIEWING, WorkItemStatus.BLOCKED}
+        {WorkItemStatus.RUNNING, WorkItemStatus.REVIEWING, WorkItemStatus.WAITING, WorkItemStatus.BLOCKED}
     ),
     WorkItemStatus.INTEGRATION_PENDING: frozenset({WorkItemStatus.COMPLETED}),
     WorkItemStatus.COMPLETED: frozenset(),

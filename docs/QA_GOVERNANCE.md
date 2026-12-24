@@ -80,6 +80,23 @@ remove the staged entries first. `releases.sqlite3` and
 `activity_reports.sqlite3` are new files of the state directory, created by
 `release()` only; older engines ignore them and the campaign rows.
 
+## Cause of a check that did not pass
+
+- **Recorded output.** Each command keeps up to 4000 characters per stream: the
+  start, a `...<truncated>...` mark, then the end. A `timeout` keeps what was
+  written before the cut. A cancelled command is recorded `skipped` with its
+  output, both in a WorkItem gate and in a campaign.
+- **DEV FIX.** The handoff written after a non-PASS verdict names each command
+  concerned (id, status, duration, exit code) with the end of its output,
+  labelled as data printed by the command, not as instructions.
+- **Run result.** `RunResult.check_diagnostics` holds the same facts as
+  `CheckDiagnostic` values; `recovered` is true when the WorkItem passed later
+  in the same call. `FailureDiagnostic.recovered` marks a development stop that
+  a later execution of the same WorkItem overcame.
+
+Verdicts, failure classifications, QA cycle counts and the SQLite schema are
+not affected. The environment is never added to this output.
+
 ## Persistence — QARunStore
 
 `QARunStore` (sqlite3) persists one mutable current-state row per `QARun` plus an insert-only audit event log — the exact same shape as `GitWorkItemStore`. After a cold restart, the store alone answers: what was requested (`project_id`/`mvp_id`/`work_item_id`, `engine_id`, `expected_base_sha`/`expected_head_sha`), with what policy and evidence manifest (both snapshotted), whether the run finished (`QARunStatus`), and what verdict was produced (`QAVerdict`, recorded at most once).

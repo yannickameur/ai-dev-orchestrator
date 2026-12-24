@@ -37,6 +37,7 @@ import os
 import signal
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, NamedTuple, Sequence
 
@@ -64,6 +65,41 @@ _READ_SIZE = 4096
 #: SIGKILL — short and fixed: this is cleanup after an already-decided
 #: timeout/cancellation, never a second negotiation window.
 GRACE_PERIOD_SECONDS = 5.0
+
+#: How long the pipes are still read after the session was terminated; only a
+#: descendant that left the session can hold them open that long.
+_PARTIAL_DRAIN_SECONDS = 1.0
+
+
+def partial_output(exc: BaseException) -> tuple[bytes, bytes]:
+    """What ``(stdout, stderr)`` had been written when ``exc`` (a timeout or a
+    cancellation raised by ``run_in_new_process_group``) cut the process."""
+    return getattr(exc, "partial_output", (b"", b""))
+
+
+#: How long the session may take to empty by itself once the launched command
+#: has finished, before what is left is reported and terminated.
+_LEFTOVER_GRACE_SECONDS = 0.5
+
+
+@dataclass
+class SessionReport:
+    """What ``run_in_new_process_group`` observed about the session it launched."""
+
+    sid: int | None = None
+    #: ``"pid name"`` of each process still alive after the command finished.
+    leftovers: list[str] = field(default_factory=list)
+
+    def alive(self) -> list[int]:
+        return [] if self.sid is None else _session_members(self.sid)
+
+
+def _process_label(pid: int) -> str:
+    try:
+        name = Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()
+    except OSError:
+        name = ""
+    return f"{pid} {name or '?'}"
 
 
 class SubprocessInactivityError(asyncio.TimeoutError):
@@ -188,6 +224,7 @@ async def run_in_new_process_group(
     probe_interval: float = 60.0,
     observation: TimedObservation | None = None,
     extension: DeadlineExtension | None = None,
+    session: SessionReport | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Runs ``argv`` in its own POSIX session/process group
     (``start_new_session=True``) so the whole group — not just the
@@ -197,7 +234,8 @@ async def run_in_new_process_group(
     real timeout, or re-raises ``asyncio.CancelledError`` (after
     terminating the group) if the awaiting task is cancelled — a caller
     translates the former into its own domain-specific timeout error;
-    neither is ever swallowed.
+    neither is ever swallowed. Both carry the output captured so far,
+    see ``partial_output``.
 
     ``on_output`` (optional, ``None`` = exactly the previous behavior):
     stdout and stderr are drained concurrently and each decoded line
@@ -209,6 +247,9 @@ async def run_in_new_process_group(
     and ignored, never terminating the worker. The returned
     ``stdout``/``stderr`` are the complete captures, identical to the
     no-callback path.
+
+    Once the command has finished, whatever it left running in its session is
+    reported (``session.leftovers``) and terminated the same way.
 
     Known limitation, not hidden: this terminates every process that
     stayed in the launched session, including descendants that moved
@@ -248,16 +289,21 @@ async def run_in_new_process_group(
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
-    communication: asyncio.Task[tuple[bytes, bytes]] | None = None
+    if session is not None:
+        session.sid = process.pid
+    captured = (bytearray(), bytearray())
+    started = time.monotonic()
+    output_activity = [started]
+    communication = asyncio.create_task(_communicate_observed(
+        process, captured, on_output, on_heartbeat, heartbeat_interval, output_activity,
+    ))
     try:
-        if on_output is None and on_heartbeat is None and inactivity_timeout is None:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        elif inactivity_timeout is not None:
-            started = time.monotonic()
-            output_activity = [started]
-            communication = asyncio.create_task(_communicate_observed(
-                process, on_output, on_heartbeat, heartbeat_interval, output_activity,
-            ))
+        if inactivity_timeout is None:
+            done, _ = await asyncio.wait({communication}, timeout=timeout)
+            if not done:
+                raise asyncio.TimeoutError
+            stdout, stderr = communication.result()
+        else:
             deadline = started + timeout
             probe_state = _ProbeState(activity_probe) if activity_probe is not None else None
             next_probe = started
@@ -331,15 +377,20 @@ async def run_in_new_process_group(
                     await asyncio.wait_for(asyncio.shield(communication), max(wake - now, 0.001))
                 except asyncio.TimeoutError:
                     continue
-        else:
-            stdout, stderr = await asyncio.wait_for(
-                _communicate_observed(process, on_output, on_heartbeat, heartbeat_interval), timeout=timeout,
-            )
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-        if communication is not None:
-            communication.cancel()
-            await asyncio.gather(communication, return_exceptions=True)
+        if not await _session_ended(process, process.pid, _LEFTOVER_GRACE_SECONDS):
+            leftovers = [_process_label(pid) for pid in _session_members(process.pid)]
+            logger.warning("terminating %d process(es) left in the session", len(leftovers))
+            if session is not None:
+                session.leftovers.extend(leftovers)
+            await _terminate_process_group(process)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        # The pipes are still read while the session ends, so that what it
+        # wrote, including on SIGTERM, is not lost.
         await _terminate_process_group(process)
+        await asyncio.wait({communication}, timeout=_PARTIAL_DRAIN_SECONDS)
+        communication.cancel()
+        await asyncio.gather(communication, return_exceptions=True)
+        exc.partial_output = (bytes(captured[0]), bytes(captured[1]))
         raise
     return process.returncode, stdout, stderr
 
@@ -355,14 +406,13 @@ def _notify(on_output: OutputObserver | None, stream: str, text: str) -> None:
 
 
 async def _drain(
-    reader: asyncio.StreamReader, stream: str, on_output: OutputObserver | None,
+    reader: asyncio.StreamReader, stream: str, captured: bytearray, on_output: OutputObserver | None,
     activity: list[float] | None = None,
     output_activity: list[float] | None = None,
 ) -> bytes:
-    """Reads ``reader`` to EOF, returning every byte read and notifying
+    """Reads ``reader`` to EOF into ``captured``, notifying
     ``on_output`` line by line (plus the final unterminated fragment)."""
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    captured = bytearray()
     pending = ""
     while True:
         data = await reader.read(_READ_SIZE)
@@ -406,7 +456,8 @@ async def _heartbeat(
 
 
 async def _communicate_observed(
-    process: "asyncio.subprocess.Process", on_output: OutputObserver | None,
+    process: "asyncio.subprocess.Process", captured: tuple[bytearray, bytearray],
+    on_output: OutputObserver | None,
     on_heartbeat: HeartbeatObserver | None = None,
     heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     output_activity: list[float] | None = None,
@@ -415,8 +466,8 @@ async def _communicate_observed(
     started = time.monotonic()
     activity = [started]
     tasks = [
-        asyncio.ensure_future(_drain(process.stdout, "stdout", on_output, activity, output_activity)),
-        asyncio.ensure_future(_drain(process.stderr, "stderr", on_output, activity, output_activity)),
+        asyncio.ensure_future(_drain(process.stdout, "stdout", captured[0], on_output, activity, output_activity)),
+        asyncio.ensure_future(_drain(process.stderr, "stderr", captured[1], on_output, activity, output_activity)),
     ]
     beat = None
     if on_heartbeat is not None:
@@ -496,6 +547,9 @@ async def _session_ended(process: "asyncio.subprocess.Process", sid: int, timeou
             return True
         if time.monotonic() >= deadline:
             return False
+        if process.returncode is not None:
+            await asyncio.sleep(_TERMINATION_POLL_SECONDS)
+            continue
         try:
             await asyncio.wait_for(asyncio.shield(process.wait()), timeout=_TERMINATION_POLL_SECONDS)
         except asyncio.TimeoutError:

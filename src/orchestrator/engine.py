@@ -69,10 +69,10 @@ from orchestrator.delivery_reconciliation import (
     project_lock,
 )
 from orchestrator.worker_selector import NoEligibleWorkerError, WorkerSelectionRequest, WorkerSelector
-from orchestrator.engine_events import EngineEvent, FailureDiagnostic
+from orchestrator.engine_events import CheckDiagnostic, EngineEvent, FailureDiagnostic
 from orchestrator.git_governance import GitCommandError, GitGovernanceError, GitWorkItemStatus, GitWorkItemStore, LocalGitWorkspace
 from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE, REOPEN_NEXT_ACTION
-from orchestrator.execution_store import ExecutionStoreError
+from orchestrator.execution_store import ExecutionStatus, ExecutionStore, ExecutionStoreError
 from orchestrator.qa import QAError, QAVerdictStatus
 from orchestrator.wait import WaitStoreError
 from orchestrator.project_config import ProjectConfig, ProjectConfigError
@@ -94,6 +94,10 @@ from orchestrator.ralph_execution_engine import RalphExecutionEngineError, valid
 from orchestrator.release import ReleaseGateStatus, ReleaseStore
 from orchestrator.release_manager import ReleaseManager
 from orchestrator.validation import DeliveryStage, ValidationStore
+from orchestrator.updates import (
+    ChangeEvidence, FrontendInfo, Subject, UpdateItem, UpdateReport, UpdateStatus,
+)
+from orchestrator.updates import check_updates as _check_updates
 from orchestrator.worker_registry import UnknownWorkerError, WorkerRegistry, WorkerRegistryError
 
 DEFAULT_MAX_CYCLES = 50
@@ -373,6 +377,9 @@ class RunResult:
     #: ``post_merge`` commands. A failed one is a defect on the base branch:
     #: the merge stays, WorkItem statuses are untouched.
     post_merge: CampaignReport | None = None
+    #: Each QA command that did not pass during this call, in order, with the
+    #: bounded end of its output. ``recovered`` tells whether it passed later.
+    check_diagnostics: tuple[CheckDiagnostic, ...] = ()
 
 
 def delivery_blocked_message(exc: GitGovernanceError) -> str:
@@ -392,6 +399,16 @@ def _with_delivery_status(wi: WorkItem, git_store: GitWorkItemStore | None) -> W
         wi, status=WorkItemStatus.INTEGRATION_PENDING,
         blocked_reason=record.conflict_reason or "required Git integration has not been confirmed",
     )
+
+
+def _with_recovery(diagnostic: FailureDiagnostic, execution_store: ExecutionStore) -> FailureDiagnostic:
+    """Marks a stop that a later successful execution of the same WorkItem
+    overcame."""
+    executions = execution_store.list_for_task(diagnostic.work_item_id)
+    stopped = next((i for i, e in enumerate(executions) if e.execution_id == diagnostic.execution_id), None)
+    if stopped is None or not any(e.status is ExecutionStatus.SUCCEEDED for e in executions[stopped + 1:]):
+        return diagnostic
+    return replace(diagnostic, recovered=True)
 
 
 class OrchestratorEngine:
@@ -448,6 +465,16 @@ class OrchestratorEngine:
             config, worker_registry=worker_registry,
             provider_adapters=provider_adapters, subprocess_runner=subprocess_runner,
         )
+
+    @staticmethod
+    def check_updates(frontend: FrontendInfo | None = None) -> UpdateReport:
+        """Available updates, with their source (``docs/UPDATES_CYCLE.md``).
+
+        Needs no project. Bounded to a few seconds, cached for 24 hours, never
+        raises for a network error, downloads and installs nothing; the
+        operator may opt out (``UpdateReport.enabled`` is then ``False``).
+        ``frontend`` describes the caller; the engine never imports it."""
+        return _check_updates(frontend)
 
     def validate(self) -> ProjectSnapshot:
         """Loads/validates the configuration and its worker registry; no
@@ -938,6 +965,7 @@ class OrchestratorEngine:
             commands=campaign_commands(self._config, stage), workspace=self._config.project.workspace,
             head_sha=head_sha, rerun=rerun, only_unrecorded=only_unrecorded,
             on_command=None if on_event is None else observe,
+            tmp_base=self._config.exec_tmp_base,
         )
 
     def _post_merge(
@@ -1205,6 +1233,7 @@ class OrchestratorEngine:
         mvp_id = self._config.mvp.id
         events: list[EngineEvent] = []
         diagnostics: list[FailureDiagnostic] = []
+        checks: list[CheckDiagnostic] = []
         cycles_run = 0
         reached_max_cycles = False
 
@@ -1255,6 +1284,7 @@ class OrchestratorEngine:
                 break
             if result.failure_diagnostic is not None:
                 diagnostics.append(result.failure_diagnostic)
+            checks.extend(result.check_diagnostics)
             event = self._event_from_result(result)
             events.append(event)
             if on_event is not None:
@@ -1266,6 +1296,7 @@ class OrchestratorEngine:
             reached_max_cycles = True
 
         final_items = current_items()
+        completed = {wi.work_item_id for wi in final_items if wi.status is WorkItemStatus.COMPLETED}
         work_items = tuple(
             WorkItemSnapshot(work_item_id=wi.work_item_id, status=wi.status.value, blocked_reason=wi.blocked_reason)
             for wi in final_items
@@ -1276,8 +1307,9 @@ class OrchestratorEngine:
             reached_max_cycles=reached_max_cycles,
             work_items=work_items,
             events=tuple(events),
-            diagnostics=tuple(diagnostics),
+            diagnostics=tuple(_with_recovery(d, runtime.execution_store) for d in diagnostics),
             post_merge=post_merge,
+            check_diagnostics=tuple(replace(c, recovered=c.work_item_id in completed) for c in checks),
         )
 
     def _event_from_result(self, result: Any) -> EngineEvent:

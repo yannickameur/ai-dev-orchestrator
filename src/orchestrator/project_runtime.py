@@ -271,8 +271,9 @@ class ProjectRuntime:
                 execution_store, clock=clock, permission_mode=config.execution.permission_mode,
                 default_permission_mode=ExecutionPermissionMode.STANDARD,
                 subprocess_runner=subprocess_runner, local_supervisor=supervisor,
+                tmp_base=config.exec_tmp_base,
             )
-            gate_runner = QualityGateRunner(validation_store, clock=clock)
+            gate_runner = QualityGateRunner(validation_store, clock=clock, tmp_base=config.exec_tmp_base)
             qa_engine = InternalQAEngine(validation_store=validation_store, gate_runner=gate_runner, clock=clock)
             validation_store.set_project_commands(config.project.id, list(config.qa_commands))
 

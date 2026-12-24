@@ -29,6 +29,7 @@ from orchestrator.validation import (
     ValidationResult,
     ValidationStatus,
     ValidationStore,
+    output_tail,
 )
 
 Clock = Callable[[], datetime]
@@ -41,7 +42,7 @@ RELEASE_RESULT_MAX_AGE = timedelta(hours=24)
 MISSING = "missing"
 EXPIRED = "expired"
 
-_OUTPUT_TAIL_CHARS = 600
+_OUTPUT_TAIL_CHARS = 1200
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,11 +100,14 @@ def _campaign_id(project_id: str, stage: DeliveryStage) -> str:
 
 
 def _outcome(command: ValidationCommand, result: ValidationResult, *, reused: bool) -> CampaignCommandOutcome:
-    output = "" if result.status is ValidationStatus.PASSED else f"{result.stdout}\n{result.stderr}".strip()
+    output = (
+        "" if result.status is ValidationStatus.PASSED
+        else output_tail(result.stdout, result.stderr, _OUTPUT_TAIL_CHARS)
+    )
     return CampaignCommandOutcome(
         command_id=command.validation_id, required=command.required, status=result.status.value,
         reused=reused, finished_at=result.finished_at.isoformat(), duration_ms=result.duration_ms,
-        exit_code=result.exit_code, output=output[-_OUTPUT_TAIL_CHARS:],
+        exit_code=result.exit_code, output=output,
     )
 
 
@@ -155,6 +159,7 @@ async def run_campaign(
     rerun: bool = False, only_unrecorded: bool = False,
     on_command: Callable[[str, CampaignCommandOutcome | None], None] | None = None,
     clock: Clock | None = None,
+    tmp_base: Path | None = None,
 ) -> CampaignReport:
     """Plays what has no usable PASS for ``head_sha``, in configured order.
 
@@ -167,7 +172,7 @@ async def run_campaign(
     resumes with what is left. An interrupted command is recorded as
     ``skipped``: it never leaves an older PASS standing in for it."""
     clock = clock or (lambda: datetime.now(timezone.utc))
-    runner = QualityGateRunner(store, clock=clock)
+    runner = QualityGateRunner(store, clock=clock, tmp_base=tmp_base)
     campaign_id = _campaign_id(project_id, stage)
     outcomes: list[CampaignCommandOutcome] = []
     problem: str | None = None
@@ -199,10 +204,10 @@ async def run_campaign(
         run_id = uuid.uuid4().hex
         started_at = clock()
 
-        def unusable(reason: str, status: ValidationStatus = ValidationStatus.ERROR) -> ValidationResult:
+        def unusable(reason: str) -> ValidationResult:
             return ValidationResult(
                 validation_run_id=run_id, validation_id=command.validation_id, kind=command.kind,
-                required=command.required, argv=command.argv, status=status,
+                required=command.required, argv=command.argv, status=ValidationStatus.ERROR,
                 started_at=started_at, finished_at=clock(), stderr=reason, git_sha=head_sha,
             )
 
@@ -210,8 +215,9 @@ async def run_campaign(
             on_command(command.validation_id, None)
         try:
             result = await runner.run_command(run_id, command, Path(workspace))
-        except asyncio.CancelledError:
-            persist(run_id, command, unusable("interrupted before completion", ValidationStatus.SKIPPED))
+        except asyncio.CancelledError as exc:
+            interrupted = runner.interrupted_result(run_id, command, exc, started_at=started_at)
+            persist(run_id, command, replace(interrupted, git_sha=head_sha))
             raise
         except OSError as exc:
             result = unusable(f"could not run the command: {exc}")

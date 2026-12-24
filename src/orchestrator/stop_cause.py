@@ -3,9 +3,9 @@
 Pure and evidence-driven (hotfix #58): the cause is derived only from the
 persisted ``ExecutionResult`` — execution status, attributed Ralph events and
 Ralph's own ``loop.terminate`` payload — never from an agent's prose or from
-``exit_code`` alone. Provider quota exhaustion is deliberately *not* detected
-here: ``WorkerSelector``/``QuotaManager`` own provider truth and exclude an
-exhausted provider when the recovery attempt re-selects a worker.
+``exit_code`` alone. A quota refusal is only known from the backend's structured
+code (``ExecutionResult.quota_refusal``), never inferred here; ``QuotaManager``
+then excludes that provider when the recovery attempt re-selects a worker.
 """
 
 from __future__ import annotations
@@ -50,6 +50,8 @@ class StopCause(str, Enum):
     #: An attributed, valid ``work.failed``: a genuine business failure.
     EXPLICIT_FAILURE = "explicit_failure"
     LOCAL_CLEANUP_UNVERIFIED = "local_cleanup_unverified"
+    #: The provider refused on quota: nothing was proven about the work.
+    QUOTA_REFUSED = "quota_refused"
 
     @property
     def recoverable(self) -> bool:
@@ -59,6 +61,8 @@ class StopCause(str, Enum):
 def classify_stop(result: ExecutionResult) -> StopCause:
     if result.cleanup_unverified:
         return StopCause.LOCAL_CLEANUP_UNVERIFIED
+    if result.quota_refusal is not None:
+        return StopCause.QUOTA_REFUSED
     if result.record.status is ExecutionStatus.INTERRUPTED:
         if result.interruption_reason == "inactivity":
             return StopCause.INACTIVITY

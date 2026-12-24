@@ -30,6 +30,7 @@ from orchestrator.validation import (
     ValidationStatus,
     ValidationStore,
     ValidationTimeoutError,
+    output_tail,
 )
 
 UTC_NOW = datetime(2026, 9, 12, 15, 0, tzinfo=timezone.utc)
@@ -728,3 +729,74 @@ class TestEnvironmentEvidence:
         reopened = ValidationStore(db_path, clock=lambda: UTC_NOW)
         reopened.set_project_commands("proj-1", [_cmd()])
         assert reopened.get_project_commands("proj-1") == (_cmd(),)
+
+
+class TestCutAndLongOutput:
+    """A cut or long check keeps what explains it."""
+
+    _HANGING = (
+        "import os, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "open('child.pid', 'w').write(str(child.pid))\n"
+        "print('collected 3 tests', flush=True)\n"
+        "print('device not ready', file=sys.stderr, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+
+    @staticmethod
+    def _gone(pid: int) -> bool:
+        try:
+            with open(f"/proc/{pid}/stat") as handle:
+                return handle.read().rsplit(")", 1)[1].split()[0] == "Z"
+        except FileNotFoundError:
+            return True
+
+    def test_a_timeout_persists_the_output_and_leaves_no_process(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        store.set_project_commands("p", [_cmd(argv=(PY, "-c", self._HANGING), timeout_seconds=1.0)])
+        asyncio.run(_runner(store).run_gate(project_id="p", cwd=tmp_path))
+
+        (result,) = store.get_gate_result("run-1").results
+        assert result.status is ValidationStatus.TIMEOUT
+        assert result.stdout == "collected 3 tests\n"
+        assert result.stderr == "device not ready\n"
+        assert self._gone(int((tmp_path / "child.pid").read_text()))
+
+    def test_a_cancelled_gate_records_the_command_as_skipped_with_its_output(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        store.set_project_commands("p", [_cmd(argv=(PY, "-c", self._HANGING), timeout_seconds=30.0)])
+
+        async def _drive() -> None:
+            task = asyncio.create_task(_runner(store).run_gate(project_id="p", cwd=tmp_path))
+            while not (tmp_path / "child.pid").exists():
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.3)
+            task.cancel()
+            await task
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(_drive())
+        (result,) = store.get_gate_result("run-1").results
+        assert result.status is ValidationStatus.SKIPPED
+        assert result.stdout == "collected 3 tests\n"
+        assert result.stderr == "interrupted before completion\ndevice not ready\n"
+        assert not store.get_gate_result("run-1").passed
+        assert self._gone(int((tmp_path / "child.pid").read_text()))
+
+    def test_a_long_output_keeps_its_start_and_its_last_line(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        script = "print('first line'); print('x' * 20000); print('FAILED test_last'); raise SystemExit(1)"
+        store.set_project_commands("p", [_cmd(argv=(PY, "-c", script))])
+        asyncio.run(_runner(store).run_gate(project_id="p", cwd=tmp_path))
+
+        (result,) = store.get_gate_result("run-1").results
+        assert len(result.stdout) == 4000
+        assert result.stdout.startswith("first line\n")
+        assert result.stdout.endswith("FAILED test_last\n")
+        assert "\n...<truncated>...\n" in result.stdout
+
+    def test_the_tail_of_both_streams_keeps_the_failures_of_each(self) -> None:
+        tail = output_tail("a" * 5000 + "FAILED", "b" * 5000 + "boom", 300)
+        assert len(tail) == 300
+        assert "FAILED\n" in tail and tail.endswith("boom")
+        assert output_tail("", "only\n", 300) == "only"

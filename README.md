@@ -145,4 +145,6 @@ Voir [`SECURITY.md`](SECURITY.md) pour signaler une vulnérabilité
 - [docs/QA_GOVERNANCE.md](docs/QA_GOVERNANCE.md) — contrat de QA gouvernée
   (QA par WorkItem, campagnes après fusion et de release)
 - [Contrats d'événements et de Ralph](docs/ENGINE_EVENTS.md)
+- [docs/UPDATES_CYCLE.md](docs/UPDATES_CYCLE.md) — signalement des mises à jour
+  (`check_updates()`, cache 24 h, désactivation ; rien n'est installé)
 - [docs/ADAPTIVE_EXECUTION.md](docs/ADAPTIVE_EXECUTION.md) — sélection adaptative worker/profil

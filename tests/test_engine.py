@@ -2017,3 +2017,25 @@ class TestDynamicAvailability:
         assert snapshot.reset_at == ()  # unknown stays unknown in status as in the engine's decision
         with pytest.raises(EngineNoEligibleWorkerError, match="anthropic: quota_exhausted"):
             engine.run()
+
+
+class TestRecoveredStops:
+    """A stop that a later execution overcame is not an open failure."""
+
+    def test_a_resumed_stop_is_marked_recovered(self, tmp_path: Path) -> None:
+        engine = _open_engine(tmp_path, [
+            {"topic": "loop.terminate", "payload": _MAX_ITERATIONS_TERMINATE, "exit_code": 2},
+            {"topic": "work.completed", "mutate": _commit_action("f.py", "x = 1\n", "DEV A")},
+            {"topic": "work.completed"},
+        ])
+        result = engine.run()
+        assert result.work_items[0].status == "completed"
+        (diagnostic,) = result.diagnostics
+        assert diagnostic.phase == "dev_a" and diagnostic.recovered
+
+    def test_a_stop_still_open_is_not_recovered(self, tmp_path: Path) -> None:
+        engine = _open_engine(tmp_path, [
+            {"topic": "loop.terminate", "payload": _MAX_ITERATIONS_TERMINATE, "exit_code": 2},
+        ])
+        (diagnostic,) = engine.run(max_cycles=1).diagnostics
+        assert not diagnostic.recovered

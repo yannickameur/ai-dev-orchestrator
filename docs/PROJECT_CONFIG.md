@@ -155,6 +155,7 @@ execution:
     timeout_seconds: 900       # initial budget of DEV A, DEV B, DEV FIX
     extension_seconds: 300     # added only on new progress
     max_extensions: 2          # 0 disables extensions
+  # tmp_dir: /var/tmp/aido     # optional — see "Private TMPDIR"
 
 git:
   base_branch: main            # optional, defaults to "main"
@@ -318,6 +319,27 @@ quality tier, and worker exclusions still apply. A reviewer always has a
 different `worker_id` from the author. When no eligible preferred worker
 remains, selection falls back to the existing cloud pool. A hard
 `require_distinct_provider_for_review` policy still takes precedence.
+
+## Private TMPDIR
+
+Every QA command and every worker execution gets its own `TMPDIR`, created
+under `execution.tmp_dir` (outside the workspace; default `<state_dir>/tmp`,
+on disk rather than a memory-backed `/tmp`). A command that sets `TMPDIR`
+itself, for example `["env", "TMPDIR=/srv/scratch", "make", "test"]`, keeps
+its value.
+
+When it ends, processes still alive in the session the engine launched are
+reported and terminated, so a build daemon started by a command does not
+outlive it. The private directory is then removed. It is kept, and reported,
+when a session process survives or it cannot be removed. The engine never
+purges, ages out or pattern-deletes anything, and symlinks are not followed.
+A cleanup problem is logged, appended to the command's stderr or emitted as
+`execution.cleanup`; it never changes a verdict.
+
+Limits: a process that moved to another session (`setsid`) is neither seen nor
+terminated, and a tool that ignores `TMPDIR` writes where it likes. Unix socket
+paths are limited to about 107 bytes: set a short `execution.tmp_dir` if a tool
+creating sockets under `TMPDIR` fails on a long state path.
 
 ## DEV time budget
 

@@ -89,20 +89,21 @@ import stat
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 
 from orchestrator.dev_budget import INACTIVITY_TIMEOUT_SECONDS
 from orchestrator.execution_policy import ExecutionPermissionMode, PermissionPolicyConflictError, resolve_permission_mode
 from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
 from orchestrator.local_inference import LocalAdmissionError, LocalCleanupError, LocalInferenceSupervisor
+from orchestrator.exec_tmp import ExecutionTmp
 from orchestrator.posix_subprocess import (
-    DeadlineExtension, HeartbeatObserver, OutputObserver, SubprocessInactivityError, TimedObservation,
-    run_in_new_process_group,
+    DeadlineExtension, HeartbeatObserver, OutputObserver, SessionReport, SubprocessInactivityError,
+    TimedObservation, run_in_new_process_group,
 )
 from orchestrator.progress_evidence import ProgressEvidence
 from orchestrator.qa_protection import hash_file
@@ -606,6 +607,11 @@ class ExecutionResult:
     #: budget that allowed some stopped it (``no_new_progress``/``max_extensions``).
     deadline_extensions: int = 0
     deadline_stop_reason: str | None = None
+    #: Structured code of a provider quota refusal that stopped this execution.
+    quota_refusal: str | None = None
+    #: What ending this execution took: leftover processes terminated, private
+    #: ``TMPDIR`` kept. Observational only.
+    cleanup_notes: tuple[str, ...] = ()
 
 
 def parse_ralph_events(lines: Sequence[str]) -> list[RalphEvent]:
@@ -1260,6 +1266,44 @@ class _CodexActivityBridge:
         """Number of valid Codex events the bridge has seen (the marker's size)."""
         return self.marker.stat().st_size
 
+    def refusal(self) -> str | None:
+        """The structured quota refusal code the bridge reported, if any."""
+        try:
+            return Path(f"{self.marker}-refusal").read_text(encoding="ascii") or None
+        except (OSError, UnicodeDecodeError):
+            return None
+
+
+#: How often a running execution is checked for a quota refusal.
+_REFUSAL_POLL_SECONDS = 0.2
+
+
+class _QuotaRefused(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+async def _run_until_refused(
+    run: Coroutine[object, object, tuple[int, bytes, bytes]], refusal: Callable[[], str | None],
+) -> tuple[int, bytes, bytes]:
+    """Awaits ``run``, ending its whole session as soon as ``refusal`` reports a
+    code: the loop stops at the first refusal instead of using its iterations."""
+    task = asyncio.ensure_future(run)
+    try:
+        while not task.done() and refusal() is None:
+            await asyncio.wait({task}, timeout=_REFUSAL_POLL_SECONDS)
+    finally:
+        if not task.done():
+            task.cancel()  # terminates the process session before returning
+            await asyncio.gather(task, return_exceptions=True)
+    code = refusal()
+    if code is not None:
+        if not task.cancelled():
+            task.exception()  # retrieved: the refusal is the outcome, whatever Ralph did
+        raise _QuotaRefused(code)
+    return task.result()
+
 
 def _prepare_codex_bridge(runtime_dir: Path, request: ExecutionRequest) -> _CodexActivityBridge | None:
     """Arms the bridge for provider ``openai`` + backend ``codex`` only.
@@ -1300,6 +1344,7 @@ async def _default_subprocess_runner(
     activity_probe: Callable[[], int] | None = None,
     observation: TimedObservation | None = None,
     extension: DeadlineExtension | None = None,
+    session: SessionReport | None = None,
 ) -> tuple[int, bytes, bytes]:
     """``env`` is keyword-only with a ``None`` default so this remains a
     drop-in ``SubprocessRunner`` (3 positional args) for any caller
@@ -1339,6 +1384,8 @@ async def _default_subprocess_runner(
         extra["observation"] = observation
     if extension is not None:
         extra["extension"] = extension  # refused below if no silence window is armed
+    if session is not None:
+        extra["session"] = session
     child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     child_env.pop("AIDO_DEV_DEADLINE_DIR", None)
     try:
@@ -1466,7 +1513,11 @@ class RalphExecutionEngine:
         output_observer: OutputObserver | None = None,
         local_supervisor: LocalInferenceSupervisor | None = None,
         default_permission_mode: ExecutionPermissionMode | None = None,
+        tmp_base: Path | None = None,
     ) -> None:
+        # Each real worker gets a private TMPDIR under ``tmp_base``; an
+        # injected runner launches nothing the engine could clean up.
+        self._tmp_base = tmp_base if subprocess_runner is None else None
         # Optional progressive observation (P21-01): `(stream, text)`
         # per output line while the worker runs. Absent = old behavior.
         self._output_observer = _guard_observer(output_observer)
@@ -1483,6 +1534,21 @@ class RalphExecutionEngine:
         return resolve_permission_mode(self._permission_mode, worker.permission_mode, self._default_permission_mode)
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
+        """``_execute`` within this execution's own private ``TMPDIR``."""
+        if self._tmp_base is None:
+            return await self._execute(request, None)
+        try:
+            tmp = ExecutionTmp(self._tmp_base)
+        except OSError as exc:
+            raise RalphLaunchError(f"could not create a private TMPDIR under {self._tmp_base}: {exc}") from exc
+        notes: tuple[str, ...] = ()
+        try:
+            result = await self._execute(request, tmp)
+        finally:
+            notes = tmp.close()
+        return replace(result, cleanup_notes=notes) if notes else result
+
+    async def _execute(self, request: ExecutionRequest, tmp: ExecutionTmp | None) -> ExecutionResult:
         """Runs one Worker via Ralph. ``request.worker``'s Git identity
         (see ``_worker_git_identity_env``) is passed to ``_run_subprocess``
         as an ``env`` mapping scoped to this one subprocess only — never
@@ -1560,6 +1626,8 @@ class RalphExecutionEngine:
                         # `subprocess_runner` stays a plain 3-arg runner
                         # unless an output observer is explicitly set.
                         env = _worker_git_identity_env(request.worker)
+                        if tmp is not None:
+                            env["TMPDIR"] = str(tmp.path)
                         timed = {"observation": request.observation} if request.observation is not None else {}
                         if bridge is not None:
                             env["PATH"] = bridge.path_value()
@@ -1605,10 +1673,15 @@ class RalphExecutionEngine:
                             except OSError as exc:
                                 raise LocalAdmissionError("inference supervisor could not start") from exc
                         else:
-                            exit_code, stdout, stderr = await _default_subprocess_runner(
+                            if tmp is not None:
+                                timed["session"] = tmp.session
+                            launch = _default_subprocess_runner(
                                 args, request.workspace, request.timeout_seconds, env=env,
                                 on_output=on_output, on_heartbeat=heartbeat, **timed,
                                 **({"activity_probe": bridge.activity} if bridge is not None else {}),
+                            )
+                            exit_code, stdout, stderr = await (
+                                launch if bridge is None else _run_until_refused(launch, bridge.refusal)
                             )
                     elif (observer is not None and _accepts_on_output(self._run_subprocess)) or (
                         heartbeat is not None and _accepts_kwarg(self._run_subprocess, "on_heartbeat")
@@ -1634,10 +1707,24 @@ class RalphExecutionEngine:
                         stderr=str(exc), last_output=str(exc), last_output_stream="stderr",
                     )
                 except LocalCleanupError as exc:
+                    if tmp is not None:
+                        tmp.keep_reason = "local inference cleanup is unverified"
                     updated = self._execution_store.mark_failed(request.execution_id, finished_at=self._clock())
                     return ExecutionResult(
                         record=updated, cleanup_unverified=True, stderr=str(exc),
                         last_output=str(exc), last_output_stream="stderr",
+                    )
+                except _QuotaRefused as exc:
+                    updated = self._execution_store.mark_interrupted(
+                        request.execution_id, ralph_loop_id=_read_ralph_loop_id(request.workspace),
+                        finished_at=self._clock(),
+                    )
+                    untracked_changes = _diff_untracked_files(
+                        untracked_before, _list_untracked_files_with_hashes(request.workspace)
+                    )
+                    return ExecutionResult(
+                        record=updated, untracked_changes=untracked_changes,
+                        interruption_reason="quota_refused", quota_refusal=exc.code,
                     )
                 except RalphTimeoutError as exc:
                     if public_filter is not None:
