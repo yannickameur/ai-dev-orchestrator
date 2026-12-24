@@ -268,7 +268,10 @@ def _build_failure_diagnostic(
     exit_part = f"exit_code={result.exit_code}" if result.exit_code is not None else "exit_code unknown"
     summary = f"{termination}; {outcome}; {exit_part}."
     if result.record.status is ExecutionStatus.INTERRUPTED:
-        summary = f"Execution interrupted ({result.interruption_reason or 'timeout or cancellation'}); {summary}"
+        cause = result.interruption_reason or "timeout or cancellation"
+        if result.deadline_stop_reason is not None:
+            cause += f": {result.deadline_stop_reason} after {result.deadline_extensions} extension(s)"
+        summary = f"Execution interrupted ({cause}); {summary}"
     return FailureDiagnostic(
         work_item_id=work_item_id, phase=phase, execution_id=result.record.execution_id,
         worker_id=worker.worker_id, worker_display_name=worker.display_name,
@@ -503,6 +506,8 @@ class MVPManager:
         clock: Clock | None = None,
         id_factory: IdFactory | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        timeout_extension_seconds: float = 0.0,
+        max_timeout_extensions: int = 0,
         max_stop_recoveries: int = DEFAULT_MAX_STOP_RECOVERIES,
         recovery_budget_seconds: float = DEFAULT_RECOVERY_BUDGET_SECONDS,
     ) -> None:
@@ -513,6 +518,8 @@ class MVPManager:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._id_factory = id_factory or _default_id_factory
         self._timeout_seconds = timeout_seconds
+        self._timeout_extension_seconds = timeout_extension_seconds
+        self._max_timeout_extensions = max_timeout_extensions
         self._max_stop_recoveries = max_stop_recoveries
         self._recovery_budget_seconds = recovery_budget_seconds
         self._wait_store = wait_store
@@ -876,6 +883,12 @@ class MVPManager:
         qualification = profile.local_qualification if worker.provider == "ollama" else None
         if qualification is not None:
             timeout_seconds = min(timeout_seconds, qualification.timeout_seconds)
+        # A local worker's qualified limit is never extended.
+        max_extensions = 0 if worker.provider == "ollama" else self._max_timeout_extensions
+
+        def observe_deadline(kind: str, payload: dict) -> None:
+            if on_event is not None:
+                deliver(f"execution.{kind}", payload)
 
         request = ExecutionRequest(
             execution_id=execution_id, task_id=work_item.work_item_id, worker=worker,
@@ -884,6 +897,8 @@ class MVPManager:
             failure_topics=frozenset({FAILURE_TOPIC}), timeout_seconds=timeout_seconds,
             model=model, reasoning_effort=reasoning_effort,
             output_observer=observe_output, heartbeat_observer=observe_heartbeat,
+            extension_seconds=self._timeout_extension_seconds, max_extensions=max_extensions,
+            deadline_observer=observe_deadline,
             observation=(
                 dev_deadline_observation(phase, execution_id, project.workspace)
                 if timeout_seconds == DEFAULT_TIMEOUT_SECONDS else None

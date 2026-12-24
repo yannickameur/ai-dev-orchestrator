@@ -29,6 +29,11 @@ workers:
 
 execution:
   permission_mode: standard
+  # Optional DEV A/B time budget (these are the defaults).
+  dev_budget:
+    timeout_seconds: 900
+    extension_seconds: 300
+    max_extensions: 2     # 0 disables extensions
 
 git:
   base_branch: main

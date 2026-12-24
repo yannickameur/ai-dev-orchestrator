@@ -80,6 +80,45 @@ ActivityProbe = Callable[[], int]
 _PROBE_CALL_TIMEOUT_SECONDS = 5.0
 
 
+#: Upper bound for one progress check (it may run ``git`` on the workspace).
+_PROGRESS_CALL_TIMEOUT_SECONDS = 30.0
+
+
+class DeadlineExtension(NamedTuple):
+    """Bounded postponements of the absolute limit, each earned by new progress.
+
+    ``progressed`` answers "anything new since the previous call?" and runs off
+    the event loop. ``on_decision`` receives ``(reason, used, elapsed)``, where
+    ``reason`` is ``None`` for a granted extension, else why the run stops."""
+
+    seconds: float
+    max_count: int
+    progressed: Callable[[], bool]
+    on_decision: Callable[[str | None, int, float], None]
+
+
+async def _check_progress(extension: DeadlineExtension, silence_left: float) -> bool:
+    """Fail-closed: an error, a late or a non-``True`` answer earns nothing.
+
+    Never waits past the end of the silence window: reading evidence must not
+    keep a silent process alive."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(extension.progressed),
+            timeout=max(min(_PROGRESS_CALL_TIMEOUT_SECONDS, silence_left), 0.01),
+        ) is True
+    except Exception as exc:  # type only: a message may name workspace files
+        logger.warning("progress check failed (%s); no extension", type(exc).__name__)
+        return False
+
+
+def _decide(extension: DeadlineExtension, reason: str | None, used: int, elapsed: float) -> None:
+    try:
+        extension.on_decision(reason, used, elapsed)
+    except Exception as exc:  # observational only
+        logger.warning("deadline observer failed (%s); ignored", type(exc).__name__)
+
+
 class TimedObservation(NamedTuple):
     after_seconds: float
     observe: Callable[[float], None]
@@ -148,6 +187,7 @@ async def run_in_new_process_group(
     activity_probe: ActivityProbe | None = None,
     probe_interval: float = 60.0,
     observation: TimedObservation | None = None,
+    extension: DeadlineExtension | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Runs ``argv`` in its own POSIX session/process group
     (``start_new_session=True``) so the whole group — not just the
@@ -186,7 +226,9 @@ async def run_in_new_process_group(
       ``activity_probe`` is given — a strict advance of that probe's counter;
     - the silence window (``inactivity_timeout``): sliding, renewed only by
       proof of worker output;
-    - the absolute limit (``timeout``): never extended by anything.
+    - the absolute limit (``timeout``): never extended by activity. Only an
+      ``extension`` postpones it, on *new progress*, a bounded number of
+      times; it requires ``inactivity_timeout``, which stays in force.
 
     ``activity_probe`` is read at most once per ``probe_interval`` and only
     while the process runs; it requires ``inactivity_timeout``.
@@ -199,6 +241,8 @@ async def run_in_new_process_group(
         raise ValueError("activity_probe requires inactivity_timeout")
     if probe_interval <= 0:
         raise ValueError("probe_interval must be positive")
+    if extension is not None and inactivity_timeout is None:
+        raise ValueError("extension requires inactivity_timeout")
     process = await asyncio.create_subprocess_exec(
         *argv, cwd=str(cwd), env=dict(env) if env is not None else None,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -217,6 +261,10 @@ async def run_in_new_process_group(
             deadline = started + timeout
             probe_state = _ProbeState(activity_probe) if activity_probe is not None else None
             next_probe = started
+            used_extensions = 0
+            # Progress older than this is absorbed, not counted: an extension
+            # needs something new within the last ``extension.seconds``.
+            checkpoint = max(started, deadline - extension.seconds) if extension is not None else None
             while True:
                 now = time.monotonic()
                 if (
@@ -231,7 +279,36 @@ async def run_in_new_process_group(
                         deadline, output_activity[0] + inactivity_timeout,
                     ):
                         output_activity[0] = now
+                if checkpoint is not None and checkpoint <= now < deadline:
+                    checkpoint = None
+                    await _check_progress(extension, output_activity[0] + inactivity_timeout - now)
+                    continue  # re-read the clock: the check takes time
                 if now >= deadline:
+                    if extension is not None and not communication.done() and process.returncode is None:
+                        if now >= output_activity[0] + inactivity_timeout:
+                            raise SubprocessInactivityError
+                        reason = "max_extensions"
+                        if used_extensions < extension.max_count:
+                            reason = "no_new_progress"
+                            progressed = await _check_progress(
+                                extension, output_activity[0] + inactivity_timeout - now,
+                            )
+                            # The check took time: re-read the process, then the clock.
+                            if process.returncode is not None and not communication.done():
+                                await asyncio.wait({communication}, timeout=1.0)
+                            if communication.done():  # finished meanwhile: keep its result
+                                stdout, stderr = communication.result()
+                                break
+                            now = time.monotonic()
+                            if now >= output_activity[0] + inactivity_timeout:
+                                raise SubprocessInactivityError
+                            if progressed and process.returncode is None:
+                                used_extensions += 1
+                                deadline += extension.seconds
+                                checkpoint = None  # that check opened the next window
+                                _decide(extension, None, used_extensions, now - started)
+                                continue
+                        _decide(extension, reason, used_extensions, now - started)
                     raise asyncio.TimeoutError
                 if now >= output_activity[0] + inactivity_timeout:
                     raise SubprocessInactivityError
@@ -239,6 +316,8 @@ async def run_in_new_process_group(
                     stdout, stderr = communication.result()
                     break
                 wake = min(deadline, output_activity[0] + inactivity_timeout)
+                if checkpoint is not None:
+                    wake = min(wake, checkpoint)
                 if observation is not None and process.returncode is None:
                     due = started + observation.after_seconds
                     if now >= due:

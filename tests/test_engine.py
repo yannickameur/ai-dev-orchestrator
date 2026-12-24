@@ -35,6 +35,7 @@ from orchestrator.engine import (
     ProjectStatusSnapshot,
 )
 from dataclasses import replace
+from orchestrator.ralph_execution_engine import RalphExecutionEngine
 from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.git_governance import LocalGitWorkspace
 from orchestrator.project_state import ProjectStateStore
@@ -1312,6 +1313,42 @@ class TestEngineLibraryBoundaryIntegration:
         assert result.work_items[0].status == "completed"
         assert not (tmp_path / "workers.yaml").exists()
         assert not (tmp_path / "aido.yaml").exists()
+
+
+class TestDevBudgetWiring:
+    """The project's DEV budget reaches DEV A and DEV B, and nothing else."""
+
+    @pytest.mark.parametrize("budget, expected", [
+        (None, (900, 300, 2)),
+        ("{timeout_seconds: 1500, extension_seconds: 300}", (1500, 300, 2)),
+        ("{max_extensions: 0}", (900, 300, 0)),
+    ])
+    def test_budget_and_deadline_events(self, tmp_path: Path, monkeypatch, budget, expected) -> None:
+        path = _write_config(tmp_path)
+        if budget is not None:
+            path.write_text(path.read_text().replace("execution:\n", f"execution:\n  dev_budget: {budget}\n", 1))
+        requests = []
+        execute = RalphExecutionEngine.execute
+
+        async def spy(self, request):
+            requests.append(request)
+            request.deadline_observer("deadline_extended", {"extensions": 1})
+            return await execute(self, request)
+
+        monkeypatch.setattr(RalphExecutionEngine, "execute", spy)
+        engine = OrchestratorEngine.open(
+            str(path), provider_adapters={"anthropic": _FakeAdapter(available=True)},
+            subprocess_runner=_two_step_runner(),
+        )
+        assert engine.validate().dev_budget.startswith(f"{expected[0]}s")
+        events = []
+        engine.run(on_event=events.append)
+
+        assert [(r.timeout_seconds, r.extension_seconds, r.max_extensions) for r in requests] == [expected] * 2
+        extended = [e for e in events if e.kind == "execution.deadline_extended"]
+        assert [(e.phase, e.payload) for e in extended] == [
+            ("dev_a", {"extensions": 1}), ("dev_b", {"extensions": 1}),
+        ]
 
 
 def _claude_ndjson(text: str) -> str:

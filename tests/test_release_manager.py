@@ -147,6 +147,21 @@ class TestWorkItemCompletionCheck:
         assert "wi-a" in completion_check.related_ids
 
 
+class TestCancelledWorkItem:
+    def test_a_cancelled_work_item_does_not_block_the_release(self, tmp_path: Path) -> None:
+        project_store, *rest = _stores(tmp_path)
+        _seed(project_store, tmp_path, ["wi-a", "wi-b"])
+        _complete(project_store, "wi-a")
+        project_store.refresh_readiness("mvp-1")
+        project_store.mark_work_item_cancelled("wi-b", reason="delivered outside the engine")
+
+        release = _manager((project_store, *rest)).attempt_release("proj-1", "mvp-1")
+
+        assert release.status is ReleaseGateStatus.PASSED
+        completion = next(c for c in release.checks if c.check_id == "all-work-items-completed")
+        assert completion.summary == "1/1 work items completed"
+
+
 class TestQualityGateCheck:
     def test_required_validation_passed_allows_release(self, tmp_path: Path) -> None:
         project_store, execution_store, validation_store, handoff_store, release_store, activity_store = _stores(tmp_path)

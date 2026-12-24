@@ -151,6 +151,10 @@ workers:
 
 execution:
   permission_mode: standard    # standard | unrestricted — see below
+  dev_budget:                  # optional — see "DEV time budget"
+    timeout_seconds: 900       # initial budget of DEV A, DEV B, DEV FIX
+    extension_seconds: 300     # added only on new progress
+    max_extensions: 2          # 0 disables extensions
 
 git:
   base_branch: main            # optional, defaults to "main"
@@ -268,6 +272,18 @@ shape used elsewhere in this project, never a second, parallel concept.
 `argv` is always a list of strings, executed with `shell=False` — never a
 shell string.
 
+An entry may add `stage: workitem | post_merge | release` (default
+`workitem`, the pre-merge gate). Command ids are unique across stages, and a
+file using a later stage must keep at least one required `workitem` command.
+See [Delivery stages and campaigns](QA_GOVERNANCE.md#delivery-stages-and-campaigns).
+
+```yaml
+qa:
+  - {id: fast, kind: unit_test, argv: ["./scripts/test-fast.sh"], timeout_seconds: 600}
+  - {id: smoke, kind: smoke, argv: ["./scripts/smoke.sh"], stage: post_merge}
+  - {id: e2e, kind: integration_test, argv: ["./scripts/e2e.sh"], timeout_seconds: 3600, stage: release}
+```
+
 ## Protected test paths
 
 `qa_protected_paths` (optional, defaults to `[]`) is a plain list of
@@ -302,6 +318,17 @@ quality tier, and worker exclusions still apply. A reviewer always has a
 different `worker_id` from the author. When no eligible preferred worker
 remains, selection falls back to the existing cloud pool. A hard
 `require_distinct_provider_for_review` policy still takes precedence.
+
+## DEV time budget
+
+`execution.dev_budget` is optional; an omitted key takes the default shown
+above, and a project without the section gets all of them. Values are integers:
+`timeout_seconds` at least 1 (above 360, the inactivity window, when extensions
+are enabled), `extension_seconds` at least 60, `max_extensions` at least 0, and
+`timeout_seconds + max_extensions * extension_seconds` at most 21600. Unknown
+keys and invalid values are refused at load time. `aido validate` prints the
+budget in force. What counts as progress is described in
+[`ENGINE_EVENTS.md`](ENGINE_EVENTS.md#dev-budget-and-extensions).
 
 ## Execution permission mode
 

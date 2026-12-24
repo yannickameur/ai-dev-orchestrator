@@ -25,6 +25,10 @@ launcher runs this module, which:
 - forwards termination signals to Codex and mirrors its fate: a normal exit
   code is returned as is; death by a signal is re-raised on itself.
 
+A second private file next to the marker receives one digest per tool action
+that succeeded (command, file change, tool call), taken from its input only.
+AIDO uses it to tell new work from repetition before extending a time budget.
+
 It writes no log, reads no Codex session or history files, and never emits an
 event of its own: if Codex is silent, the marker does not move. Ralph remains
 the sole business-event and execution-verdict authority.
@@ -32,6 +36,7 @@ the sole business-event and execution-verdict authority.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -49,6 +54,9 @@ PROGRESS_EVENT_TYPES = frozenset({
 #: Longest line parsed in full. Longer lines (huge tool output) are still
 #: counted when their prefix is a progress event, but never parsed or kept.
 MAX_LINE_BYTES = 1 << 20
+
+#: ``item`` fields that describe *what was done*; results never take part.
+_ACTION_KEYS = ("command", "changes", "server", "tool", "arguments", "query")
 
 _PREFIX = re.compile(rb'^\{\s*"type"\s*:\s*"([a-z_.]{1,40})"')
 _FORWARDED_SIGNALS = tuple(
@@ -98,6 +106,24 @@ def classify(line: bytes, overlong: bool = False) -> tuple[str | None, str | Non
         if event_type == "item.completed" and item["type"] == "agent_message" and isinstance(text, str):
             return event_type, text
     return event_type, None
+
+
+def action_digest(line: bytes) -> str | None:
+    """Digest of a successfully completed tool action, else ``None``."""
+    try:
+        event = json.loads(line)
+        if event["type"] != "item.completed":
+            return None
+        item = event["item"]
+        if item.get("status") in ("failed", "declined") or item.get("exit_code") not in (None, 0):
+            return None
+        action = {key: item[key] for key in _ACTION_KEYS if key in item}
+        if not action:
+            return None
+        payload = json.dumps([item["type"], action], sort_keys=True)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _lines(stream):
@@ -194,6 +220,7 @@ def main(argv: list[str]) -> int:
     assert child.stdout is not None
 
     marker = _open_marker(marker_path)
+    actions = _open_marker(marker_path + "-actions")
     last_message: str | None = None
     completed = False
     for line, overlong in _lines(child.stdout):
@@ -203,6 +230,12 @@ def main(argv: list[str]) -> int:
         if marker is not None:
             try:
                 os.write(marker, b".")
+            except OSError:
+                pass
+        digest = None if overlong else action_digest(line)
+        if actions is not None and digest is not None:
+            try:
+                os.write(actions, f"{digest}\n".encode())
             except OSError:
                 pass
         if event_type == "turn.completed":

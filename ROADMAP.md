@@ -2,6 +2,10 @@
 
 ## Livré
 
+- **v0.2.24** (non publiée) : étapes de QA `workitem`, `post_merge` et
+  `release`, campagnes sans worker et porte de release reliée au
+  `ReleaseManager`, avec AIDO Code 0.2.15
+  ([contrat](docs/QA_GOVERNANCE.md#delivery-stages-and-campaigns)).
 - **v0.2.22** (2026-12-22) : annulation auditée d'un WorkItem livré ou
   abandonné hors du moteur (`cancel_work_item`, `aido cancel` avec AIDO Code
   0.2.13), sans worker ni changement Git.
@@ -79,6 +83,10 @@ reste ouverte et conservée. Le cycle 1 est clos : sa dépendance est levée.
 
 ## Backlog approuvé
 
+- Campagnes QA par étape, suites possibles à décider sur usage réel :
+  consigner une recette manuelle ciblée liée au SHA, transmettre à DEV B un
+  compte rendu de DEV A, inclure une identité d'environnement dans la
+  réutilisation des résultats.
 - Vérification des mises à jour : spécifiée dans la section
   [Cycle Updates](#cycle-updates--spécifié-activation-conditionnelle) ci-dessous.
 - Évaluer séparément Ponytail, Token Skill / compression de contexte et

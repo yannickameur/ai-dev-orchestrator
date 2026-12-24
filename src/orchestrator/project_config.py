@@ -71,8 +71,9 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
+from orchestrator.dev_budget import DevBudget, parse_dev_budget
 from orchestrator.execution_policy import ExecutionPermissionMode
-from orchestrator.validation import ValidationCommand, ValidationKind
+from orchestrator.validation import DeliveryStage, ValidationCommand, ValidationKind
 from orchestrator.worker_registry import WorkerRegistry, WorkerRegistryError
 
 SUPPORTED_SCHEMA_VERSION = 1
@@ -86,11 +87,11 @@ _TOP_LEVEL_KEYS = frozenset({
 })
 _PROJECT_KEYS = frozenset({"id", "name", "workspace", "state_dir"})
 _WORKERS_KEYS = frozenset({"registry"})
-_EXECUTION_KEYS = frozenset({"permission_mode"})
+_EXECUTION_KEYS = frozenset({"permission_mode", "dev_budget"})
 _GIT_KEYS = frozenset({"base_branch"})
 _MVP_KEYS = frozenset({"id", "objective", "acceptance_criteria"})
 _WORK_ITEM_KEYS = frozenset({"id", "title", "required_capabilities", "dependencies", "acceptance_criteria", "instruction_scope"})
-_QA_KEYS = frozenset({"id", "kind", "argv", "timeout_seconds", "required"})
+_QA_KEYS = frozenset({"id", "kind", "argv", "timeout_seconds", "required", "stage"})
 
 _DEFAULT_BASE_BRANCH = "main"
 
@@ -263,10 +264,11 @@ class ExecutionConfig:
     then launched in the mode its registry entry declares (``STANDARD`` when it
     declares none). An ``aido.yaml`` must still state it explicitly."""
 
-    __slots__ = ("permission_mode",)
+    __slots__ = ("permission_mode", "dev_budget")
 
-    def __init__(self, *, permission_mode: ExecutionPermissionMode | None) -> None:
+    def __init__(self, *, permission_mode: ExecutionPermissionMode | None, dev_budget: DevBudget | None = None) -> None:
         self.permission_mode = permission_mode
+        self.dev_budget = dev_budget if dev_budget is not None else DevBudget()
 
 
 class GitConfig:
@@ -319,7 +321,7 @@ def _parse_permission_mode(value: Any, *, context: str) -> ExecutionPermissionMo
         raise InvalidProjectConfigError(f"{context}: {exc}") from exc
 
 
-def _parse_qa_command(data: Any, *, index: int) -> ValidationCommand:
+def _parse_qa_command(data: Any, *, index: int) -> tuple[DeliveryStage, ValidationCommand]:
     context = f"qa[{index}]"
     mapping = _require_mapping(data, context=context)
     _reject_unknown_keys(mapping, _QA_KEYS, context=context)
@@ -340,7 +342,14 @@ def _parse_qa_command(data: Any, *, index: int) -> ValidationCommand:
     if not isinstance(required, bool):
         raise InvalidProjectConfigError(f"{context}: 'required' must be a bool, got {required!r}")
     try:
-        return ValidationCommand(
+        stage = DeliveryStage(mapping.get("stage", DeliveryStage.WORKITEM.value))
+    except ValueError:
+        raise InvalidProjectConfigError(
+            f"{context}: invalid stage {mapping.get('stage')!r} — must be one of "
+            f"{[s.value for s in DeliveryStage]!r}"
+        ) from None
+    try:
+        return stage, ValidationCommand(
             validation_id=command_id, kind=kind, argv=tuple(argv_raw),
             timeout_seconds=timeout_seconds, required=required,
         )
@@ -405,6 +414,7 @@ class ProjectConfig:
     __slots__ = (
         "schema_version", "project", "workers_registry_path", "execution",
         "git", "mvp", "work_items", "qa_commands", "qa_protected_paths", "source_path",
+        "post_merge_commands", "release_commands",
     )
 
     def __init__(
@@ -412,8 +422,21 @@ class ProjectConfig:
         execution: ExecutionConfig, git: GitConfig, mvp: MVPConfig,
         work_items: tuple[WorkItemConfig, ...], qa_commands: tuple[ValidationCommand, ...],
         qa_protected_paths: tuple[str, ...] = (),
+        post_merge_commands: tuple[ValidationCommand, ...] = (),
+        release_commands: tuple[ValidationCommand, ...] = (),
         source_path: Path,
     ) -> None:
+        later = (*post_merge_commands, *release_commands)
+        if later:
+            ids = [command.validation_id for command in (*qa_commands, *later)]
+            duplicated = sorted({i for i in ids if ids.count(i) > 1})
+            if duplicated:
+                raise InvalidProjectConfigError(f"qa: duplicate command id(s) across stages: {duplicated!r}")
+            if not any(command.required for command in qa_commands):
+                raise InvalidProjectConfigError(
+                    "qa: a post_merge or release campaign never replaces the pre-merge gate — "
+                    "declare at least one required 'workitem' command"
+                )
         self.schema_version = schema_version
         self.project = project
         self.workers_registry_path = workers_registry_path
@@ -423,6 +446,8 @@ class ProjectConfig:
         self.work_items = work_items
         self.qa_commands = qa_commands
         self.qa_protected_paths = qa_protected_paths
+        self.post_merge_commands = tuple(post_merge_commands)
+        self.release_commands = tuple(release_commands)
         self.source_path = source_path
 
     @classmethod
@@ -498,7 +523,11 @@ class ProjectConfig:
         permission_mode = _parse_permission_mode(
             execution_data.get("permission_mode"), context="execution.permission_mode"
         )
-        execution = ExecutionConfig(permission_mode=permission_mode)
+        try:
+            dev_budget = parse_dev_budget(execution_data["dev_budget"]) if "dev_budget" in execution_data else None
+        except ValueError as exc:
+            raise InvalidProjectConfigError(f"execution.dev_budget: {exc}") from exc
+        execution = ExecutionConfig(permission_mode=permission_mode, dev_budget=dev_budget)
 
         git_data = top.get("git", {})
         git_data = _require_mapping(git_data, context="git")
@@ -525,7 +554,8 @@ class ProjectConfig:
         qa_raw = top.get("qa", [])
         if not isinstance(qa_raw, list):
             raise InvalidProjectConfigError("'qa' must be a list")
-        qa_commands = tuple(_parse_qa_command(entry, index=i) for i, entry in enumerate(qa_raw))
+        staged = [_parse_qa_command(entry, index=i) for i, entry in enumerate(qa_raw)]
+        by_stage = {stage: tuple(cmd for s, cmd in staged if s is stage) for stage in DeliveryStage}
 
         # Optional, explicit only (YAGNI/KISS) — never auto-detected from a
         # "tests/" naming convention or any ecosystem-specific heuristic;
@@ -536,7 +566,10 @@ class ProjectConfig:
 
         return cls(
             schema_version=schema_version, project=project, workers_registry_path=workers_registry_path,
-            execution=execution, git=git, mvp=mvp, work_items=work_items, qa_commands=qa_commands,
+            execution=execution, git=git, mvp=mvp, work_items=work_items,
+            qa_commands=by_stage[DeliveryStage.WORKITEM],
+            post_merge_commands=by_stage[DeliveryStage.POST_MERGE],
+            release_commands=by_stage[DeliveryStage.RELEASE],
             qa_protected_paths=qa_protected_paths, source_path=source_path,
         )
 

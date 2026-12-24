@@ -195,11 +195,10 @@ _WORK_ITEM_TRANSITIONS = {
 _MVP_TRANSITIONS: dict[MVPStatus, frozenset[MVPStatus]] = {
     MVPStatus.PLANNED: frozenset({MVPStatus.RUNNING}),
     MVPStatus.RUNNING: frozenset({MVPStatus.VALIDATING}),
-    # A failed release gate is correctable (more rework, a later retry):
-    # VALIDATING only ever moves forward to RELEASED, it is never itself a
-    # dead end — re-attempting release evaluation simply re-enters
-    # VALIDATING (idempotent, see mark_mvp_validating).
-    MVPStatus.VALIDATING: frozenset({MVPStatus.RELEASED}),
+    # A failed release gate is correctable (more rework, a later retry), never
+    # a dead end: development resumes (RUNNING) and re-attempting release
+    # evaluation simply re-enters VALIDATING (see mark_mvp_validating).
+    MVPStatus.VALIDATING: frozenset({MVPStatus.RUNNING, MVPStatus.RELEASED}),
     MVPStatus.RELEASED: frozenset(),
     MVPStatus.FAILED: frozenset(),
     MVPStatus.BLOCKED: frozenset(),

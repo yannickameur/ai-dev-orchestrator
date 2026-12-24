@@ -5,7 +5,9 @@ Assistant text events are forwarded with API key redaction. Non-text events
 containing only the event type and tool name, so Ralph's inactivity watchdog
 observes activity while OpenCode runs tools. Tool input, output, file content,
 command lines, paths, and environment values are never printed. Malformed
-records are ignored. Ralph remains the sole business-event and execution-verdict
+records are ignored. When AIDO names a private file in ``AIDO_ACTION_EVIDENCE``,
+a digest of each completed tool input (never the input itself) is appended to
+it, so that new work can be told from repetition. Ralph remains the sole business-event and execution-verdict
 authority.
 
 Real OpenCode events (observed from `opencode run --format json`):
@@ -18,6 +20,7 @@ Real OpenCode events (observed from `opencode run --format json`):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -76,6 +79,22 @@ def _extract_tool_name(event: dict) -> str | None:
         return tool.strip()
 
     return None
+
+
+def action_digest(line: bytes) -> str | None:
+    """Digest of a successfully completed tool call's input, else ``None``."""
+    try:
+        event = json.loads(line)
+        if event["type"] != "tool_use" or event["part"]["type"] != "tool":
+            return None
+        state = event["part"]["state"]
+        if state["status"] != "completed" or not isinstance(state["input"], dict):
+            return None
+        relevant = {k: v for k, v in state["input"].items() if k not in ("description", "timeout")}
+        payload = json.dumps([event["part"]["tool"], relevant], sort_keys=True)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return None
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _process_event_line(line: bytes, api_key: str) -> list[str]:
@@ -144,6 +163,7 @@ def main(argv: list[str]) -> int:
     if not key:
         print("opencode: unavailable", file=sys.stderr)
         return 2
+    evidence = os.environ.pop("AIDO_ACTION_EVIDENCE", None)  # never inherited by OpenCode
     prompt_path = args.task.split()[-1] if args.task.split() else ""
     try:
         with open(prompt_path, encoding="utf-8") as prompt_file:
@@ -156,6 +176,13 @@ def main(argv: list[str]) -> int:
         )
         assert process.stdout is not None
         for line in process.stdout:
+            digest = action_digest(line) if evidence else None
+            if digest is not None:
+                try:
+                    with open(evidence, "a", encoding="ascii") as actions:
+                        actions.write(digest + "\n")
+                except OSError:
+                    pass  # observation only: never stops the worker
             for output in _process_event_line(line, key):
                 print(output, flush=True)
         returncode = process.wait()

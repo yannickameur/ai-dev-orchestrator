@@ -160,7 +160,7 @@ from orchestrator.ralph_execution_engine import _write_runtime_config
 backend, mode = sys.argv[1:]
 provider = 'nvidia' if backend == 'opencode' else backend
 request = SimpleNamespace(worker=SimpleNamespace(backend=backend, provider=provider), model='test-model',
-    reasoning_effort=None, instructions='Corriger le café.\\nLOOP_COMPLETE', timeout_seconds=30,
+    reasoning_effort=None, instructions='Corriger le café.\\nLOOP_COMPLETE', timeout_seconds=30, ceiling_seconds=30,
     success_topics=frozenset({'work.completed'}), failure_topics=frozenset({'work.failed'}))
 mode = ExecutionPermissionMode(mode) if mode else None
 config_path, hats_path, prompt_path = _write_runtime_config(Path.cwd(), request, mode)
