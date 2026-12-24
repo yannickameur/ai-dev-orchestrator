@@ -15,6 +15,9 @@ Optional fields are `execution_id`, `phase`, `status`, `worker_id`,
 | `execution.heartbeat` | `elapsed_seconds` | Subprocess is still running during output silence. Activity only. |
 | `execution.inactivity` | `reason: "no_subprocess_output"` | No Ralph output or attributable Codex progress (when enabled) arrived for 360 seconds, and the process session was terminated. |
 
+| `execution.deadline_extended` | `extensions`, `max_extensions`, `added_seconds`, `elapsed_seconds`, `ceiling_seconds` | New progress earned one more slice of time. |
+| `execution.deadline_reached` | `reason` (`no_new_progress`, `max_extensions`), `extensions`, `max_extensions`, `elapsed_seconds`, `ceiling_seconds` | A budget that allowed extensions stops the execution. |
+
 `execution.inactivity` is followed by the phase's `*.interrupted` event.
 The run's `FailureDiagnostic.interruption_reason` is `"inactivity"` or
 `"timeout"` when observed, and `None` for older or non-interrupted results.
@@ -30,6 +33,60 @@ limit leaves 83.1 seconds beyond the observed 276.9 second quiet BMAX
 iteration and applies to Ralph executions with an absolute deadline above 360
 seconds; shorter executions keep their absolute deadline. Heartbeats do
 not reset inactivity, and output does not extend the absolute deadline.
+
+### Test campaigns
+
+`campaign.command_started` / `campaign.command_finished` (payload `campaign`,
+`command_id`, and on completion `status`, `reused`, `duration_ms`) and
+`post_merge.passed` / `post_merge.failed` (payload `failed_commands`, `reason`)
+are project-level facts: `work_item_id` is `None`, `commit_sha` is the tested
+commit. See [Delivery stages](QA_GOVERNANCE.md#delivery-stages-and-campaigns).
+
+### DEV budget and extensions
+
+DEV A, DEV B and DEV FIX start with `execution.dev_budget.timeout_seconds`
+(900). When it is about to expire, `extension_seconds` (300) is added, at most
+`max_extensions` (2) times, only if **something new** appeared during the last
+`extension_seconds`. The ceiling is therefore 1500 s by default. `0`
+extensions gives a hard limit. Without extensions no `deadline_*` event is
+emitted. The inactivity rule above stays in force during an extension, and a
+silent worker is stopped for inactivity, never extended.
+
+Activity is not progress. Output, heartbeats and the Codex event counter earn
+nothing. A proof is one of:
+
+- a tool action that **succeeded** and was never seen in this execution,
+  identified by a digest of its input (not its output, which may carry
+  timestamps; not the model's free-text `description`). Planning tools do not
+  count;
+- a content state of the repository (tracked and untracked, non-ignored files,
+  `.ralph/` excluded) never seen in this execution. It is the effective content:
+  staging or committing content already seen, an empty commit or a return to an
+  earlier state is not new.
+
+Each proof is consumed by the first check that sees it. The `git commit`
+command is itself a tool action: on backends with action proofs, a commit
+command never run before counts once, as any other action does.
+
+The check never outlasts the silence window (30 s at most), and the process and
+the clock are read again after it: a run that finished meanwhile keeps its
+result, a silent one is stopped for inactivity. A failed reading earns nothing.
+
+| Backend | Action proofs | Repository state |
+| --- | --- | --- |
+| `claude_code` | `tool_use` with its successful `tool_result` in `stream-json` | yes |
+| `codex` (OpenAI) | completed `command_execution`, `file_change`, `mcp_tool_call`, `web_search`, as digests from the bridge | yes |
+| `opencode` (NVIDIA) | completed `tool_use` with its input, as digests from the bridge | yes |
+| `vibe`, `gravity` | none | yes: a run that changes no file (tests, review) is not extended |
+| local Ollama | never extended: the qualified `timeout_seconds` remains the hard limit | |
+
+**Limit:** novelty does not recognise a business loop. A worker that keeps
+inventing different commands, or keeps writing new content to a non-ignored
+file, is extended until `max_extensions`; the finite ceiling stops it.
+
+QA command timeouts and planning are unaffected. Ralph's
+`max_runtime_seconds` is set to the ceiling, and AIDO enforces the initial
+budget.
 
 ### OpenAI/Codex activity bridge
 

@@ -23,6 +23,11 @@ FAIL-CLOSED, always:
   WorkItem must have a ``PASSED`` quality-gate result — a *missing* gate
   result for a COMPLETED WorkItem is never treated as passing.
 - No execution tied to any WorkItem of this MVP may still be RUNNING.
+- When the caller supplies ``release_commands``, the release campaign must
+  hold a fresh PASS of every required one on the released commit
+  (``orchestrator.campaign``).
+- A CANCELLED WorkItem was closed on purpose by an audited operator action:
+  it does not count as incomplete.
 - ``exit_code`` is never consulted for this decision — only the
   already-normalized ``WorkItemStatus``/``ValidationStatus``
   values the earlier slices already computed correctly.
@@ -49,10 +54,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from orchestrator.campaign import evaluate_campaign
 from orchestrator.execution_store import ExecutionStatus, ExecutionStore
 from orchestrator.git_governance import GitWorkItemStatus, GitWorkItemStore
 from orchestrator.handoff import HandoffStore
-from orchestrator.project_state import MVP, ProjectStateStore, WorkItemStatus
+from orchestrator.project_state import MVP, MVPStatus, ProjectStateStore, WorkItemStatus
 from orchestrator.qa import QAPhase, QARunStore, QAVerdictStatus
 from orchestrator.activity_report import (
     ActivityReport,
@@ -71,7 +77,7 @@ from orchestrator.release import (
     ReleaseRecord,
     ReleaseStore,
 )
-from orchestrator.validation import ValidationStore
+from orchestrator.validation import DeliveryStage, ValidationCommand, ValidationStore
 
 Clock = Callable[[], datetime]
 IdFactory = Callable[[], str]
@@ -107,6 +113,8 @@ class ReleaseManager:
         *,
         git_work_item_store: GitWorkItemStore | None = None,
         qa_run_store: QARunStore | None = None,
+        release_commands: tuple[ValidationCommand, ...] | None = None,
+        campaign_problem: str | None = None,
         clock: Clock | None = None,
         id_factory: IdFactory | None = None,
     ) -> None:
@@ -118,6 +126,8 @@ class ReleaseManager:
         self._activity_report_store = activity_report_store
         self._git_work_item_store = git_work_item_store
         self._qa_run_store = qa_run_store
+        self._release_commands = release_commands
+        self._campaign_problem = campaign_problem
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._id_factory = id_factory or _default_id_factory
 
@@ -130,12 +140,17 @@ class ReleaseManager:
         failed", they are "this call was malformed".
         """
         started_at = self._clock()
-        mvp = self._project_state_store.mark_mvp_validating(mvp_id)
+        mvp = self._project_state_store.get_mvp(mvp_id)
+        # A released MVP may be evaluated again (a later commit, a re-check
+        # before publishing): the attempt is recorded, its status stays.
+        already_released = mvp.status is MVPStatus.RELEASED
+        if not already_released:
+            mvp = self._project_state_store.mark_mvp_validating(mvp_id)
         project = self._project_state_store.get_project(project_id)
         git_sha = _git_head_sha(project.workspace)
 
         try:
-            checks = self._build_checks(project_id, mvp_id)
+            checks = self._build_checks(project_id, mvp_id, git_sha)
             status = ReleaseGateStatus.PASSED if all(c.passed for c in checks) else ReleaseGateStatus.FAILED
         except Exception as exc:  # noqa: BLE001 - an evaluation error is a real, distinct outcome
             checks = (
@@ -155,7 +170,8 @@ class ReleaseManager:
             )
             self._activity_report_store.record(report)
             report_id = report.report_id
-            self._project_state_store.mark_mvp_released(mvp_id)
+            if not already_released:
+                self._project_state_store.mark_mvp_released(mvp_id)
 
         release = ReleaseRecord(
             release_id=release_id, project_id=project_id, mvp_id=mvp_id,
@@ -165,8 +181,11 @@ class ReleaseManager:
         self._release_store.record(release)
         return release
 
-    def _build_checks(self, project_id: str, mvp_id: str) -> tuple[ReleaseCheck, ...]:
-        work_items = self._project_state_store.list_work_items(mvp_id)
+    def _build_checks(self, project_id: str, mvp_id: str, git_sha: str | None) -> tuple[ReleaseCheck, ...]:
+        work_items = [
+            wi for wi in self._project_state_store.list_work_items(mvp_id)
+            if wi.status is not WorkItemStatus.CANCELLED
+        ]
 
         incomplete = [wi.work_item_id for wi in work_items if wi.status is not WorkItemStatus.COMPLETED]
         all_completed_check = ReleaseCheck(
@@ -223,7 +242,27 @@ class ReleaseManager:
             checks += (self._build_git_merge_check(completed_ids),)
         if self._qa_run_store is not None:
             checks += (self._build_qa_verdict_check(completed_ids),)
+        if self._release_commands is not None:
+            checks += (self._build_campaign_check(project_id, git_sha),)
         return checks
+
+    def _build_campaign_check(self, project_id: str, git_sha: str | None) -> ReleaseCheck:
+        report = evaluate_campaign(
+            self._validation_store, project_id=project_id, stage=DeliveryStage.RELEASE,
+            commands=self._release_commands, head_sha=git_sha, now=self._clock(),
+        )
+        unmet = [c for c in report.commands if c.required and c.status != "passed"]
+        required = sum(1 for c in report.commands if c.required)
+        return ReleaseCheck(
+            check_id="release-campaign-passed",
+            passed=report.passed and self._campaign_problem is None,
+            summary=(
+                f"{required - len(unmet)}/{required} required release commands passed on {git_sha}"
+                + "".join(f"; {c.command_id}: {c.status}" for c in unmet)
+                + (f"; campaign not completed: {self._campaign_problem}" if self._campaign_problem else "")
+            ),
+            related_ids=tuple(c.command_id for c in unmet),
+        )
 
     def _build_qa_verdict_check(self, completed_ids: list[str]) -> ReleaseCheck:
         """Slice 24: a COMPLETED WorkItem this project actually tracked QA

@@ -87,6 +87,15 @@ class ValidationKind(str, Enum):
     CUSTOM = "custom"
 
 
+class DeliveryStage(str, Enum):
+    """When a configured command is replayed. ``WORKITEM`` (the default) is the
+    gate run before a WorkItem is merged."""
+
+    WORKITEM = "workitem"
+    POST_MERGE = "post_merge"
+    RELEASE = "release"
+
+
 class ValidationStatus(str, Enum):
     """Never conflate these: FAILED != ERROR != TIMEOUT."""
 
@@ -426,8 +435,13 @@ CREATE TABLE IF NOT EXISTS validation_run_manifests (
 class ValidationStore:
     """Synchronous, sqlite3-backed store for validation config + results."""
 
-    def __init__(self, db_path: str | Path, *, clock: Clock | None = None) -> None:
+    def __init__(self, db_path: str | Path, *, clock: Clock | None = None, read_only: bool = False) -> None:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        if read_only:
+            # Never creates the file, a table or a column (status reads).
+            self._conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+            self._conn.row_factory = sqlite3.Row
+            return
         # check_same_thread=False: a QAEngine backed by this store (e.g.
         # InternalQAEngine) is invoked by MVPManager via asyncio.to_thread
         # (Slice 24, mvp_manager.py's _run_qa_cycle) so a synchronous
@@ -612,6 +626,22 @@ class ValidationStore:
             work_item_id=first["work_item_id"],
             git_sha=first["git_sha"],
         )
+
+    def latest_result(
+        self, project_id: str, command: ValidationCommand, git_sha: str,
+    ) -> ValidationResult | None:
+        """The last result recorded for exactly this command definition on
+        exactly this commit, else ``None``. A changed argv, timeout, kind or
+        ``required`` flag is another command: its evidence is never reused."""
+        rows = self._conn.execute(
+            "SELECT * FROM validation_results WHERE project_id = ? AND validation_id = ? AND git_sha = ? "
+            "ORDER BY row_id DESC",
+            (project_id, command.validation_id, git_sha),
+        ).fetchall()
+        for row in rows:
+            if command in (self.get_manifest_for_run(row["validation_run_id"]) or ()):
+                return _decode_result_row(row)
+        return None
 
     def latest_gate_result_for_work_item(self, work_item_id: str) -> QualityGateResult | None:
         row = self._conn.execute(
@@ -887,6 +917,13 @@ class QualityGateRunner:
                 virtual_env=os.environ.get("VIRTUAL_ENV"), pythonpath=os.environ.get("PYTHONPATH"),
                 probe_error=f"environment probe raised: {exc}",
             )
+
+    async def run_command(
+        self, validation_run_id: str, command: ValidationCommand, cwd: Path
+    ) -> ValidationResult:
+        """Executes one command without persisting it: for a caller that has to
+        check the workspace before trusting and recording the outcome."""
+        return await self._run_one(validation_run_id, command, cwd)
 
     async def _run_one(
         self, validation_run_id: str, command: ValidationCommand, cwd: Path

@@ -380,6 +380,53 @@ def _new_stack(
     )
 
 
+# --- the repository's own guides reach the roles they target ----------------
+
+_GUIDES_ROOT = Path(__file__).resolve().parent.parent
+_DEV_A_RECIPE = "Cible la recette manuelle sur les comportements modifiés"
+_DEV_B_RECIPE = "sans refaire toute la recette de DEV A"
+
+
+def _commit_real_guides(repo: Path) -> None:
+    for path in ("AGENTS.md", *(f"resources/roles/{r}/AGENTS.md" for r in ("dev", "review", "ux", "ui"))):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_bytes((_GUIDES_ROOT / path).read_bytes())
+    _run_git(repo, "add", "AGENTS.md", "resources")
+    _run_git(repo, "commit", "-m", "guides")
+
+
+class TestRepositoryGuidesReachTheWorkers:
+    @pytest.mark.parametrize("scope", ["backend", "frontend"])
+    def test_targeted_recipe_guidance_reaches_dev_a_and_dev_b(self, tmp_path: Path, scope: str) -> None:
+        stack = _new_stack(
+            tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
+            work_item_options={"title": "A", "instruction_scope": scope},
+        )
+        _commit_real_guides(stack["repo"])
+
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+
+        dev_a, dev_b = (request.instructions for request in stack["engine"].requests)
+        assert _DEV_A_RECIPE in dev_a and _DEV_A_RECIPE not in dev_b
+        assert _DEV_B_RECIPE in dev_b and _DEV_B_RECIPE not in dev_a
+
+    def test_a_resumed_worker_gets_the_handoff_with_the_guidance(self, tmp_path: Path) -> None:
+        stack = _stop_stack(tmp_path, workers=_pool(), script=[("timeout", None), "ok", "ok"])
+        stack["project_store"]._conn.execute(
+            "UPDATE work_items SET instruction_scope = 'backend' WHERE work_item_id = 'wi-1'"
+        )
+        stack["project_store"]._conn.commit()
+        _commit_real_guides(stack["repo"])
+
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+
+        resumed = stack["engine"].requests[1].instructions
+        assert _DEV_A_RECIPE in resumed
+        assert "Last observed output" in resumed and "H1 missing permission: refused in logs" in resumed
+        assert "Do not redo work already verified." in resumed
+
+
 # --- A/C/D/F/G/H/I/J/W: the nominal happy path ------------------------------
 
 
@@ -535,6 +582,8 @@ class TestWorkItemNominalFlow:
             def permits(self, profile):
                 return len(observed) == 1 or review_has_memory
 
+        stack["manager"]._max_timeout_extensions = 2
+        stack["manager"]._timeout_extension_seconds = 300
         stack["manager"]._worker_selector = WorkerSelector(
             workers, quota, WorkerSelectionPolicy(preferred_provider="ollama"), clock=lambda: UTC_NOW,
             local_supervisor=FixtureSupervisor(),
@@ -543,6 +592,13 @@ class TestWorkItemNominalFlow:
         result = asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
         requests = stack["engine"].requests
         assert result.work_item.status is WorkItemStatus.COMPLETED
+        # A project budget with extensions never stretches a qualified local limit.
+        assert [r.max_extensions for r in requests if r.worker.provider == "ollama"] == [0] * (
+            2 if review_has_memory else 1
+        )
+        assert [r.max_extensions for r in requests if r.worker.provider != "ollama"] == [2] * (
+            0 if review_has_memory else 1
+        )
         assert [request.worker.worker_id for request in requests] == [
             "qwen_developer", "qwen_reviewer" if review_has_memory else "alice",
         ]

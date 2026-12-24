@@ -456,6 +456,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     print(f"enabled_workers: {len(enabled)}")
     print(f"providers: {', '.join(providers) if providers else '(none)'}")
     print(f"permission_mode: {config.execution.permission_mode.value.upper() if config.execution.permission_mode else 'PER_WORKER (default STANDARD)'}")
+    print(f"dev_budget: {config.execution.dev_budget.describe()}")
     print(f"base_branch: {config.git.base_branch}")
     print("aido validate: OK")
     return 0

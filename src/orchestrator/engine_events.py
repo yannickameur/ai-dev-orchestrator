@@ -57,7 +57,8 @@ class EngineEvent:
     timestamp: str
     project_id: str
     mvp_id: str
-    work_item_id: str
+    #: ``None`` for a project-level fact (a test campaign).
+    work_item_id: str | None
     payload: dict[str, Any]
 
     execution_id: str | None = None

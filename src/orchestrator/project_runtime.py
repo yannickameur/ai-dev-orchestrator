@@ -300,6 +300,9 @@ class ProjectRuntime:
                 qa_protected_paths=config.qa_protected_paths,
                 qa_evidence_store=validation_store,
                 clock=clock,
+                timeout_seconds=config.execution.dev_budget.timeout_seconds,
+                timeout_extension_seconds=config.execution.dev_budget.extension_seconds,
+                max_timeout_extensions=config.execution.dev_budget.max_extensions,
             )
         except Exception:
             for store in (project_store, handoff_store, execution_store, wait_store, validation_store, qa_run_store, git_store):

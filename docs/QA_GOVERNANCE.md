@@ -39,6 +39,47 @@ After that retry is consumed, the same action admits exactly one more confirmed,
 
 Detection reuses `validation.py` primitives verbatim — `orchestrator.qa.run_final_verification_gate` calls `QualityGateRunner.run_gate(require_nonempty_mandatory_manifest=True, verify_repository_unchanged=True)` and translates a caught `ReadOnlyValidationViolationError` into `read_only_violation=True`, or a `None` captured git SHA into `read_only_unprovable=True`. This is real reuse against a real temporary git repository in `tests/test_qa.py::TestReadOnlyFinalVerificationRealGitRepo` — never a second implementation of read-only detection.
 
+## Delivery stages and campaigns
+
+The project chooses the commands; the engine chooses when and on which commit
+they run (`orchestrator.validation.DeliveryStage`). A stage is not a
+`QAPhase`: the WorkItem QA above is unchanged and runs exactly the
+`workitem` commands.
+
+| Stage | Trigger | Commands played | A required command without a PASS |
+|---|---|---|---|
+| `workitem` | every WorkItem, before merge | `workitem` | blocks the WorkItem |
+| `post_merge` | `run()`, once after a governed merge; `run_campaign("post_merge")` | `post_merge` | `RunResult.post_merge` not passed, event `post_merge.failed`; the merge and WorkItem statuses are kept |
+| `release` | `release()`; `run_campaign("release")` | **all** commands of all stages | release refused |
+
+Campaigns (`orchestrator.campaign`) launch no worker and change no Git
+reference. They require a clean checkout (post-merge and release: the base
+branch tip), hold the project lock exclusively, and record in the existing
+validation tables under `<project id>:campaign:<stage>` with no WorkItem. No
+schema change.
+
+- **Reuse.** A PASS counts only for the same stage, command definition (argv,
+  timeout, kind, required) and commit SHA. A release refuses one older than 24 h
+  (devices and external services drift without a commit). `rerun` replays all.
+- **Interruption.** Each result is persisted as it ends; the command cut short
+  is recorded `skipped` and played again, never covered by an older PASS. The
+  next `run()` catches up an unfinished post-merge campaign.
+- **No automatic retry.** A recorded post-merge failure is reported by later
+  runs, not replayed: fix `main`, or replay with `run_campaign`.
+- **Evidence.** A missing binary or non-executable command is `error`; a
+  command that leaves the workspace different from the commit proves nothing and
+  stops the campaign. Only the exit status is read: a skipped test must make the
+  command exit non-zero.
+- **Limits.** The environment (SDK, device, service) is not part of the reuse
+  key. Manual checks are not recorded as campaign results. Nothing is scheduled:
+  a nightly run is an external CI calling the command.
+
+**Compatibility.** Without any `stage` key, behaviour is unchanged. Engines
+before 0.2.24 reject the key instead of skipping the command; to roll back,
+remove the staged entries first. `releases.sqlite3` and
+`activity_reports.sqlite3` are new files of the state directory, created by
+`release()` only; older engines ignore them and the campaign rows.
+
 ## Persistence — QARunStore
 
 `QARunStore` (sqlite3) persists one mutable current-state row per `QARun` plus an insert-only audit event log — the exact same shape as `GitWorkItemStore`. After a cold restart, the store alone answers: what was requested (`project_id`/`mvp_id`/`work_item_id`, `engine_id`, `expected_base_sha`/`expected_head_sha`), with what policy and evidence manifest (both snapshotted), whether the run finished (`QARunStatus`), and what verdict was produced (`QAVerdict`, recorded at most once).
@@ -162,7 +203,9 @@ Recovery of an interrupted QA attempt is `MVPManager._resume_qa_only` (P18-03): 
 
 ### ReleaseManager
 
-One additive check, `qa-verdict-pass` (opt-in via `qa_run_store`, mirrors `governed-work-items-merged`'s exact shape): every COMPLETED WorkItem this project actually tracked a QA run for must have a passing Final Verification `QAVerdict` on record; a WorkItem QA was never used for is never penalized.
+Reached through `OrchestratorEngine.release()` (`aido release`). `qa-verdict-pass` (opt-in via `qa_run_store`, mirrors `governed-work-items-merged`'s exact shape): every COMPLETED WorkItem this project actually tracked a QA run for must have a passing Final Verification `QAVerdict` on record; a WorkItem QA was never used for is never penalized. `release-campaign-passed` (opt-in via `release_commands`): every required command of the release campaign has a fresh PASS on the released commit, and the campaign was not cut short. CANCELLED WorkItems do not count as incomplete.
+
+A passed attempt marks the MVP `RELEASED` (new WorkItems go in a new milestone); it may be evaluated again. A refused attempt leaves a running MVP running. No tag, push or publication happens here.
 
 ### RealizationReport / ActivityReport
 

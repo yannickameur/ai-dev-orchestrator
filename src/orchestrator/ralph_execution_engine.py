@@ -31,6 +31,9 @@ Design invariants:
   finalized as ``SUCCEEDED`` just because the process exited zero or
   because ``LOOP_COMPLETE`` appeared (that promise alone is not proof of
   business success, per the spike).
+- The time limit is ``timeout_seconds``. A request may also grant bounded
+  extensions of it (``max_extensions``), each earned by new progress evidence
+  (``progress_evidence``), never by activity alone.
 - No blind retry: a timeout finalizes the execution as ``INTERRUPTED``
   (via ``ExecutionStore.mark_interrupted``) and returns normally — this
   engine does not re-launch anything itself, and does not scan for other
@@ -75,12 +78,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -90,13 +95,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 
+from orchestrator.dev_budget import INACTIVITY_TIMEOUT_SECONDS
 from orchestrator.execution_policy import ExecutionPermissionMode, PermissionPolicyConflictError, resolve_permission_mode
 from orchestrator.execution_store import ExecutionRecord, ExecutionStore
 from orchestrator.public_output import ClaudePublicOutputFilter, public_text_from_capture
 from orchestrator.local_inference import LocalAdmissionError, LocalCleanupError, LocalInferenceSupervisor
 from orchestrator.posix_subprocess import (
-    HeartbeatObserver, OutputObserver, SubprocessInactivityError, TimedObservation, run_in_new_process_group,
+    DeadlineExtension, HeartbeatObserver, OutputObserver, SubprocessInactivityError, TimedObservation,
+    run_in_new_process_group,
 )
+from orchestrator.progress_evidence import ProgressEvidence
 from orchestrator.qa_protection import hash_file
 from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND
 from orchestrator.worker_selector import Worker
@@ -469,6 +477,16 @@ class ExecutionRequest:
     #: "still running"; failure-isolated like the output observer.
     heartbeat_observer: HeartbeatObserver | None = field(default=None, compare=False, repr=False)
     observation: TimedObservation | None = field(default=None, compare=False, repr=False)
+    #: Bounded postponements of ``timeout_seconds``, earned by new progress.
+    #: ``max_extensions=0`` keeps ``timeout_seconds`` a hard limit.
+    extension_seconds: float = 0.0
+    max_extensions: int = 0
+    #: ``(kind, payload)`` with kind ``deadline_extended``/``deadline_reached``.
+    deadline_observer: Callable[[str, dict], None] | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def ceiling_seconds(self) -> float:
+        return self.timeout_seconds + self.extension_seconds * self.max_extensions
 
     def __post_init__(self) -> None:
         if self.heartbeat_observer is not None and not callable(self.heartbeat_observer):
@@ -505,6 +523,15 @@ class ExecutionRequest:
             raise ValueError(
                 f"ExecutionRequest.timeout_seconds must be a positive number, got {self.timeout_seconds!r}"
             )
+        if type(self.max_extensions) is not int or self.max_extensions < 0:
+            raise ValueError(f"ExecutionRequest.max_extensions must be a non-negative int, got {self.max_extensions!r}")
+        if self.max_extensions:
+            if self.worker.provider == "ollama":
+                raise ValueError("a local Ollama execution keeps its qualified limit: no extension")
+            if not self.extension_seconds > 0:
+                raise ValueError("ExecutionRequest.extension_seconds must be positive with max_extensions")
+            if self.timeout_seconds <= _RALPH_INACTIVITY_TIMEOUT_SECONDS:
+                raise ValueError("extensions require a budget above the inactivity window")
         if self.initial_event_payload is not None:
             _require_non_empty_str(
                 self.initial_event_payload, field_name="ExecutionRequest.initial_event_payload"
@@ -575,6 +602,10 @@ class ExecutionResult:
     #: (e.g. orphaned inference units). Observational only, never a failure
     #: reason by itself.
     cleanup_unverified: bool = False
+    #: Extensions of the time budget granted to this execution, and why a
+    #: budget that allowed some stopped it (``no_new_progress``/``max_extensions``).
+    deadline_extensions: int = 0
+    deadline_stop_reason: str | None = None
 
 
 def parse_ralph_events(lines: Sequence[str]) -> list[RalphEvent]:
@@ -921,7 +952,9 @@ def _write_runtime_config(
             backend_type=backend_type,
             backend_args=backend_args,
             prompt_path=prompt_path,
-            max_runtime_seconds=max(1, int(request.timeout_seconds)),
+            # The ceiling: Ralph must not stop a run AIDO has legitimately
+            # extended. The initial budget is enforced by AIDO's supervision.
+            max_runtime_seconds=max(1, int(request.ceiling_seconds)),
             backend_command=sys.executable if solo_mode else None,
             disable_skills=local_codex,
             disable_tasks=local_codex,
@@ -1205,7 +1238,7 @@ def _guard_heartbeat(observer: HeartbeatObserver | None) -> HeartbeatObserver | 
     return beat_safely
 
 
-_RALPH_INACTIVITY_TIMEOUT_SECONDS = 360.0  # BMAX quiet DEV A took 276.9s; margin 83.1s.
+_RALPH_INACTIVITY_TIMEOUT_SECONDS = float(INACTIVITY_TIMEOUT_SECONDS)  # BMAX quiet DEV A took 276.9s; margin 83.1s.
 
 # An OpenAI/Codex execution can prove activity even when Ralph is quiet.
 PROGRESS_PROBE_INTERVAL_SECONDS = 60.0
@@ -1248,6 +1281,7 @@ def _prepare_codex_bridge(runtime_dir: Path, request: ExecutionRequest) -> _Code
     try:
         shim_dir.mkdir(mode=0o700)
         os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        os.close(os.open(f"{marker}-actions", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         launcher = shim_dir / "codex"
         launcher.write_text(
             "#!/bin/sh\nexec "
@@ -1265,6 +1299,7 @@ async def _default_subprocess_runner(
     on_output: OutputObserver | None = None, on_heartbeat: HeartbeatObserver | None = None,
     activity_probe: Callable[[], int] | None = None,
     observation: TimedObservation | None = None,
+    extension: DeadlineExtension | None = None,
 ) -> tuple[int, bytes, bytes]:
     """``env`` is keyword-only with a ``None`` default so this remains a
     drop-in ``SubprocessRunner`` (3 positional args) for any caller
@@ -1302,6 +1337,8 @@ async def _default_subprocess_runner(
     )
     if observation is not None:
         extra["observation"] = observation
+    if extension is not None:
+        extra["extension"] = extension  # refused below if no silence window is armed
     child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     child_env.pop("AIDO_DEV_DEADLINE_DIR", None)
     try:
@@ -1313,7 +1350,106 @@ async def _default_subprocess_runner(
     except SubprocessInactivityError as exc:
         raise RalphInactivityError(f"ralph produced no output for {window:g}s") from exc
     except asyncio.TimeoutError:
-        raise RalphTimeoutError(f"ralph run timed out after {timeout}s")
+        note = f" (initial budget, up to {extension.max_count} extensions)" if extension is not None else ""
+        raise RalphTimeoutError(f"ralph run timed out after {timeout}s{note}")
+
+
+#: Above this many changed/untracked paths the repository proof is skipped.
+_MAX_CHANGED_PATHS = 5000
+
+
+def _git_bytes(cwd: Path, *args: str | bytes, data: bytes | None = None) -> bytes:
+    return subprocess.run(
+        ["git", *args], cwd=str(cwd), input=data, capture_output=True, timeout=10, check=True,
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},  # never contend with the worker
+    ).stdout
+
+
+def _repo_content_state(workspace: Path) -> str | None:
+    """Digest of the workspace's effective content: each tracked or untracked,
+    non-ignored path with the mode and blob id Git gives it, ``.ralph/``
+    excluded. Staging or committing content already there changes nothing.
+    Read-only (neither the index nor the object database is written); ``None``
+    when it cannot be established."""
+    try:
+        entries: dict[bytes, tuple[bytes, bytes]] = {}
+        for record in _git_bytes(workspace, "ls-tree", "-r", "-z", "HEAD").split(b"\0"):
+            if record:
+                meta, path = record.split(b"\t", 1)
+                mode, _, oid = meta.split()
+                entries[path] = (mode, oid)
+        # Paths whose worktree content must be read, with the mode Git sees.
+        changed: dict[bytes, bytes | None] = {}
+        raw = _git_bytes(
+            workspace, "diff", "--raw", "--no-renames", "--relative", "--no-ext-diff", "-z", "HEAD", "--",
+        ).split(b"\0")
+        for meta, path in zip(raw[0::2], raw[1::2]):
+            entries.pop(path, None)
+            mode = meta.split()[1]
+            if mode != b"000000":
+                changed[path] = mode
+        for path in _git_bytes(workspace, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+            if path and not path.endswith(b"/"):
+                entries.pop(path, None)
+                changed[path] = None
+        if len(changed) > _MAX_CHANGED_PATHS:
+            return None
+        files: list[tuple[bytes, bytes]] = []
+        for path, mode in changed.items():
+            full = os.path.join(os.fsencode(workspace), path)
+            try:
+                info = os.lstat(full)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                files.append((path, mode or (b"100755" if info.st_mode & stat.S_IXUSR else b"100644")))
+            elif stat.S_ISLNK(info.st_mode):
+                target = _git_bytes(workspace, "hash-object", "--stdin", data=os.readlink(full))
+                entries[path] = (b"120000", target.strip())
+            elif stat.S_ISDIR(info.st_mode):  # submodule
+                head = _git_bytes(Path(os.fsdecode(full)), "rev-parse", "HEAD")
+                entries[path] = (b"160000", head.strip())
+        for first in range(0, len(files), 200):
+            batch = files[first:first + 200]
+            oids = _git_bytes(workspace, "hash-object", "--", *(path for path, _ in batch)).split()
+            for (path, mode), oid in zip(batch, oids, strict=True):
+                entries[path] = (mode, oid)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+    digest = hashlib.sha256()
+    for path in sorted(entries):
+        if not path.startswith(b".ralph/"):
+            mode, oid = entries[path]
+            digest.update(path + b"\0" + mode + b"\0" + oid + b"\0")
+    return digest.hexdigest()
+
+
+@dataclass(slots=True)
+class _Deadline:
+    """What happened to one execution's time budget."""
+
+    extensions: int = 0
+    stop_reason: str | None = None
+
+
+def _deadline_extension(request: ExecutionRequest, evidence: ProgressEvidence, state: _Deadline) -> DeadlineExtension:
+    def decide(reason: str | None, used: int, elapsed: float) -> None:
+        state.extensions, state.stop_reason = used, reason
+        payload = {
+            "extensions": used, "max_extensions": request.max_extensions,
+            "elapsed_seconds": round(elapsed, 3), "ceiling_seconds": request.ceiling_seconds,
+        }
+        if reason is None:
+            payload["added_seconds"] = request.extension_seconds
+            kind = "deadline_extended"
+        else:
+            payload["reason"] = reason
+            kind = "deadline_reached"
+        logger.info("%s %s: %s", kind, request.execution_id, payload)
+        if request.deadline_observer is not None:
+            request.deadline_observer(kind, payload)
+
+    return DeadlineExtension(request.extension_seconds, request.max_extensions, evidence.advanced, decide)
 
 
 class RalphExecutionEngine:
@@ -1407,6 +1543,7 @@ class RalphExecutionEngine:
         )
 
         runtime_dir = Path(tempfile.mkdtemp(prefix=f"ralph-exec-{request.execution_id}-"))
+        deadline = _Deadline()
         identity_ctx = (
             scoped_worker_git_identity(request.workspace, request.worker)
             if is_real_runner
@@ -1426,6 +1563,25 @@ class RalphExecutionEngine:
                         timed = {"observation": request.observation} if request.observation is not None else {}
                         if bridge is not None:
                             env["PATH"] = bridge.path_value()
+                        on_output = observer
+                        if request.max_extensions:
+                            actions_file = None
+                            if bridge is not None:
+                                actions_file = Path(f"{bridge.marker}-actions")
+                            elif request.worker.backend == "opencode":
+                                actions_file = runtime_dir / "actions"
+                                env["AIDO_ACTION_EVIDENCE"] = str(actions_file)
+                            evidence = ProgressEvidence(
+                                repo_state=lambda: _repo_content_state(request.workspace),
+                                actions_file=actions_file, claude_stream=is_claude,
+                            )
+                            timed["extension"] = _deadline_extension(request, evidence, deadline)
+                            if is_claude:
+                                # The raw stream, before the public projection.
+                                def on_output(stream: str, chunk: str) -> None:
+                                    evidence.feed(stream, chunk)
+                                    if observer is not None:
+                                        observer(stream, chunk)
                         if request.worker.provider == "ollama":
                             admission = request.worker.local_admission
                             supervisor = self._local_supervisor
@@ -1451,7 +1607,7 @@ class RalphExecutionEngine:
                         else:
                             exit_code, stdout, stderr = await _default_subprocess_runner(
                                 args, request.workspace, request.timeout_seconds, env=env,
-                                on_output=observer, on_heartbeat=heartbeat, **timed,
+                                on_output=on_output, on_heartbeat=heartbeat, **timed,
                                 **({"activity_probe": bridge.activity} if bridge is not None else {}),
                             )
                     elif (observer is not None and _accepts_on_output(self._run_subprocess)) or (
@@ -1496,6 +1652,7 @@ class RalphExecutionEngine:
                     return ExecutionResult(
                         record=updated, untracked_changes=untracked_changes,
                         interruption_reason="inactivity" if isinstance(exc, RalphInactivityError) else "timeout",
+                        deadline_extensions=deadline.extensions, deadline_stop_reason=deadline.stop_reason,
                     )
                 except asyncio.CancelledError:
                     # P18-03: an external cancellation (real Ctrl+C, via
@@ -1598,6 +1755,7 @@ class RalphExecutionEngine:
             last_output=last_output,
             last_output_stream=last_output_stream,
             event_anomaly=event_anomaly,
+            deadline_extensions=deadline.extensions,
         )
 
     def _build_ralph_args(self, runtime_dir: Path, request: ExecutionRequest) -> list[str]:

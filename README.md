@@ -143,5 +143,6 @@ Voir [`SECURITY.md`](SECURITY.md) pour signaler une vulnérabilité
 - [docs/PROJECT_CONFIG.md](docs/PROJECT_CONFIG.md) — format de configuration public `aido.yaml` (P12) et mode de permission d'exécution des workers
 - [docs/GIT_GOVERNANCE.md](docs/GIT_GOVERNANCE.md) — contrat de gouvernance Git
 - [docs/QA_GOVERNANCE.md](docs/QA_GOVERNANCE.md) — contrat de QA gouvernée
+  (QA par WorkItem, campagnes après fusion et de release)
 - [Contrats d'événements et de Ralph](docs/ENGINE_EVENTS.md)
 - [docs/ADAPTIVE_EXECUTION.md](docs/ADAPTIVE_EXECUTION.md) — sélection adaptative worker/profil

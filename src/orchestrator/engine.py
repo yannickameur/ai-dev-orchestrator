@@ -52,6 +52,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from orchestrator import cancellation, delivery_reconciliation
+from orchestrator.activity_report import ActivityReportStore
+from orchestrator.campaign import (
+    CampaignCommandOutcome,
+    CampaignReport,
+    campaign_commands,
+    evaluate_campaign,
+    run_campaign,
+    workspace_drift,
+)
 from orchestrator.cancellation import CancellationError, WorkItemCancellation
 from orchestrator.delivery_reconciliation import (
     DeliveryReconciliation,
@@ -68,6 +77,7 @@ from orchestrator.qa import QAError, QAVerdictStatus
 from orchestrator.wait import WaitStoreError
 from orchestrator.project_config import ProjectConfig, ProjectConfigError
 from orchestrator.project_runtime import (
+    STORE_FILENAMES,
     ConfigRuntimeConflictError,
     ProjectRuntime,
     ProjectRuntimeError,
@@ -75,14 +85,20 @@ from orchestrator.project_runtime import (
     resolve_provider_adapters,
 )
 from orchestrator.project_state import (
-    ProjectStateError, UnknownMVPError, UnknownProjectError, WorkItem, WorkItemStatus,
+    InvalidMVPTransitionError, MVPStatus, ProjectStateError, UnknownMVPError, UnknownProjectError, WorkItem,
+    WorkItemStatus,
 )
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager, QuotaPolicy
 from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.ralph_execution_engine import RalphExecutionEngineError, validate_launchable_profiles
+from orchestrator.release import ReleaseGateStatus, ReleaseStore
+from orchestrator.release_manager import ReleaseManager
+from orchestrator.validation import DeliveryStage, ValidationStore
 from orchestrator.worker_registry import UnknownWorkerError, WorkerRegistry, WorkerRegistryError
 
 DEFAULT_MAX_CYCLES = 50
+RELEASE_FILENAME = "releases.sqlite3"
+ACTIVITY_REPORT_FILENAME = "activity_reports.sqlite3"
 # A probe is always an explicit, on-demand real read: state_ttl exists only
 # because QuotaPolicy requires a positive value, not because a cached
 # result is ever considered "fresh enough" here. Every probe_workers()
@@ -147,6 +163,32 @@ class ProjectSnapshot:
     providers: tuple[str, ...]
     permission_mode: str
     base_branch: str
+    #: Human-readable DEV A/B time budget (initial limit and extensions).
+    dev_budget: str = ""
+    #: Configured commands of the later campaigns (``qa_command_count`` stays
+    #: the pre-merge gate).
+    post_merge_command_count: int = 0
+    release_command_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseCheckSnapshot:
+    check_id: str
+    passed: bool
+    summary: str
+    related_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseSnapshot:
+    """One recorded release-gate attempt. Nothing is tagged, pushed or published."""
+
+    release_id: str
+    passed: bool
+    status: str
+    head_sha: str | None
+    checks: tuple[ReleaseCheckSnapshot, ...]
+    campaign: CampaignReport
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +369,10 @@ class RunResult:
     #: P21-02 — one typed diagnostic per development execution that
     #: failed during this call, in order; empty when none did.
     diagnostics: tuple[FailureDiagnostic, ...] = ()
+    #: Smoke campaign of the last merged commit, when the project configures
+    #: ``post_merge`` commands. A failed one is a defect on the base branch:
+    #: the merge stays, WorkItem statuses are untouched.
+    post_merge: CampaignReport | None = None
 
 
 def delivery_blocked_message(exc: GitGovernanceError) -> str:
@@ -421,7 +467,10 @@ class OrchestratorEngine:
             enabled_worker_count=len(enabled),
             providers=tuple(sorted({w.provider for w in enabled})),
             permission_mode=cfg.execution.permission_mode.value if cfg.execution.permission_mode else "per_worker",
+            dev_budget=cfg.execution.dev_budget.describe(),
             base_branch=cfg.git.base_branch,
+            post_merge_command_count=len(cfg.post_merge_commands),
+            release_command_count=len(cfg.release_commands),
         )
 
     def workers(self) -> tuple[WorkerSnapshot, ...]:
@@ -720,8 +769,201 @@ class OrchestratorEngine:
                 raise EngineError(delivery_blocked_message(exc)) from exc
             except NoEligibleWorkerError as exc:
                 raise EngineNoEligibleWorkerError(str(exc)) from exc
+            except InvalidMVPTransitionError as exc:
+                raise EngineError(f"{exc}. A released milestone takes no new work: declare a new one.") from exc
         finally:
             runtime.close()
+
+    def run_campaign(
+        self, stage: str, *, rerun: bool = False,
+        on_event: Callable[[EngineEvent], None] | None = None,
+    ) -> CampaignReport:
+        """Play the ``post_merge`` or ``release`` campaign on the checked-out
+        commit. Needs no worker and no prior run, so it also serves a manual or
+        scheduled replay. A recorded PASS of this exact commit and command is
+        reused unless ``rerun``. It records evidence and nothing else: no tag,
+        no push, no status change. Raises ``EngineError`` when it cannot start."""
+        allowed = (DeliveryStage.POST_MERGE.value, DeliveryStage.RELEASE.value)
+        if stage not in allowed:
+            raise EngineError(f"unknown campaign {stage!r}: use {' or '.join(allowed)}")
+        delivery_stage = DeliveryStage(stage)
+        if not campaign_commands(self._config, delivery_stage):
+            raise EngineError(f"no {stage} command is configured")
+        state_dir = self._config.project.state_dir
+        try:
+            with project_lock(state_dir, exclusive=True):
+                head_sha = self._candidate_sha(on_base_branch=delivery_stage is DeliveryStage.POST_MERGE)
+                store = ValidationStore(state_dir / STORE_FILENAMES["validation"])
+                try:
+                    return asyncio.run(self._campaign(
+                        store, delivery_stage, head_sha, rerun=rerun, on_event=on_event,
+                    ))
+                finally:
+                    store.close()
+        except ProjectBusyError as exc:
+            raise EngineError(str(exc)) from exc
+
+    def campaign_status(self) -> tuple[CampaignReport, ...]:
+        """Strictly read-only: what is recorded for the checked-out commit, one
+        report per configured campaign. Empty when none is configured."""
+        cfg = self._config
+        if not (cfg.post_merge_commands or cfg.release_commands):
+            return ()
+        head_sha = LocalGitWorkspace(cfg.project.workspace).try_rev_parse("HEAD")
+        db_path = cfg.project.state_dir / STORE_FILENAMES["validation"]
+        store = ValidationStore(db_path, read_only=True) if db_path.is_file() else None
+        stages = [DeliveryStage.POST_MERGE] if cfg.post_merge_commands else []
+        stages.append(DeliveryStage.RELEASE)
+        try:
+            return tuple(
+                evaluate_campaign(
+                    store, project_id=cfg.project.id, stage=stage, commands=campaign_commands(cfg, stage),
+                    head_sha=head_sha, now=datetime.now(timezone.utc),
+                )
+                for stage in stages
+            )
+        finally:
+            if store is not None:
+                store.close()
+
+    def release(
+        self, *, rerun: bool = False, on_event: Callable[[EngineEvent], None] | None = None,
+    ) -> ReleaseSnapshot:
+        """The release gate for the base branch tip: every WorkItem closed,
+        gated, merged and QA-passed, and the release campaign passed on that
+        exact commit. The campaign is only played once the WorkItems are closed.
+        Records the attempt; a passed one marks the milestone released. It never
+        tags, pushes or publishes."""
+        cfg = self._config
+        state_dir = cfg.project.state_dir
+        if not (state_dir / STORE_FILENAMES["project"]).is_file():
+            raise EngineError("this project has no recorded run state: there is nothing to release")
+        try:
+            with project_lock(state_dir, exclusive=True):
+                head_sha = self._candidate_sha(on_base_branch=True)
+                try:
+                    runtime = ProjectRuntime.open(
+                        cfg, worker_registry=self._worker_registry, provider_adapters={},
+                        subprocess_runner=self._subprocess_runner,
+                    )
+                except ProjectRuntimeError as exc:
+                    raise EngineError(str(exc)) from exc
+                try:
+                    return self._release_locked(runtime, head_sha, rerun=rerun, on_event=on_event)
+                except (ConfigRuntimeConflictError, ProjectStateError, GitGovernanceError) as exc:
+                    raise EngineError(str(exc)) from exc
+                finally:
+                    runtime.close()
+        except ProjectBusyError as exc:
+            raise EngineError(str(exc)) from exc
+
+    def _release_locked(
+        self, runtime: ProjectRuntime, head_sha: str, *, rerun: bool,
+        on_event: Callable[[EngineEvent], None] | None,
+    ) -> ReleaseSnapshot:
+        cfg = self._config
+        runtime.bootstrap()  # a WorkItem added to the milestone counts as open work
+        commands = campaign_commands(cfg, DeliveryStage.RELEASE)
+        closed = (WorkItemStatus.COMPLETED, WorkItemStatus.CANCELLED)
+        if all(wi.status in closed for wi in runtime.project_store.list_work_items(cfg.mvp.id)):
+            campaign = asyncio.run(self._campaign(
+                runtime.validation_store, DeliveryStage.RELEASE, head_sha, rerun=rerun, on_event=on_event,
+            ))
+        else:
+            campaign = evaluate_campaign(
+                runtime.validation_store, project_id=cfg.project.id, stage=DeliveryStage.RELEASE,
+                commands=commands, head_sha=head_sha, now=datetime.now(timezone.utc),
+            )
+        status_before = runtime.project_store.get_mvp(cfg.mvp.id).status
+        release_store = ReleaseStore(cfg.project.state_dir / RELEASE_FILENAME)
+        report_store = ActivityReportStore(cfg.project.state_dir / ACTIVITY_REPORT_FILENAME)
+        handoff_store = runtime.handoff_store
+        try:
+            record = ReleaseManager(
+                runtime.project_store, runtime.execution_store, runtime.validation_store, handoff_store,
+                release_store, report_store, git_work_item_store=runtime.git_store,
+                qa_run_store=runtime.qa_run_store, release_commands=commands,
+                # An older PASS must not stand in for a campaign cut short.
+                campaign_problem=campaign.problem,
+            ).attempt_release(cfg.project.id, cfg.mvp.id)
+        finally:
+            release_store.close()
+            report_store.close()
+        # A refusal leaves the milestone as it was: development simply goes on,
+        # including with an engine that cannot resume a VALIDATING milestone.
+        if record.status is not ReleaseGateStatus.PASSED and status_before is MVPStatus.RUNNING:
+            runtime.project_store.mark_mvp_running(cfg.mvp.id)
+        return ReleaseSnapshot(
+            release_id=record.release_id, passed=record.status is ReleaseGateStatus.PASSED,
+            status=record.status.value, head_sha=record.git_sha,
+            checks=tuple(
+                ReleaseCheckSnapshot(c.check_id, c.passed, c.summary, c.related_ids) for c in record.checks
+            ),
+            campaign=campaign,
+        )
+
+    def _candidate_sha(self, *, on_base_branch: bool) -> str:
+        """The clean checked-out commit a campaign is about."""
+        path = self._config.project.workspace
+        workspace = LocalGitWorkspace(path)
+        head_sha = workspace.try_rev_parse("HEAD")
+        if head_sha is None:
+            raise EngineError("the workspace has no commit")
+        base = self._config.git.base_branch
+        if on_base_branch and workspace.try_rev_parse(base) != head_sha:
+            raise EngineError(f"the checked-out commit is not the tip of {base!r}: check it out first")
+        drift = workspace_drift(path, head_sha)
+        if drift:
+            raise EngineError(
+                f"commit, ignore or remove these files first, the result would not describe {head_sha}: {list(drift)!r}"
+            )
+        return head_sha
+
+    async def _campaign(
+        self, store: ValidationStore, stage: DeliveryStage, head_sha: str, *, rerun: bool = False,
+        only_unrecorded: bool = False, on_event: Callable[[EngineEvent], None] | None = None,
+    ) -> CampaignReport:
+        def observe(command_id: str, outcome: CampaignCommandOutcome | None) -> None:
+            payload: dict[str, Any] = {"campaign": stage.value, "command_id": command_id}
+            if outcome is not None:
+                payload.update(status=outcome.status, reused=outcome.reused, duration_ms=outcome.duration_ms)
+            on_event(EngineEvent(
+                kind=f"campaign.command_{'started' if outcome is None else 'finished'}",
+                timestamp=datetime.now(timezone.utc).isoformat(), project_id=self._config.project.id,
+                mvp_id=self._config.mvp.id, work_item_id=None, payload=payload, commit_sha=head_sha,
+            ))
+
+        return await run_campaign(
+            store, project_id=self._config.project.id, mvp_id=self._config.mvp.id, stage=stage,
+            commands=campaign_commands(self._config, stage), workspace=self._config.project.workspace,
+            head_sha=head_sha, rerun=rerun, only_unrecorded=only_unrecorded,
+            on_command=None if on_event is None else observe,
+        )
+
+    def _post_merge(
+        self, runtime: ProjectRuntime, *, on_event: Callable[[EngineEvent], None] | None,
+        interrupt: threading.Event | None,
+    ) -> CampaignReport | None:
+        """The automatic smoke trigger: only when the base branch tip is a
+        commit this milestone merged, and once per commit and command. Also
+        catches up a campaign an interruption cut short."""
+        if not self._config.post_merge_commands:
+            return None
+        workspace = LocalGitWorkspace(self._config.project.workspace)
+        head_sha = workspace.try_rev_parse("HEAD")
+        if head_sha is None or workspace.try_rev_parse(self._config.git.base_branch) != head_sha:
+            return None
+        records = (
+            runtime.git_store.try_get(wi.work_item_id)
+            for wi in runtime.project_store.list_work_items(self._config.mvp.id)
+        )
+        if not any(record is not None and record.merged_sha == head_sha for record in records):
+            return None
+        campaign = self._campaign(
+            runtime.validation_store, DeliveryStage.POST_MERGE, head_sha,
+            only_unrecorded=True, on_event=on_event,
+        )
+        return asyncio.run(campaign if interrupt is None else _cancel_when_set(campaign, interrupt))
 
     def reopen_work_item(self, work_item_id: str, *, reason: str) -> WorkItemSnapshot:
         """Audited, explicit recovery of a terminal ``FAILED`` WorkItem
@@ -969,6 +1211,38 @@ class OrchestratorEngine:
         def current_items() -> list[WorkItem]:
             return [_with_delivery_status(wi, runtime.git_store) for wi in runtime.project_store.list_work_items(mvp_id)]
 
+        post_merge: CampaignReport | None = None
+
+        def check_post_merge() -> None:
+            nonlocal post_merge
+            report = self._post_merge(runtime, on_event=on_event, interrupt=interrupt)
+            if report is None:
+                return
+            # Announced once per commit, when something was played or is wrong.
+            announce = (post_merge is None or post_merge.head_sha != report.head_sha) and bool(
+                report.executed or not report.passed
+            )
+            post_merge = report
+            if not announce:
+                return
+            event = EngineEvent(
+                kind=f"post_merge.{'passed' if report.passed else 'failed'}",
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                project_id=self._config.project.id, mvp_id=mvp_id, work_item_id=None,
+                payload={
+                    "failed_commands": [
+                        c.command_id for c in report.commands if c.required and c.status != "passed"
+                    ],
+                    "reason": report.problem,
+                },
+                commit_sha=report.head_sha,
+            )
+            events.append(event)
+            if on_event is not None:
+                on_event(event)
+
+        check_post_merge()
+
         for cycle in range(1, max_cycles + 1):
             cycles_run = cycle
             if interrupt is not None and interrupt.is_set():
@@ -985,6 +1259,7 @@ class OrchestratorEngine:
             events.append(event)
             if on_event is not None:
                 on_event(event)
+            check_post_merge()
             if all(wi.status in _TERMINAL_STATUSES for wi in current_items()):
                 break
         else:
@@ -1002,6 +1277,7 @@ class OrchestratorEngine:
             work_items=work_items,
             events=tuple(events),
             diagnostics=tuple(diagnostics),
+            post_merge=post_merge,
         )
 
     def _event_from_result(self, result: Any) -> EngineEvent:

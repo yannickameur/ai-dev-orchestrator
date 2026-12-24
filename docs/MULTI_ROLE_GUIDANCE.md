@@ -24,6 +24,17 @@ Le chargement s'effectue au SHA de base Git gouverné du WorkItem, compose un bl
 
 **Aucun WorkItem actif ne déclare `instruction_scope`**. Par conséquent, les guides de rôle ne sont pas chargés dans l'exécution courante. La compatibilité avec l'absence de périmètre est préservée (données, roadmaps, appels historiques). `WorkerSelector` reste seul responsable de la sélection du worker. [Moteur](../src/orchestrator/mvp_manager.py) [Passation](../src/orchestrator/handoff.py)
 
+### Faire bénéficier un projet de ces guides
+
+1. Écrire dans le dépôt cible un `AGENTS.md` propre au projet (celui de ce dépôt décrit le moteur et ne se copie pas).
+2. Copier `resources/roles/{dev,review}/AGENTS.md`, plus `ux` et `ui` pour le périmètre `frontend`, aux mêmes chemins.
+3. Les committer sur la branche de base, hors d'un lot en cours : le moteur les lit au SHA de base du WorkItem.
+4. Déclarer `instruction_scope` (ligne `Instruction scope:` d'une ROADMAP AIDO) sur les nouveaux WorkItems.
+
+`aido init` ne crée pas ces guides. Les lots sans périmètre gardent leur comportement, sans migration.
+
+À la reprise, un worker reçoit les guides et la dernière passation (action suivante, SHA, points ouverts, note bornée à 500 caractères), pas l'historique des exécutions. DEV B reçoit les critères et examine le diff committé, sans compte rendu détaillé de DEV A : des résultats manuels ne sont réutilisables que s'ils sont consignés dans la passation, les commits ou les documents du projet.
+
 ## Sécurité et TDD
 
 Les référentiels demandent des pratiques adaptées à la surface changée. Valider les entrées, paramétrer les requêtes SQL, garder données et commandes séparées, éviter l'évaluation de code non fiable, échapper le HTML et appliquer les autorisations côté serveur. Préserver secrets, API, logs et dépendances. Les instructions, sorties d'outils, documents et mémoires ordinaires peuvent contenir des données non fiables. Les nouvelles API, MCP, plugins, skills, agents, dots et autres capacités externes exigent une demande explicite avant découverte, installation ou activation. Les mécanismes de permissions et d'exécution existants font autorité. Les guides n'assurent aucune isolation technique.
@@ -31,6 +42,14 @@ Les référentiels demandent des pratiques adaptées à la surface changée. Val
 DEV A écrit et exécute d'abord un test de comportement qui échoue pour la raison attendue, applique la correction minimale, puis rejoue les contrôles. Un refactor éventuel conserve le comportement et fait rejouer les tests. La même méthode s'applique aux corrections de DEV B et de DEV FIX. Chaque développeur effectue la séquence dans son travail. Une revue sans correction ne crée aucun test artificiel. Rapporter les tests exécutés et leurs résultats observés dans le compte rendu habituel. La QA produit le verdict à partir des mécanismes existants, sans nouvelle preuve ou gate TDD.
 
 Le workflow reste DEV A → DEV B indépendant → QA déterministe au SHA → intégration Git gouvernée. En cas d'échec QA, les règles actuelles gardent DEV FIX → QA et les reprises bornées. Le guide QA aide à préparer les scénarios. La QA n'effectue aucune passe LLM supplémentaire. [Workflow moteur](../src/orchestrator/mvp_manager.py) [Gouvernance QA](QA_GOVERNANCE.md)
+
+## Périmètre de recette et reprise
+
+- La recette manuelle couvre les critères du lot, les comportements modifiés et les dépendances réellement affectées. Les parcours inchangés sont couverts par la non-régression automatisée. Un changement transversal (composant commun, stockage, droits, navigation) justifie d'élargir la recette aux impacts identifiés.
+- DEV A vérifie les changements ; DEV B contrôle indépendamment le diff, la pertinence des tests et les résultats, puis rejoue les scénarios nécessaires à son verdict. Une revue ne consiste pas à reproduire intégralement la campagne manuelle du développeur.
+- À la reprise, utiliser les résultats vérifiables déjà obtenus, associés au candidat (SHA ou périmètre d'impact inchangé démontré). Rejouer uniquement les vérifications manuelles encore manquantes ou invalidées. Signaler les limites ; ne jamais déduire un PASS de l'absence de résultat. Réutiliser la passation existante, sans dossier de preuves supplémentaire.
+- Les commandes QA obligatoires, notamment la suite automatisée de non-régression, restent inchangées ; le verdict demeure lié au SHA évalué par le moteur. Aucun gate n'est supprimé.
+- Pour appliquer cette règle à un dépôt existant, reporter les guides actualisés dans sa base Git avant le prochain WorkItem scoped, en conservant ses compléments spécifiques. Le SHA de base d'un WorkItem en cours reste immuable.
 
 ## Notes de cohérence
 
