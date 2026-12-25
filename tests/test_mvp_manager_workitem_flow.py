@@ -409,6 +409,8 @@ class TestRepositoryGuidesReachTheWorkers:
         dev_a, dev_b = (request.instructions for request in stack["engine"].requests)
         assert _DEV_A_RECIPE in dev_a and _DEV_A_RECIPE not in dev_b
         assert _DEV_B_RECIPE in dev_b and _DEV_B_RECIPE not in dev_a
+        for instructions in (dev_a, dev_b):
+            assert "python3 scripts/run_recipe.py SCRIPT [ARGS]" in instructions and "`exec-out`" in instructions
 
     def test_screen_work_item_asks_dev_b_for_a_verdict_per_mockup(self, tmp_path: Path) -> None:
         criteria = (

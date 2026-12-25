@@ -27,7 +27,7 @@ Le chargement s'effectue au SHA de base Git gouverné du WorkItem, compose un bl
 ### Faire bénéficier un projet de ces guides
 
 1. Écrire dans le dépôt cible un `AGENTS.md` propre au projet (celui de ce dépôt décrit le moteur et ne se copie pas).
-2. Copier `resources/roles/{dev,review}/AGENTS.md`, plus `ux` et `ui` pour le périmètre `frontend`, aux mêmes chemins.
+2. Copier `scripts/run_recipe.py`, `resources/roles/{dev,review}/AGENTS.md`, plus `ux` et `ui` pour le périmètre `frontend`, aux mêmes chemins.
 3. Les committer sur la branche de base, hors d'un lot en cours : le moteur les lit au SHA de base du WorkItem.
 4. Déclarer `instruction_scope` (ligne `Instruction scope:` d'une ROADMAP AIDO) sur les nouveaux WorkItems.
 
@@ -51,6 +51,31 @@ Le workflow reste DEV A → DEV B indépendant → QA déterministe au SHA → i
 - À la reprise, utiliser les résultats vérifiables déjà obtenus, associés au candidat (SHA ou périmètre d'impact inchangé démontré). Rejouer uniquement les vérifications manuelles encore manquantes ou invalidées. Signaler les limites ; ne jamais déduire un PASS de l'absence de résultat. Réutiliser la passation existante, sans dossier de preuves supplémentaire.
 - Les commandes QA obligatoires, notamment la suite automatisée de non-régression, restent inchangées ; le verdict demeure lié au SHA évalué par le moteur. Aucun gate n'est supprimé.
 - Pour appliquer cette règle à un dépôt existant, reporter les guides actualisés dans sa base Git avant le prochain WorkItem scoped, en conservant ses compléments spécifiques. Le SHA de base d'un WorkItem en cours reste immuable.
+
+## Scripts de recette Python
+
+[`scripts/run_recipe.py`](../scripts/run_recipe.py) lance un script comme `python3 SCRIPT ARGS` (arguments, répertoire courant, imports voisins, sorties binaires). Une exception non gérée affiche sa traceback et `RECIPE FAILED: …` sur stderr puis sort en 1, sans atteindre le rapporteur de crash du système (Apport sous Ubuntu, qui reste actif). `sys.exit` conserve son code ; `Ctrl-C` reste une interruption. Bibliothèque standard uniquement, avec ou sans AIDO.
+
+```bash
+# worker AIDO ou projet qui a copié le lanceur
+python3 scripts/run_recipe.py recette/parcours.py --scenario retour
+# Claude Code direct, depuis n'importe quel projet
+python3 /chemin/vers/ai-dev-orchestrator/scripts/run_recipe.py /chemin/du/script.py
+# commande de validation dans aido.yaml
+# argv: [python3, scripts/run_recipe.py, recette/parcours.py]
+```
+
+Nouvelle recette : repartir des scripts et helpers existants du projet, puis :
+
+- Capture et `adb exec-out` en octets, écrits tels quels ; `text=True` seulement pour une sortie réellement textuelle.
+  ```python
+  png = subprocess.run(["adb", "-s", serial, "exec-out", "screencap", "-p"], capture_output=True, check=True, timeout=30).stdout
+  Path("ecran.png").write_bytes(png)
+  ```
+- Préconditions vérifiées avant toute action, avec un message qui les nomme : appareil ou émulateur ciblé (`-s`), écran, langue, version installée, sauvegarde, clé attendue (`assert "back" in state, state`). Un script de migration ne se rejoue pas sur des données déjà migrées.
+- Un scénario par fonction, sélectionnable par argument ; après correction, relancer celui qui était invalide sans affaiblir ses assertions.
+
+Limites : seul ce qui est lancé par le lanceur est couvert (pas `python3 script.py`, ni un sous-processus Python que le script démarre). Comme avec Python seul, une exception dans un thread, une tâche asyncio abandonnée ou un `atexit` s'affiche sans changer le code de sortie : le script doit attendre ces résultats et les vérifier.
 
 ## Notes de cohérence
 
