@@ -10,8 +10,9 @@ conservent l'historique.
 |---|---|---|---|
 | 0.2.22 | 0.2.13 | `reconcile` (0.2.21), `cancel` (0.2.22) | Publié (release GitHub) |
 | 0.2.23 | 0.2.14 | Budget DEV paramétrable : 900 s, puis au plus 2 × 300 s sur progression nouvelle | Sur `main` local, ni poussé ni publié |
-| 0.2.24 | 0.2.15 | QA par étape `workitem`, `post_merge`, `release` ([contrat](docs/QA_GOVERNANCE.md#delivery-stages-and-campaigns)) | Sur `main` local, ni poussé ni publié |
-| 0.2.25 | 0.2.16 | Cause d'un contrôle non passé, repli sur refus de quota Codex, `TMPDIR` privé, verdict par maquette, `check_updates()` | Sur `main` local, ni poussé ni publié |
+| 0.2.24 | 0.2.15 | QA par étape `workitem`, `post_merge`, `release` ([contrat](docs/QA_GOVERNANCE.md#delivery-stages-and-campaigns)) | Publié (release GitHub) |
+| 0.2.25 | 0.2.16 | Cause d'un contrôle non passé, repli sur refus de quota Codex, `TMPDIR` privé, verdict par maquette, `check_updates()` | Publié (release GitHub) |
+| 0.2.26 | 0.2.16 | Codex n'est plus relancé par Ralph après 300 s sans affichage, TDD solo dans chaque phase de développement, lanceur `scripts/run_recipe.py`, sources d'icônes dans les guides UI/UX | Publié (release GitHub) |
 
 La paire 0.2.25 / 0.2.16 contient les trois lignes précédentes.
 
