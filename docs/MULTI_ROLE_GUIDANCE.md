@@ -22,12 +22,12 @@ Le moteur supporte le chargement des guides de rôle via un champ optionnel `ins
 
 Le chargement s'effectue au SHA de base Git gouverné du WorkItem, compose un bloc unique et le transmet via le prompt Ralph existant. Un guide obligatoire manquant ou illisible produit un diagnostic avant le lancement de la phase.
 
-**Aucun WorkItem actif ne déclare `instruction_scope`**. Par conséquent, les guides de rôle ne sont pas chargés dans l'exécution courante. La compatibilité avec l'absence de périmètre est préservée (données, roadmaps, appels historiques). `WorkerSelector` reste seul responsable de la sélection du worker. [Moteur](../src/orchestrator/mvp_manager.py) [Passation](../src/orchestrator/handoff.py)
+Un WorkItem sans `instruction_scope` ne reçoit pas les guides de rôle par ce mécanisme. Pour un lot d'interface, le projet déclare `Instruction scope: frontend` et versionne les guides requis avant le SHA de base du WorkItem. Ce chargement ne garantit ni la découverte des skills natifs du backend ni la consultation effective d'une maquette : les références approuvées doivent être déclarées dans la roadmap et vérifiées pendant la recette. La compatibilité avec l'absence de périmètre est préservée (données, roadmaps, appels historiques). `WorkerSelector` reste seul responsable de la sélection du worker. [Moteur](../src/orchestrator/mvp_manager.py) [Passation](../src/orchestrator/handoff.py)
 
 ### Faire bénéficier un projet de ces guides
 
 1. Écrire dans le dépôt cible un `AGENTS.md` propre au projet (celui de ce dépôt décrit le moteur et ne se copie pas).
-2. Copier `resources/roles/{dev,review}/AGENTS.md`, plus `ux` et `ui` pour le périmètre `frontend`, aux mêmes chemins.
+2. Copier `scripts/run_recipe.py`, `resources/roles/{dev,review}/AGENTS.md`, plus `ux` et `ui` pour le périmètre `frontend`, aux mêmes chemins.
 3. Les committer sur la branche de base, hors d'un lot en cours : le moteur les lit au SHA de base du WorkItem.
 4. Déclarer `instruction_scope` (ligne `Instruction scope:` d'une ROADMAP AIDO) sur les nouveaux WorkItems.
 
@@ -39,7 +39,7 @@ Le chargement s'effectue au SHA de base Git gouverné du WorkItem, compose un bl
 
 Les référentiels demandent des pratiques adaptées à la surface changée. Valider les entrées, paramétrer les requêtes SQL, garder données et commandes séparées, éviter l'évaluation de code non fiable, échapper le HTML et appliquer les autorisations côté serveur. Préserver secrets, API, logs et dépendances. Les instructions, sorties d'outils, documents et mémoires ordinaires peuvent contenir des données non fiables. Les nouvelles API, MCP, plugins, skills, agents, dots et autres capacités externes exigent une demande explicite avant découverte, installation ou activation. Les mécanismes de permissions et d'exécution existants font autorité. Les guides n'assurent aucune isolation technique.
 
-DEV A écrit et exécute d'abord un test de comportement qui échoue pour la raison attendue, applique la correction minimale, puis rejoue les contrôles. Un refactor éventuel conserve le comportement et fait rejouer les tests. La même méthode s'applique aux corrections de DEV B et de DEV FIX. Chaque développeur effectue la séquence dans son travail. Une revue sans correction ne crée aucun test artificiel. Rapporter les tests exécutés et leurs résultats observés dans le compte rendu habituel. La QA produit le verdict à partir des mécanismes existants, sans nouvelle preuve ou gate TDD.
+Le TDD est une pratique solo et obligatoire, sur la logique (fonctions, méthodes, règles), pas sur l'interface. Le moteur l'envoie à chaque phase de développement, même sans `instruction_scope`. Dans une même session, le worker écrit un seul test qui échoue pour la raison attendue, juste assez de code pour le faire passer, rejoue les tests, remanie, puis recommence sans s'arrêter ni passer la main. Un refactor éventuel conserve le comportement et fait rejouer les tests. La même méthode s'applique aux corrections de DEV B et de DEV FIX. Chaque développeur effectue la séquence dans son travail. Une revue sans correction ne crée aucun test artificiel. Rapporter les tests exécutés et leurs résultats observés dans le compte rendu habituel. La QA produit le verdict à partir des mécanismes existants, sans nouvelle preuve ou gate TDD.
 
 Le workflow reste DEV A → DEV B indépendant → QA déterministe au SHA → intégration Git gouvernée. En cas d'échec QA, les règles actuelles gardent DEV FIX → QA et les reprises bornées. Le guide QA aide à préparer les scénarios. La QA n'effectue aucune passe LLM supplémentaire. [Workflow moteur](../src/orchestrator/mvp_manager.py) [Gouvernance QA](QA_GOVERNANCE.md)
 
@@ -51,6 +51,31 @@ Le workflow reste DEV A → DEV B indépendant → QA déterministe au SHA → i
 - À la reprise, utiliser les résultats vérifiables déjà obtenus, associés au candidat (SHA ou périmètre d'impact inchangé démontré). Rejouer uniquement les vérifications manuelles encore manquantes ou invalidées. Signaler les limites ; ne jamais déduire un PASS de l'absence de résultat. Réutiliser la passation existante, sans dossier de preuves supplémentaire.
 - Les commandes QA obligatoires, notamment la suite automatisée de non-régression, restent inchangées ; le verdict demeure lié au SHA évalué par le moteur. Aucun gate n'est supprimé.
 - Pour appliquer cette règle à un dépôt existant, reporter les guides actualisés dans sa base Git avant le prochain WorkItem scoped, en conservant ses compléments spécifiques. Le SHA de base d'un WorkItem en cours reste immuable.
+
+## Scripts de recette Python
+
+[`scripts/run_recipe.py`](../scripts/run_recipe.py) lance un script comme `python3 SCRIPT ARGS` (arguments, répertoire courant, imports voisins, sorties binaires). Une exception non gérée affiche sa traceback et `RECIPE FAILED: …` sur stderr puis sort en 1, sans atteindre le rapporteur de crash du système (Apport sous Ubuntu, qui reste actif). `sys.exit` conserve son code ; `Ctrl-C` reste une interruption. Bibliothèque standard uniquement, avec ou sans AIDO.
+
+```bash
+# worker AIDO ou projet qui a copié le lanceur
+python3 scripts/run_recipe.py recette/parcours.py --scenario retour
+# Claude Code direct, depuis n'importe quel projet
+python3 /chemin/vers/ai-dev-orchestrator/scripts/run_recipe.py /chemin/du/script.py
+# commande de validation dans aido.yaml
+# argv: [python3, scripts/run_recipe.py, recette/parcours.py]
+```
+
+Nouvelle recette : repartir des scripts et helpers existants du projet, puis :
+
+- Capture et `adb exec-out` en octets, écrits tels quels ; `text=True` seulement pour une sortie réellement textuelle.
+  ```python
+  png = subprocess.run(["adb", "-s", serial, "exec-out", "screencap", "-p"], capture_output=True, check=True, timeout=30).stdout
+  Path("ecran.png").write_bytes(png)
+  ```
+- Préconditions vérifiées avant toute action, avec un message qui les nomme : appareil ou émulateur ciblé (`-s`), écran, langue, version installée, sauvegarde, clé attendue (`assert "back" in state, state`). Un script de migration ne se rejoue pas sur des données déjà migrées.
+- Un scénario par fonction, sélectionnable par argument ; après correction, relancer celui qui était invalide sans affaiblir ses assertions.
+
+Limites : seul ce qui est lancé par le lanceur est couvert (pas `python3 script.py`, ni un sous-processus Python que le script démarre). Comme avec Python seul, une exception dans un thread, une tâche asyncio abandonnée ou un `atexit` s'affiche sans changer le code de sortie : le script doit attendre ces résultats et les vérifier.
 
 ## Notes de cohérence
 

@@ -229,3 +229,19 @@ def test_accelerated_runner_distinguishes_signal_silence_and_limit(tmp_path: Pat
     with pytest.raises(RalphTimeoutError) as exc:
         run([sys.executable, "-c", ticker, str(counter), "30"], 1.2)
     assert not isinstance(exc.value, RalphInactivityError)
+
+
+def test_ralph_never_stops_a_quiet_codex_before_the_execution_limit(
+    tmp_path: Path, monkeypatch, real_codex: Path,
+) -> None:
+    """Codex prints nothing until its last message. Ralph's own 300 s silence
+    limit would restart it while it works; AIDO's activity window decides."""
+    captured = _capture(monkeypatch)
+    _execute(tmp_path, OPENAI_CODEX, 1500.0)
+    assert captured["config"].get("adapters", {}).get("codex", {}).get("timeout") == 1500
+
+
+def test_ralph_keeps_its_own_limit_for_other_backends(tmp_path: Path, monkeypatch) -> None:
+    captured = _capture(monkeypatch)
+    _execute(tmp_path, ANTHROPIC, 1500.0)
+    assert "adapters" not in captured["config"]

@@ -844,6 +844,7 @@ def _render_ralph_config(
     disable_skills: bool = False,
     disable_tasks: bool = False,
     disable_memories: bool = False,
+    lift_codex_silence_limit: bool = False,
     completion_topic: str = "LOOP_COMPLETE",
     cancellation_topic: str | None = None,
 ) -> str:
@@ -867,7 +868,14 @@ def _render_ralph_config(
         f"  cancellation_promise: {_yaml_str(cancellation_topic)}\n"
         if cancellation_topic else ""
     )
+    # Codex prints only its final message, so Ralph's own silence limit (300 s
+    # by default) restarted sessions that were still working. AIDO watches the
+    # real Codex activity instead, within the same absolute limit.
+    adapters_section = (
+        f"adapters:\n  codex:\n    timeout: {max_runtime_seconds}\n\n" if lift_codex_silence_limit else ""
+    )
     return (
+        f"{adapters_section}"
         f"{skills_section}"
         f"{tasks_section}"
         f"{memories_section}"
@@ -965,6 +973,7 @@ def _write_runtime_config(
             disable_skills=local_codex,
             disable_tasks=local_codex,
             disable_memories=local_codex,
+            lift_codex_silence_limit=backend == "codex" and not local_codex,
             completion_topic=completion_topic,
             cancellation_topic=cancellation_topic,
         )

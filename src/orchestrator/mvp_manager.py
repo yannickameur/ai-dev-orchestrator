@@ -341,6 +341,17 @@ _WORKER_EXECUTION_RULES = (
     "Completion reports your phase; AIDO still enforces independent review, QA and Git gates."
 )
 
+#: In every development phase, whether or not the WorkItem loads role guides.
+_TEST_DRIVEN_RULES = (
+    "Work test-first on functional logic (functions, methods, rules): write one test that states one "
+    "part of the need; run it and see it fail for the expected reason (not compiling is failing); "
+    "write just enough code to pass it; run it and see it and the other tests pass; refactor without "
+    "changing behavior. Repeat, one test at a time. No line of logic without a test that requires it. "
+    "This is mandatory solo work: chain the cycles yourself, without stopping, until the criteria are "
+    "met; never hand over a step to another worker or to QA. User interface, text, documentation and "
+    "configuration are outside this rule: no artificial test for them."
+)
+
 _COMPLETION_INSTRUCTIONS = (
     "When your assigned phase is complete, emit:\n"
     f'ralph emit "{SUCCESS_TOPIC}" "done"\n'
@@ -430,8 +441,8 @@ def _build_dev_instructions(
         f"Acceptance criteria:\n{criteria}\n\n"
         f"{rework_block}"
         f"{triage_block}"
-        "Implement the criteria, run relevant tests and fix failures. Reuse existing components; "
-        "keep changes within this task.\n\n"
+        "Satisfy the criteria. Reuse existing components; keep changes within this task.\n\n"
+        f"{_TEST_DRIVEN_RULES}\n\n"
         f"{_WORKER_EXECUTION_RULES}\n\n"
         f"{_COMMIT_GOVERNANCE_REMINDER}\n\n"
         f"{_COMPLETION_INSTRUCTIONS}"
@@ -452,8 +463,10 @@ def _build_dev_b_instructions(
         f"Acceptance criteria:\n{criteria}\n\n"
         f"{resume_block}"
         "Review the committed diff and relevant code/tests against these criteria. "
+        "Check that each added function or rule has a test that would fail without the code it covers. "
         "Fix real defects directly, test affected behavior and commit corrections. "
         "Reuse existing components; KISS/YAGNI, no unrelated refactors. Give a concise verdict.\n\n"
+        f"{_TEST_DRIVEN_RULES}\n\n"
         f"{_WORKER_EXECUTION_RULES}\n\n"
         f"{_COMMIT_GOVERNANCE_REMINDER}\n\n"
         f"{_COMPLETION_INSTRUCTIONS}"
