@@ -11,7 +11,7 @@ claude:
   hats:
     worker:
       name: Alice
-      description: "Runs worker 'claude_dev_01' in role 'developer' for execution 'exec-001'."
+      description: "Runs worker 'alice' in role 'developer' for execution 'exec-001'."
       triggers: [work.start]
       publishes: [work.completed, work.failed]
       backend:
@@ -34,7 +34,7 @@ ollama:
   hats:
     worker:
       name: Victor
-      description: "Runs worker 'codex_dev_01' in role 'developer' for execution 'exec-001'."
+      description: "Runs worker 'victor' in role 'developer' for execution 'exec-001'."
       triggers: [work.start]
       publishes: [work.completed, work.failed]
       backend:
