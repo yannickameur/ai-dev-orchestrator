@@ -867,7 +867,14 @@ def _render_ralph_config(
         f"  cancellation_promise: {_yaml_str(cancellation_topic)}\n"
         if cancellation_topic else ""
     )
+    # Codex prints only its final message, so Ralph's own silence limit (300 s
+    # by default) restarted sessions that were still working. AIDO watches the
+    # real Codex activity instead, within the same absolute limit.
+    adapters_section = (
+        f"adapters:\n  codex:\n    timeout: {max_runtime_seconds}\n\n" if backend_type == "codex" else ""
+    )
     return (
+        f"{adapters_section}"
         f"{skills_section}"
         f"{tasks_section}"
         f"{memories_section}"
