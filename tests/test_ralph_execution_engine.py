@@ -61,7 +61,7 @@ UTC_NOW = datetime(2026, 9, 12, 15, 0, tzinfo=timezone.utc)
 
 def _alice(**overrides) -> Worker:
     fields = dict(
-        worker_id="claude_dev_01", display_name="Alice", provider="anthropic",
+        worker_id="alice", display_name="Alice", provider="anthropic",
         backend="claude_code", model="sonnet", capabilities=frozenset({"developer"}),
     )
     fields.update(overrides)
@@ -70,7 +70,7 @@ def _alice(**overrides) -> Worker:
 
 def _victor(**overrides) -> Worker:
     fields = dict(
-        worker_id="codex_dev_01", display_name="Victor", provider="openai",
+        worker_id="victor", display_name="Victor", provider="openai",
         backend="codex", model="gpt-5.6-terra", reasoning_effort="high",
         capabilities=frozenset({"developer"}),
     )
@@ -415,7 +415,7 @@ class TestWorkerSnapshotAndTranslation:
 
         result = asyncio.run(engine.execute(_request(tmp_path, worker=_victor(), role="reviewer")))
 
-        assert result.record.worker_id == "codex_dev_01"
+        assert result.record.worker_id == "victor"
         assert result.record.provider == "openai"
         assert result.record.backend == "codex"
         assert result.record.model == "gpt-5.6-terra"
@@ -1123,7 +1123,7 @@ class TestWorkerGitIdentity:
 
     def test_email_is_deterministic_and_technical(self) -> None:
         env = _worker_git_identity_env(_alice())
-        assert env["GIT_AUTHOR_EMAIL"] == "claude_dev_01@workers.ai-dev-orchestrator.local"
+        assert env["GIT_AUTHOR_EMAIL"] == "alice@workers.ai-dev-orchestrator.local"
         assert env["GIT_COMMITTER_EMAIL"] == env["GIT_AUTHOR_EMAIL"]
         # deterministic: calling it again for the same worker is identical
         assert _worker_git_identity_env(_alice()) == env
@@ -1136,7 +1136,7 @@ class TestWorkerGitIdentity:
         # The author *name* (never a provider/vendor name) is the actual
         # requirement here — the email is derived from worker_id, a
         # project's own config choice (e.g. this file's fixtures use
-        # "claude_dev_01" for unrelated historical reasons; real
+        # "alice" for unrelated historical reasons; real
         # config/workers.yaml worker_ids are plain first names like
         # "alice"/"victor").
         # Gravity (P19) is deliberately excluded from this loop: unlike
@@ -1189,7 +1189,7 @@ class TestWorkerGitIdentityRealCommit:
                 env=_worker_git_identity_env(_alice()),
             )
         )
-        assert self._last_author(tmp_path) == "Alice <claude_dev_01@workers.ai-dev-orchestrator.local>"
+        assert self._last_author(tmp_path) == "Alice <alice@workers.ai-dev-orchestrator.local>"
 
     def test_victor_commit_is_attributed_to_victor(self, tmp_path: Path) -> None:
         self._init_repo(tmp_path)
@@ -1199,7 +1199,7 @@ class TestWorkerGitIdentityRealCommit:
                 env=_worker_git_identity_env(_victor()),
             )
         )
-        assert self._last_author(tmp_path) == "Victor <codex_dev_01@workers.ai-dev-orchestrator.local>"
+        assert self._last_author(tmp_path) == "Victor <victor@workers.ai-dev-orchestrator.local>"
 
     def test_global_git_config_is_never_touched(self, tmp_path: Path) -> None:
         before = subprocess.run(
@@ -1555,7 +1555,7 @@ class TestScopedWorkerGitIdentity:
         self._init_repo(tmp_path)
         with scoped_worker_git_identity(tmp_path, _alice()):
             assert self._local_config(tmp_path, "user.name") == "Alice"
-            assert self._local_config(tmp_path, "user.email") == "claude_dev_01@workers.ai-dev-orchestrator.local"
+            assert self._local_config(tmp_path, "user.email") == "alice@workers.ai-dev-orchestrator.local"
 
     def test_a_plain_nested_git_commit_with_no_special_env_gets_worker_identity(self, tmp_path: Path) -> None:
         # Proves the actual fix mechanism directly: a `git commit` that
@@ -1571,7 +1571,7 @@ class TestScopedWorkerGitIdentity:
         author = subprocess.run(
             ["git", "log", "-1", "--format=%an <%ae>"], cwd=tmp_path, capture_output=True, text=True, check=True,
         ).stdout.strip()
-        assert author == "Victor <codex_dev_01@workers.ai-dev-orchestrator.local>"
+        assert author == "Victor <victor@workers.ai-dev-orchestrator.local>"
 
     def test_restores_previous_local_identity_after_block(self, tmp_path: Path) -> None:
         # Case J: repo already has a local identity -> restored EXACTLY.
@@ -1839,7 +1839,7 @@ class TestWorkerCommitIdentityAudit:
         # Case B.
         sha_before = self._init_repo(tmp_path)
         sha_after = self._commit_as(
-            tmp_path, name="Alice", email="claude_dev_01@workers.ai-dev-orchestrator.local", message="alice work",
+            tmp_path, name="Alice", email="alice@workers.ai-dev-orchestrator.local", message="alice work",
         )
         _audit_worker_commit_identity(
             workspace=tmp_path, worker=_alice(), execution_id="exec-b",
@@ -1849,9 +1849,9 @@ class TestWorkerCommitIdentityAudit:
     def test_multiple_correct_commits_pass(self, tmp_path: Path) -> None:
         # Case C.
         sha_before = self._init_repo(tmp_path)
-        self._commit_as(tmp_path, name="Alice", email="claude_dev_01@workers.ai-dev-orchestrator.local", message="1")
+        self._commit_as(tmp_path, name="Alice", email="alice@workers.ai-dev-orchestrator.local", message="1")
         sha_after = self._commit_as(
-            tmp_path, name="Alice", email="claude_dev_01@workers.ai-dev-orchestrator.local", message="2",
+            tmp_path, name="Alice", email="alice@workers.ai-dev-orchestrator.local", message="2",
         )
         _audit_worker_commit_identity(
             workspace=tmp_path, worker=_alice(), execution_id="exec-c",
@@ -1861,7 +1861,7 @@ class TestWorkerCommitIdentityAudit:
     def test_second_commit_wrong_identity_fails_closed(self, tmp_path: Path) -> None:
         # Case D.
         sha_before = self._init_repo(tmp_path)
-        self._commit_as(tmp_path, name="Alice", email="claude_dev_01@workers.ai-dev-orchestrator.local", message="1")
+        self._commit_as(tmp_path, name="Alice", email="alice@workers.ai-dev-orchestrator.local", message="1")
         bad_sha = self._commit_as(tmp_path, name="yannickameur", email="yannick.ameur@gmail.com", message="2")
 
         with pytest.raises(WorkerCommitIdentityMismatchError) as exc_info:
@@ -1875,9 +1875,9 @@ class TestWorkerCommitIdentityAudit:
         # Case E.
         sha_before = self._init_repo(tmp_path)
         subprocess.run(
-            ["git", "-c", "user.name=Alice", "-c", "user.email=claude_dev_01@workers.ai-dev-orchestrator.local",
+            ["git", "-c", "user.name=Alice", "-c", "user.email=alice@workers.ai-dev-orchestrator.local",
              "commit", "-q", "--allow-empty", "-m", "mixed",
-             "--author=Alice <claude_dev_01@workers.ai-dev-orchestrator.local>"],
+             "--author=Alice <alice@workers.ai-dev-orchestrator.local>"],
             cwd=tmp_path, check=True,
             env={**os.environ, "GIT_COMMITTER_NAME": "yannickameur", "GIT_COMMITTER_EMAIL": "yannick.ameur@gmail.com"},
         )
@@ -1892,7 +1892,7 @@ class TestWorkerCommitIdentityAudit:
         # Case F.
         sha_before = self._init_repo(tmp_path)
         subprocess.run(
-            ["git", "-c", "user.name=Alice", "-c", "user.email=claude_dev_01@workers.ai-dev-orchestrator.local",
+            ["git", "-c", "user.name=Alice", "-c", "user.email=alice@workers.ai-dev-orchestrator.local",
              "commit", "-q", "--allow-empty", "-m", "mixed",
              "--author=yannickameur <yannick.ameur@gmail.com>"],
             cwd=tmp_path, check=True,
@@ -1909,7 +1909,7 @@ class TestWorkerCommitIdentityAudit:
         # audited exactly like any other commit in the range — no
         # special-casing by message/position.
         sha_before = self._init_repo(tmp_path)
-        self._commit_as(tmp_path, name="Alice", email="claude_dev_01@workers.ai-dev-orchestrator.local", message="work")
+        self._commit_as(tmp_path, name="Alice", email="alice@workers.ai-dev-orchestrator.local", message="work")
         bad_sha = self._commit_as(
             tmp_path, name="yannickameur", email="yannick.ameur@gmail.com",
             message="chore: auto-commit before merge (loop primary)",
@@ -1925,7 +1925,7 @@ class TestWorkerCommitIdentityAudit:
         # Case H, at the audit level.
         sha0 = self._init_repo(tmp_path)
         sha_after_alice = self._commit_as(
-            tmp_path, name="Alice", email="claude_dev_01@workers.ai-dev-orchestrator.local", message="dev a",
+            tmp_path, name="Alice", email="alice@workers.ai-dev-orchestrator.local", message="dev a",
         )
         _audit_worker_commit_identity(
             workspace=tmp_path, worker=_alice(), execution_id="exec-h-a",
@@ -1933,7 +1933,7 @@ class TestWorkerCommitIdentityAudit:
         )  # must not raise
 
         sha_after_victor = self._commit_as(
-            tmp_path, name="Victor", email="codex_dev_01@workers.ai-dev-orchestrator.local", message="dev b",
+            tmp_path, name="Victor", email="victor@workers.ai-dev-orchestrator.local", message="dev b",
         )
         _audit_worker_commit_identity(
             workspace=tmp_path, worker=_victor(), execution_id="exec-h-b",
@@ -1958,9 +1958,9 @@ class TestWorkerCommitIdentityAudit:
             )
         err = exc_info.value
         assert err.execution_id == "exec-evidence"
-        assert err.worker_id == "claude_dev_01"
+        assert err.worker_id == "alice"
         assert err.commit_sha == bad_sha
-        assert err.expected_author == "Alice <claude_dev_01@workers.ai-dev-orchestrator.local>"
+        assert err.expected_author == "Alice <alice@workers.ai-dev-orchestrator.local>"
         assert err.observed_author == "yannickameur <yannick.ameur@gmail.com>"
         assert err.expected_committer == err.expected_author
         assert err.observed_committer == err.observed_author
@@ -1968,7 +1968,7 @@ class TestWorkerCommitIdentityAudit:
     def test_no_prior_commits_audits_full_history_from_after(self, tmp_path: Path) -> None:
         subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
         sha = self._commit_as(
-            tmp_path, name="Alice", email="claude_dev_01@workers.ai-dev-orchestrator.local", message="first ever",
+            tmp_path, name="Alice", email="alice@workers.ai-dev-orchestrator.local", message="first ever",
         )
         _audit_worker_commit_identity(
             workspace=tmp_path, worker=_alice(), execution_id="exec-first",
@@ -2075,7 +2075,7 @@ class TestWorkerCommitIdentityEndToEnd:
         author = subprocess.run(
             ["git", "log", "-1", "--format=%an <%ae>"], cwd=tmp_path, capture_output=True, text=True, check=True,
         ).stdout.strip()
-        assert author == "Victor <codex_dev_01@workers.ai-dev-orchestrator.local>"
+        assert author == "Victor <victor@workers.ai-dev-orchestrator.local>"
 
     def test_adversarial_nested_identity_is_caught_and_fails_closed(self, tmp_path: Path) -> None:
         _init_git_workspace(tmp_path)

@@ -561,3 +561,20 @@ class TestPartialOutput:
         stdout, stderr = partial_output(caught.value)
         assert stdout == b"started\nno newlinestopping\n"
         assert stderr == b"warning\n"
+
+
+def test_the_command_never_waits_on_the_stdin_of_the_launcher(tmp_path):
+    """``codex exec`` reads stdin to its end before starting: inheriting an
+    open pipe from the launching shell hung every worker until the silence limit."""
+    read_end, write_end = os.pipe()
+    saved = os.dup(0)
+    os.dup2(read_end, 0)
+    try:
+        returncode, stdout, _ = asyncio.run(run_in_new_process_group(
+            [sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"], tmp_path, timeout=5,
+        ))
+    finally:
+        os.dup2(saved, 0)
+        for fd in (saved, read_end, write_end):
+            os.close(fd)
+    assert (returncode, stdout.strip()) == (0, b"''")

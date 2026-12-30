@@ -286,6 +286,7 @@ async def run_in_new_process_group(
         raise ValueError("extension requires inactivity_timeout")
     process = await asyncio.create_subprocess_exec(
         *argv, cwd=str(cwd), env=dict(env) if env is not None else None,
+        stdin=asyncio.subprocess.DEVNULL,  # `codex exec` waits for the end of an inherited one
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
