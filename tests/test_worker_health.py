@@ -20,6 +20,7 @@ from orchestrator.worker_health import (
     COUNTING_CAUSES,
     WorkerHealth,
     WorkerPauseState,
+    _default_db_path,
 )
 
 NOW = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
@@ -323,6 +324,7 @@ def test_pause_state_is_secret_free_and_immutable(health) -> None:
 
 def test_default_database_is_shared_between_projects(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("orchestrator.worker_health._default_db_path", _default_db_path)
     for project in ("alpha", "beta", "gamma"):
         workspace = tmp_path / project
         workspace.mkdir()
@@ -448,9 +450,10 @@ def test_pause_state_for_missing_database_creates_nothing(tmp_path) -> None:
     assert not missing.exists()
 
 
-def test_pause_state_for_reads_without_writing(tmp_path) -> None:
+@pytest.mark.parametrize("filename", ["worker_health.sqlite", "health #1?mode=rw.sqlite"])
+def test_pause_state_for_reads_without_writing(tmp_path, filename) -> None:
     """A read-only snapshot reflects a real pause and leaves the file untouched."""
-    db = tmp_path / "worker_health.sqlite"
+    db = tmp_path / filename
     assert not db.exists()
     state = WorkerHealth.pause_state_for("alice", db_path=db)
     assert state.paused is False
@@ -514,6 +517,26 @@ def test_pause_state_for_corrupt_database_is_not_paused(tmp_path, caplog) -> Non
     assert "unreadable" in caplog.text
 
 
+def test_pause_state_for_does_not_recreate_database_removed_while_opening(tmp_path, monkeypatch) -> None:
+    db = tmp_path / "worker_health.sqlite"
+    db.touch()
+    connect = sqlite3.connect
+
+    def connect_after_removal(*args, **kwargs):
+        db.unlink()
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect_after_removal)
+
+    assert not WorkerHealth.pause_state_for("alice", db_path=db).paused
+    assert not db.exists()
+
+
+def test_pause_state_for_refuses_a_blank_worker_id(tmp_path) -> None:
+    with pytest.raises(ValueError, match="worker_id must be a non-empty string"):
+        WorkerHealth.pause_state_for(" ", db_path=tmp_path / "worker_health.sqlite")
+
+
 # -----------------------------------------------------------------------
 # unreadable state
 # -----------------------------------------------------------------------
@@ -547,6 +570,7 @@ def test_unreadable_database_no_pause_warning(tmp_path, caplog) -> None:
     "failed_work_items = '{'",
     "failed_work_items = '{}'",
     "failed_work_items = '[]'",
+    "tier = 0, pause_until = NULL, failed_work_items = NULL",
     "failed_work_items = '[1]'",
     "failed_work_items = '[[\"wi-alpha\", \"unexpected\"]]'",
 ])

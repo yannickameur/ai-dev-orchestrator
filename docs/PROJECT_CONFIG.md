@@ -449,7 +449,7 @@ run` stops with an error naming each provider's state, the WorkItem stays
 `READY` (or `BLOCKED` with the same cause for DEV B) and the next run selects
 again. A due wait is re-checked against the live probe before it resumes.
 
-### Worker pauses (WI-SANTE-05 / WI-SANTE-06)
+### Worker pauses (WI-SANTE-05 / WI-SANTE-06 / WI-SANTE-07)
 
 A worker that repeatedly fails is paused so it is never silently assigned new
 work. Only two causes count as failures: a technical error
@@ -483,6 +483,14 @@ review; the work passes to the next eligible worker. When every eligible
 worker is paused, the refusal names each worker, its cause, and the end of
 its pause. Every pause produces a log warning and a public `worker.paused`
 event (worker, WorkItem, cause, tier, end of pause).
+
+`OrchestratorEngine.workers()` and `status().workers` expose the pause flag,
+tier, last counted failure cause, and ISO 8601 end time for each configured
+worker. The `out_of_service` flag identifies an indefinite pause. Both calls
+read the shared state without creating it, including before project
+initialization. `reactivate_worker(worker_id, reason=...)` requires a
+non-blank reason and raises `EngineError` for an unknown or active worker,
+or when the reset cannot be persisted.
 
 ### Independent review
 

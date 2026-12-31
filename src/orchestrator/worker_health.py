@@ -105,6 +105,10 @@ class _WorkerHealthState:
     failed_work_items: list[tuple[str, str]] = field(default_factory=list)
 
 
+class WorkerReactivationError(RuntimeError):
+    """An operator-requested reactivation was refused or failed to persist."""
+
+
 class WorkerHealth:
     """Tracks per-worker pause state and applies the WI-SANTE-05 rules."""
 
@@ -218,11 +222,8 @@ class WorkerHealth:
                 worker_id=worker_id, tier=0, paused=False, pause_until=None,
                 out_of_service=False, failed_work_items=(),
             )
-        now = self._now()
         out_of_service = state.tier == _OUT_OF_SERVICE_TIER
-        paused = out_of_service or (
-            state.pause_until is not None and now < state.pause_until
-        )
+        paused = self._is_paused(state)
         return WorkerPauseState(
             worker_id=worker_id,
             tier=state.tier,
@@ -236,15 +237,22 @@ class WorkerHealth:
     # operator action
     # ------------------------------------------------------------------
 
-    def reactivate(self, worker_id: str, reason: str) -> None:
+    def reactivate(self, worker_id: str, reason: str, *, require_paused: bool = False) -> None:
         """Manually put ``worker`` back in service.
 
         ``reason`` is mandatory. The reset is logged without the reason text.
+        With ``require_paused``, check the pause in the reset transaction
+        and raise if the worker is active or the reset cannot be persisted.
         """
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("reactivating a worker requires a non-empty reason")
-        if self._reset(worker_id):
+        reset = self._reset(worker_id, require_paused=require_paused)
+        if reset:
             logger.info("worker %s reactivated (tier and pause counter reset to zero)", worker_id)
+        elif require_paused:
+            if reset is None:
+                raise WorkerReactivationError(f"could not reactivate worker {worker_id!r}")
+            raise WorkerReactivationError(f"worker {worker_id!r} is not paused: nothing to reactivate")
 
     def close(self) -> None:
         if self._conn is not None:
@@ -261,24 +269,32 @@ class WorkerHealth:
             raise ValueError("WorkerHealth clock() must return a timezone-aware datetime")
         return value
 
+    def _is_paused(self, state: _WorkerHealthState) -> bool:
+        now = self._now()
+        return state.tier == _OUT_OF_SERVICE_TIER or (
+            state.pause_until is not None and now < state.pause_until
+        )
+
     def _disable_state(self) -> None:
         self.close()
         logger.warning("worker health state is unreadable: no worker will be paused")
 
-    def _reset(self, worker_id: str) -> bool:
+    def _reset(self, worker_id: str, *, require_paused: bool = False) -> bool | None:
         _require_non_empty_str(worker_id, field_name="worker_id")
         if self._conn is None:
-            return False
+            return None
         try:
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
-                self._load(worker_id)
+                state = self._load(worker_id)
+                if require_paused and not self._is_paused(state):
+                    return False
                 return self._conn.execute(
                     "DELETE FROM worker_health WHERE worker_id = ?", (worker_id,),
                 ).rowcount > 0
         except sqlite3.Error:
             self._disable_state()
-            return False
+            return None
 
     def _load(self, worker_id: str) -> _WorkerHealthState:
         assert self._conn is not None
@@ -293,15 +309,12 @@ class WorkerHealth:
         return state
 
     @staticmethod
-    def _decode_values(worker_id: str, tier: object, until: object, items: object) -> _WorkerHealthState:
-        """Decode one stored row's values into mutable state, validating strictly.
-
-        A corrupt row (bad tier, unaware/missing deadline, malformed failure
-        history) disables pauses for the whole registry.
-        """
+    def _decode_row(row: sqlite3.Row) -> _WorkerHealthState:
         try:
+            tier = row["tier"]
             if not isinstance(tier, int) or not 0 <= tier <= _OUT_OF_SERVICE_TIER:
                 raise ValueError("invalid pause tier")
+            until = row["pause_until"]
             pause_until = datetime.fromisoformat(until) if until is not None else None
             if tier in _PAUSE_DURATION:
                 if pause_until is None or pause_until.tzinfo is None:
@@ -309,24 +322,18 @@ class WorkerHealth:
             elif pause_until is not None:
                 raise ValueError("unexpected pause deadline")
 
-            parsed_items = json.loads(items) if items is not None else []
-            if not isinstance(parsed_items, list) or (tier > 0 and not parsed_items):
+            items = json.loads(row["failed_work_items"])
+            if not isinstance(items, list) or (tier > 0 and not items):
                 raise ValueError("invalid failure history")
             failures = []
-            for item in parsed_items:
+            for item in items:
                 if not isinstance(item, list) or len(item) != 2 or item[1] not in COUNTING_CAUSES:
                     raise ValueError("invalid WorkItem failure")
                 _require_non_empty_str(item[0], field_name="work_item_id")
                 failures.append((item[0], item[1]))
-            return _WorkerHealthState(worker_id, tier, pause_until, failures)
+            return _WorkerHealthState(row["worker_id"], tier, pause_until, failures)
         except (ValueError, TypeError, RecursionError):
             raise sqlite3.DatabaseError("invalid worker health row") from None
-
-    @staticmethod
-    def _decode_row(row: sqlite3.Row) -> _WorkerHealthState:
-        return WorkerHealth._decode_values(
-            row["worker_id"], row["tier"], row["pause_until"], row["failed_work_items"],
-        )
 
     # ------------------------------------------------------------------
     # read-only queries (never create or write the database file)
@@ -344,7 +351,7 @@ class WorkerHealth:
         health = cls.__new__(cls)
         health._clock = clock or (lambda: datetime.now(timezone.utc))
         health._db_path = path
-        health._conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        health._conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
         health._conn.row_factory = sqlite3.Row
         return health
 

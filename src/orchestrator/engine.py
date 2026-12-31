@@ -102,7 +102,7 @@ from orchestrator.updates import (
     ChangeEvidence, FrontendInfo, Subject, UpdateItem, UpdateReport, UpdateStatus,
 )
 from orchestrator.updates import check_updates as _check_updates
-from orchestrator.worker_health import WorkerHealth, WorkerPauseState
+from orchestrator.worker_health import WorkerHealth, WorkerPauseState, WorkerReactivationError
 from orchestrator.worker_registry import UnknownWorkerError, WorkerRegistry, WorkerRegistryError
 
 DEFAULT_MAX_CYCLES = 50
@@ -667,16 +667,25 @@ class OrchestratorEngine:
     def status(self) -> ProjectStatusSnapshot:
         """Strictly read-only: never creates ``state_dir``, never runs
         ``CREATE TABLE``/a migration, never writes a row, never calls a
-        provider. Delegates entirely to ``ProjectStatusReader``."""
+        provider. Worker pauses are shared across projects and visible
+        before project initialization."""
+        # A stale or missing registry must not break project status.
+        try:
+            registry = self._load_worker_registry()
+        except EngineConfigError:
+            registry = None
+
         reader = ProjectStatusReader.open(self._config)
         if reader is None:
-            return ProjectStatusSnapshot(
+            snapshot = ProjectStatusSnapshot(
                 initialized=False, project_id=self._config.project.id, project_name=None, mvp=None,
             )
-        try:
-            return self._read_status(reader)
-        finally:
-            reader.close()
+        else:
+            with reader:
+                snapshot = self._read_status(reader, registry)
+        if registry is not None:
+            snapshot = replace(snapshot, workers=self._worker_snapshots(registry))
+        return snapshot
 
     def execution_times(self) -> ExecutionTimeSnapshot:
         """Strictly read-only like ``status()``: sums ``finished_at -
@@ -721,7 +730,9 @@ class OrchestratorEngine:
         finally:
             reader.close()
 
-    def _read_status(self, reader: ProjectStatusReader) -> ProjectStatusSnapshot:
+    def _read_status(
+        self, reader: ProjectStatusReader, registry: WorkerRegistry | None,
+    ) -> ProjectStatusSnapshot:
         cfg = self._config
         try:
             project = reader.project_store.get_project(cfg.project.id)
@@ -738,24 +749,14 @@ class OrchestratorEngine:
                 mvp=MVPStatusSnapshot(mvp_id=cfg.mvp.id, status=None),
             )
 
-        # Loaded once per status() call, not per WorkItem: a stale worker
-        # registry read failure must never break the rest of the status
-        # (it only degrades display-name resolution to "unknown" below).
-        try:
-            registry = self._load_worker_registry()
-        except EngineConfigError:
-            registry = None
-
         work_items = tuple(
             self._work_item_snapshot(reader, wi, registry)
             for wi in sorted(reader.project_store.list_work_items(cfg.mvp.id), key=lambda w: w.work_item_id)
         )
-        workers = self._worker_snapshots(registry) if registry is not None else ()
         return ProjectStatusSnapshot(
             initialized=True, project_id=project.project_id, project_name=project.name,
             mvp=MVPStatusSnapshot(mvp_id=mvp.mvp_id, status=mvp.status.value),
             work_items=work_items,
-            workers=workers,
         )
 
     def _work_item_snapshot(
@@ -1325,17 +1326,22 @@ class OrchestratorEngine:
         if not isinstance(reason, str) or not reason.strip():
             raise EngineError("reactivating a worker requires a non-empty reason")
         registry = self._load_worker_registry()
-        if worker_id not in {w.worker_id for w in registry.all_workers()}:
-            raise EngineError(f"unknown worker: {worker_id!r}")
+        try:
+            registry.get(worker_id)
+        except UnknownWorkerError as exc:
+            raise EngineError(str(exc)) from exc
         health = self._worker_health if self._worker_health is not None else WorkerHealth()
         try:
-            if not health.pause_state(worker_id).paused:
-                raise EngineError(f"worker {worker_id!r} is not paused: nothing to reactivate")
-            health.reactivate(worker_id, reason)
+            health.reactivate(worker_id, reason, require_paused=True)
+        except WorkerReactivationError as exc:
+            raise EngineError(str(exc)) from exc
         finally:
             if self._worker_health is None:
                 health.close()
-        return health.pause_state(worker_id)
+        return WorkerPauseState(
+            worker_id=worker_id, tier=0, paused=False, pause_until=None,
+            out_of_service=False, failed_work_items=(),
+        )
 
     def _drive(
         self, runtime: ProjectRuntime, *, max_cycles: int,
@@ -1442,7 +1448,7 @@ class OrchestratorEngine:
             return self._worker_registry
         try:
             return self._config.load_worker_registry()
-        except WorkerRegistryError as exc:
+        except (WorkerRegistryError, OSError, UnicodeError) as exc:
             raise EngineConfigError(str(exc)) from exc
 
     def close(self) -> None:
