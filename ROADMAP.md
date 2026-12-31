@@ -122,7 +122,7 @@ Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", 
 
 Status: DRAFT (non exécutable).
 
-Objectif : établir la santé de l'installation, des workers et du projet, en lecture seule, sans lancer de modèle ni réparer automatiquement. Les sondes des fournisseurs sont facultatives et explicitement demandées ; les résultats non observés restent `UNKNOWN`.
+Objectif : établir la santé de l'installation, des workers et du projet, en lecture seule, sans réparer automatiquement ni, par défaut, appeler de modèle. Les sondes des fournisseurs et le ping des modèles sont facultatifs et explicitement demandés ; les résultats non observés restent `UNKNOWN`.
 
 Spécification et critères testables : [docs/DOCTOR_SPEC.md](docs/DOCTOR_SPEC.md).
 
@@ -202,20 +202,6 @@ Exigences conservées :
 - **P16 — Revue de simplification** (approuvée pour revue) :
   `Project.current_mvp_id` (compatibilité SQLite et API à analyser) ; empreinte
   d'environnement QA non Python rejetée sans besoin réel.
-
-### Diagnostic de santé (`aido doctor`)
-
-Commande non implémentée, à voter. Le moteur fournit les faits de santé
-réutilisables par l'interface : versions et compatibilité, registre et
-éligibilité des workers, états des fournisseurs et quotas observables, état du
-projet et de Git, prérequis QA et permissions. Les valeurs non vérifiées restent
-`UNKNOWN`. Les sondes réseau doivent être explicitement demandées, bornées et
-ne déclencher aucun appel modèle payant implicitement. Aucun correctif, test QA,
-changement Git ou changement d'état n'est exécuté par `doctor`.
-
-AIDO Code affiche ces faits via les API publiques du moteur, sans dupliquer
-les sondes ; `check_updates()` reste la source unique des mises à jour.
-Le contrat proposé est dans la référence CLI du dépôt AIDO Code.
 
 ### Propositions `À VOTER`
 
