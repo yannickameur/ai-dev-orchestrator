@@ -13,7 +13,7 @@ conservent l'historique.
 | 0.2.24 | 0.2.15 | QA par étape `workitem`, `post_merge`, `release` ([contrat](docs/QA_GOVERNANCE.md#delivery-stages-and-campaigns)) | Publié (release GitHub) |
 | 0.2.25 | 0.2.16 | Cause d'un contrôle non passé, repli sur refus de quota Codex, `TMPDIR` privé, verdict par maquette, `check_updates()` | Publié (release GitHub) |
 | 0.2.26 | 0.2.16 | Codex n'est plus relancé par Ralph après 300 s sans affichage, TDD solo dans chaque phase de développement, lanceur `scripts/run_recipe.py`, sources d'icônes dans les guides UI/UX | Publié (release GitHub) |
-| 0.2.27 | 0.2.16 | Entrée standard des workers et des contrôles toujours fermée : Codex ne reste plus bloqué au démarrage selon la façon de lancer AIDO | Publié (release GitHub) |
+| 0.2.27 | 0.2.17 | Entrée standard des workers et des contrôles toujours fermée : Codex ne reste plus bloqué au démarrage selon la façon de lancer AIDO | Publié (release GitHub) |
 | 0.2.28 | 0.2.18 | Toute reprise (revue, attente de quota, QA seule) se place d'abord sur la branche du WorkItem ; `reopen` accepte un lot resté en cours après une exécution refusée ; approbation d'un changement exact de test protégé ; ping du modèle NVIDIA avant de lui confier un travail | Publié (release GitHub) |
 
 La paire 0.2.25 / 0.2.16 contient les trois lignes précédentes.
@@ -188,6 +188,20 @@ Exigences conservées :
 - **P16 — Revue de simplification** (approuvée pour revue) :
   `Project.current_mvp_id` (compatibilité SQLite et API à analyser) ; empreinte
   d'environnement QA non Python rejetée sans besoin réel.
+
+### Diagnostic de santé (`aido doctor`)
+
+Commande non implémentée, à voter. Le moteur fournit les faits de santé
+réutilisables par l'interface : versions et compatibilité, registre et
+éligibilité des workers, états des fournisseurs et quotas observables, état du
+projet et de Git, prérequis QA et permissions. Les valeurs non vérifiées restent
+`UNKNOWN`. Les sondes réseau doivent être explicitement demandées, bornées et
+ne déclencher aucun appel modèle payant implicitement. Aucun correctif, test QA,
+changement Git ou changement d'état n'est exécuté par `doctor`.
+
+AIDO Code affiche ces faits via les API publiques du moteur, sans dupliquer
+les sondes ; `check_updates()` reste la source unique des mises à jour.
+Le contrat proposé est dans la référence CLI du dépôt AIDO Code.
 
 ### Propositions `À VOTER`
 
