@@ -1054,6 +1054,26 @@ class MVPManager:
             ))
         diagnostic = None
         if result.record.status is not ExecutionStatus.SUCCEEDED:
+            cause = classify_stop(result)
+            produced_output = (
+                len(observed["text"].strip()) > 0 if cause is StopCause.INACTIVITY else None
+            )
+            paused = self._worker_selector.record_failure(
+                worker.worker_id, work_item.work_item_id, cause,
+                produced_output=produced_output,
+            )
+            if paused and on_event is not None:
+                pause_state = self._worker_selector.pause_state(worker.worker_id)
+                deliver("worker.paused", {
+                    "worker": worker.worker_id,
+                    "work_item": work_item.work_item_id,
+                    "cause": cause.value,
+                    "tier": pause_state.tier,
+                    "until": (
+                        pause_state.pause_until.isoformat()
+                        if pause_state.pause_until is not None else None
+                    ),
+                })
             diagnostic = _build_failure_diagnostic(
                 work_item_id=work_item.work_item_id, phase=phase, worker=worker,
                 profile_id=profile.profile_id, model=model, result=result,
@@ -1063,7 +1083,10 @@ class MVPManager:
         else:
             # A successful execution counts as a positive ping for the
             # (provider, model) actually used: no re-ping for 10 minutes.
-            self._worker_selector.record_success(result.record.provider, result.record.model)
+            # It also resets this worker's pause counter and tier to zero.
+            self._worker_selector.record_success(
+                worker.worker_id, result.record.provider, result.record.model,
+            )
         return result, diagnostic
 
     async def _execute_work_item(

@@ -72,6 +72,8 @@ from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND, normalize_mode
 
 if TYPE_CHECKING:
     from orchestrator.complexity_estimation import ComplexityAssessment
+    from orchestrator.stop_cause import StopCause
+    from orchestrator.worker_health import WorkerHealth
 
 
 logger = logging.getLogger(__name__)
@@ -528,6 +530,12 @@ class NoEligibleWorkerError(WorkerSelectorError):
     selection (not just the ones that ended up eligible) — see
     ``ProviderSelectionDiagnostic``. Defaults to ``()`` for callers that
     construct this error directly (e.g. tests) without diagnostics.
+
+    ``paused``, when supplied, describes workers that exist and are capable
+    but are currently paused or out of service: each entry is a
+    ``(worker_id, tier, pause_until_or_none, out_of_service, failed_work_items)``
+    tuple. The refusal message names each one so AIDO never uses a paused
+    worker in silence (WI-SANTE-06).
     """
 
     def __init__(
@@ -536,19 +544,35 @@ class NoEligibleWorkerError(WorkerSelectorError):
         *,
         diagnostics: tuple[ProviderSelectionDiagnostic, ...] = (),
         same_model_worker_ids: tuple[str, ...] = (),
+        paused: tuple[tuple[str, int, object | None, bool, tuple[tuple[str, str], ...]], ...] = (),
     ) -> None:
-        super().__init__(
+        parts = [
             "no eligible worker for required_capabilities="
-            f"{set(request.required_capabilities)!r}"
-            + (
+            f"{set(request.required_capabilities)!r}",
+        ]
+        if same_model_worker_ids:
+            parts.append(
                 f"; not independent of the author (same model identity): {', '.join(same_model_worker_ids)}"
-                if same_model_worker_ids else ""
             )
-            + (f"; providers: {describe_provider_diagnostics(diagnostics)}" if diagnostics else "")
-        )
+        if diagnostics:
+            parts.append(f"; providers: {describe_provider_diagnostics(diagnostics)}")
+        if paused:
+            pause_descriptions = []
+            for worker_id, tier, pause_until, out_of_service, failed_items in paused:
+                if out_of_service:
+                    pause_descriptions.append(f"{worker_id} (hors service, palier {tier})")
+                elif pause_until is not None:
+                    pause_descriptions.append(
+                        f"{worker_id} (en pause jusqu'au {pause_until.isoformat()}, palier {tier})"
+                    )
+                else:
+                    pause_descriptions.append(f"{worker_id} (en pause, palier {tier})")
+            parts.append(f"; workers en pause: {', '.join(pause_descriptions)}")
+        super().__init__("".join(parts))
         self.same_model_worker_ids = same_model_worker_ids
         self.request = request
         self.diagnostics = diagnostics
+        self.paused = tuple(paused)
 
 
 class ReviewIndependenceError(WorkerSelectorError):
@@ -587,6 +611,7 @@ class WorkerSelector:
         policy: WorkerSelectionPolicy | None = None,
         *, clock: Callable[[], datetime] | None = None,
         local_supervisor: LocalInferenceSupervisor | None = None,
+        worker_health: WorkerHealth | None = None,
     ) -> None:
         self._workers = list(workers)
         self._by_id: dict[str, Worker] = {}
@@ -598,20 +623,51 @@ class WorkerSelector:
         self._policy = policy or WorkerSelectionPolicy()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._local_supervisor = local_supervisor
+        self._worker_health = worker_health
 
     async def record_quota_refusal(self, provider: str) -> datetime | None:
         """Excludes a provider that refused an execution on quota; see
         ``QuotaManager.record_refusal``."""
         return await self._quota_manager.record_refusal(provider)
 
-    def record_success(self, provider: str, model: str) -> None:
-        """Record that ``model`` on ``provider`` successfully answered.
+    def record_success(self, worker_id: str, provider: str, model: str) -> None:
+        """Record that ``model`` on ``provider`` successfully answered for ``worker``.
 
         A successful execution counts as a positive ping for the
         ``(provider, model)`` actually used, refreshing the 10-minute
         sign-of-life window so it is not re-pinged on the next selection.
+        It also resets this worker's pause counter and tier to zero via
+        :class:`~orchestrator.worker_health.WorkerHealth` when one is wired.
         """
         self._quota_manager.record_success(provider, model)
+        if self._worker_health is not None:
+            self._worker_health.record_success(worker_id)
+
+    def record_failure(
+        self,
+        worker_id: str,
+        work_item_id: str,
+        cause: StopCause,
+        *,
+        produced_output: bool | None = None,
+    ) -> bool:
+        """Record one failure of ``worker`` on ``work_item`` for WI-SANTE-05.
+
+        Delegates to :class:`~orchestrator.worker_health.WorkerHealth` when
+        wired. Returns ``True`` when this failure triggered a new pause, so
+        callers can emit the public ``worker.paused`` event.
+        """
+        if self._worker_health is not None:
+            return self._worker_health.record_failure(
+                worker_id, work_item_id, cause, produced_output=produced_output,
+            )
+        return False
+
+    def pause_state(self, worker_id: str):
+        """Current pause state of ``worker`` (``None`` when no health store wired)."""
+        if self._worker_health is not None:
+            return self._worker_health.pause_state(worker_id)
+        return None
 
     async def select(
         self, request: WorkerSelectionRequest, *,
@@ -636,6 +692,24 @@ class WorkerSelector:
         author = self._resolve_author(request.author_worker_id)
 
         candidates, same_model = self._filter_by_capabilities_and_governance(request, author)
+
+        # WI-SANTE-06: a paused or out-of-service worker is never selected.
+        # Probe only workers that are currently able to accept work.
+        paused: list[tuple[str, int, object | None, bool, tuple[tuple[str, str], ...]]] = []
+        if self._worker_health is not None:
+            active = []
+            now = self._clock()
+            for worker in candidates:
+                state = self._worker_health.pause_state(worker.worker_id)
+                if state.paused:
+                    paused.append((
+                        worker.worker_id, state.tier, state.pause_until,
+                        state.out_of_service, state.failed_work_items,
+                    ))
+                else:
+                    active.append(worker)
+            candidates = active
+
         assessed = request.complexity_assessment is not None or request.responsibility is not None
         diagnostics = await self._diagnose_candidate_providers(candidates, refresh_local=assessed)
         now = self._clock()
@@ -675,7 +749,9 @@ class WorkerSelector:
         )
 
         if not eligible:
-            raise NoEligibleWorkerError(request, diagnostics=diagnostics, same_model_worker_ids=same_model)
+            raise NoEligibleWorkerError(
+                request, diagnostics=diagnostics, same_model_worker_ids=same_model, paused=tuple(paused),
+            )
 
         quota_pressure_by_provider = {d.provider: d.quota_pressure for d in diagnostics}
 

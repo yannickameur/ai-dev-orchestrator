@@ -82,6 +82,7 @@ from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.ralph_execution_engine import RalphExecutionEngine, launch_incompatibility
 from orchestrator.validation import QualityGateRunner, ValidationStore
 from orchestrator.wait import WaitStore
+from orchestrator.worker_health import WorkerHealth
 from orchestrator.worker_registry import WorkerRegistry
 from orchestrator.worker_selector import Worker, WorkerSelector
 
@@ -257,12 +258,14 @@ class ProjectRuntime:
             )
 
             quota_manager = QuotaManager(adapters, QuotaPolicy(state_ttl=timedelta(minutes=2)), clock=clock)
+            worker_health = WorkerHealth(clock=clock)
             supervisor = (
                 LocalInferenceSupervisor.from_environment()
                 if config.execution.permission_mode is not ExecutionPermissionMode.UNRESTRICTED else None
             )
             worker_selector = WorkerSelector(
-                enabled_workers, quota_manager, registry.selection_policy, clock=clock, local_supervisor=supervisor,
+                enabled_workers, quota_manager, registry.selection_policy, clock=clock,
+                local_supervisor=supervisor, worker_health=worker_health,
             )
             # P12: the project's execution permission policy always reaches
             # RalphExecutionEngine explicitly — never omitted for this path,

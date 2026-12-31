@@ -449,6 +449,39 @@ run` stops with an error naming each provider's state, the WorkItem stays
 `READY` (or `BLOCKED` with the same cause for DEV B) and the next run selects
 again. A due wait is re-checked against the live probe before it resumes.
 
+### Worker pauses (WI-SANTE-05 / WI-SANTE-06)
+
+A worker that repeatedly fails is paused so it is never silently assigned new
+work. Only two causes count as failures: a technical error
+(`technical_error`) or inactivity (`inactivity`, the worker produced nothing
+since launch). A quota exhaustion, a manual stop, a timeout, a frozen test, or
+a motivated work refusal never count and never reset the counter.
+
+Three failures on three distinct WorkItems, without a success between them,
+put the worker in a 1-hour pause. Several failures on the same WorkItem count
+once. A success resets the counter and tier to zero at any tier.
+
+| Tier | Pause duration | Escalation trigger |
+| --- | --- | --- |
+| 1 | 1 hour | 3 distinct failed WorkItems |
+| 2 | 24 hours | 1 new failure after the pause is served |
+| 3 | 7 days | 1 new failure after the 24 h pause is served |
+| 4 | out of service (no end date) | 1 new failure after the 7-day pause is served |
+
+An operator may manually reactivate a worker with a mandatory reason, which
+resets the counter and tier to zero. The pause state is persisted in a shared
+SQLite database (`~/.local/state/ai-dev-orchestrator/worker_health.sqlite`)
+surviving restarts and common to all of the user's projects. It holds the
+worker, the tier, the pause end, the counted WorkItems and causes — never a
+worker's output. An unreadable database never stops AIDO: no worker is
+considered paused and a warning is logged.
+
+A paused or out-of-service worker is never selected for development or
+review; the work passes to the next eligible worker. When every eligible
+worker is paused, the refusal names each worker, its cause, and the end of
+its pause. Every pause produces a log warning and a public `worker.paused`
+event (worker, WorkItem, cause, tier, end of pause).
+
 ### Independent review
 
 A reviewer (DEV B) must not run the author's model: two workers on the same

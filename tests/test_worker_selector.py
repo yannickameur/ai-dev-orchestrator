@@ -28,6 +28,8 @@ from orchestrator.providers.contracts import (
     UnavailabilityReason,
 )
 from orchestrator.quota_manager import QuotaManager, QuotaPolicy
+from orchestrator.stop_cause import StopCause
+from orchestrator.worker_health import WorkerHealth, WorkerPauseState
 from orchestrator.worker_selector import (
     ExecutionProfile,
     NoEligibleWorkerError,
@@ -1051,3 +1053,169 @@ class TestMistralProviderIntegration:
         source = inspect.getsource(worker_selector_module)
         for needle in ("mistral", "vibe", "milo", "juno"):
             assert needle not in source.lower()
+
+
+class TestWorkerHealthIntegration:
+    """WI-SANTE-06: paused workers are never selected, failures/successes
+    feed WorkerHealth, and all-paused refusals name each paused worker."""
+
+    class _Clock:
+        """Mutable clock for advancing time between failures."""
+
+        def __init__(self, now: datetime) -> None:
+            self.now = now
+
+        def __call__(self) -> datetime:
+            return self.now
+
+    def _health(self, tmp_path, clock: "_Clock") -> WorkerHealth:
+        return WorkerHealth(tmp_path / "worker_health.sqlite", clock=clock)
+
+    def _selector_with_health(
+        self,
+        tmp_path,
+        workers: list[Worker],
+        clock: "_Clock",
+        adapters: dict[str, ProviderAdapter] | None = None,
+    ) -> tuple[WorkerSelector, WorkerHealth, QuotaManager]:
+        health = self._health(tmp_path, clock)
+        manager = QuotaManager(
+            adapters or {"anthropic": FakeAdapter(_state("anthropic"))},
+            QuotaPolicy(state_ttl=timedelta(seconds=3600)), clock=clock,
+        )
+        selector = WorkerSelector(workers, manager, clock=clock, worker_health=health)
+        return selector, health, manager
+
+    # ------------------------------------------------------------------
+    # paused workers are skipped
+    # ------------------------------------------------------------------
+
+    def test_paused_worker_is_skipped_in_favor_of_eligible_one(self, tmp_path) -> None:
+        alice = _alice()
+        bob = _alice(worker_id="bob_dev_01", display_name="Bob", priority=50)
+        clock = self._Clock(UTC_NOW)
+        selector, health, _ = self._selector_with_health(tmp_path, [alice, bob], clock)
+
+        # Pause Alice (tier 1 after 3 distinct failures on 3 work items)
+        health.record_failure("claude_dev_01", "wi-1", StopCause.TECHNICAL_ERROR)
+        health.record_failure("claude_dev_01", "wi-2", StopCause.INACTIVITY, produced_output=False)
+        health.record_failure("claude_dev_01", "wi-3", StopCause.TECHNICAL_ERROR)
+        assert health.pause_state("claude_dev_01").paused is True
+
+        chosen = asyncio.run(
+            selector.select(WorkerSelectionRequest(required_capabilities=frozenset({"developer"})))
+        )
+        assert chosen.worker_id == "bob_dev_01"  # Alice paused, Bob selected
+
+    def test_all_eligible_paused_refusal_names_each_worker(self, tmp_path) -> None:
+        alice = _alice()
+        bob = _alice(worker_id="bob_dev_01", display_name="Bob", provider="openai", backend="codex",
+                     model="gpt-5.6-terra")
+        clock = self._Clock(UTC_NOW)
+        selector, health, _ = self._selector_with_health(tmp_path, [alice, bob], clock)
+
+        # Pause both workers
+        for wid in ("claude_dev_01", "bob_dev_01"):
+            health.record_failure(wid, "wi-1", StopCause.TECHNICAL_ERROR)
+            health.record_failure(wid, "wi-2", StopCause.INACTIVITY, produced_output=False)
+            health.record_failure(wid, "wi-3", StopCause.TECHNICAL_ERROR)
+
+        with pytest.raises(NoEligibleWorkerError) as raised:
+            asyncio.run(
+                selector.select(WorkerSelectionRequest(required_capabilities=frozenset({"developer"})))
+            )
+        message = str(raised.value)
+        assert "claude_dev_01" in message and "bob_dev_01" in message
+        assert "en pause" in message
+        assert (UTC_NOW + timedelta(hours=1)).isoformat() in message
+
+    def test_out_of_service_worker_is_named_in_refusal(self, tmp_path) -> None:
+        alice = _alice()
+        clock = self._Clock(UTC_NOW)
+        selector, health, _ = self._selector_with_health(tmp_path, [alice], clock)
+
+        # Drive Alice to out of service (tier 4)
+        for item in ("wi-1", "wi-2", "wi-3"):
+            health.record_failure("claude_dev_01", item, StopCause.TECHNICAL_ERROR)
+        clock.now = UTC_NOW + timedelta(hours=1, seconds=1)
+        health.record_failure("claude_dev_01", "wi-4", StopCause.TECHNICAL_ERROR)  # tier 2
+        clock.now = UTC_NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1)
+        health.record_failure("claude_dev_01", "wi-5", StopCause.TECHNICAL_ERROR)  # tier 3
+        clock.now = (
+            UTC_NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1) + timedelta(days=7, seconds=1)
+        )
+        health.record_failure("claude_dev_01", "wi-6", StopCause.TECHNICAL_ERROR)  # tier 4
+
+        with pytest.raises(NoEligibleWorkerError) as raised:
+            asyncio.run(
+                selector.select(WorkerSelectionRequest(required_capabilities=frozenset({"developer"})))
+            )
+        assert "hors service" in str(raised.value)
+        assert "claude_dev_01" in str(raised.value)
+
+    # ------------------------------------------------------------------
+    # record_success / record_failure feed WorkerHealth
+    # ------------------------------------------------------------------
+
+    def test_record_success_resets_pause_counter(self, tmp_path) -> None:
+        alice = _alice()
+        clock = self._Clock(UTC_NOW)
+        selector, health, _ = self._selector_with_health(tmp_path, [alice], clock)
+
+        # Pause Alice, then record a success
+        health.record_failure("claude_dev_01", "wi-1", StopCause.TECHNICAL_ERROR)
+        health.record_failure("claude_dev_01", "wi-2", StopCause.INACTIVITY, produced_output=False)
+        health.record_failure("claude_dev_01", "wi-3", StopCause.TECHNICAL_ERROR)
+        assert health.pause_state("claude_dev_01").paused is True
+
+        selector.record_success("claude_dev_01", "anthropic", "sonnet")
+        assert health.pause_state("claude_dev_01").tier == 0
+        assert health.pause_state("claude_dev_01").paused is False
+
+    def test_record_failure_returns_true_when_pause_triggered(self, tmp_path) -> None:
+        alice = _alice()
+        clock = self._Clock(UTC_NOW)
+        selector, health, _ = self._selector_with_health(tmp_path, [alice], clock)
+
+        # First two failures: no pause yet
+        assert selector.record_failure("claude_dev_01", "wi-1", StopCause.TECHNICAL_ERROR) is False
+        assert selector.record_failure("claude_dev_01", "wi-2", StopCause.INACTIVITY, produced_output=False) is False
+        # Third distinct failure: pause triggered
+        assert selector.record_failure("claude_dev_01", "wi-3", StopCause.TECHNICAL_ERROR) is True
+        assert health.pause_state("claude_dev_01").paused is True
+
+    def test_non_counting_cause_does_not_record(self, tmp_path) -> None:
+        alice = _alice()
+        clock = self._Clock(UTC_NOW)
+        selector, health, _ = self._selector_with_health(tmp_path, [alice], clock)
+
+        assert selector.record_failure("claude_dev_01", "wi-1", StopCause.QUOTA_REFUSED) is False
+        assert selector.record_failure("claude_dev_01", "wi-2", StopCause.MAX_ITERATIONS) is False
+        assert selector.record_failure("claude_dev_01", "wi-3", StopCause.TIMEOUT) is False
+        assert health.pause_state("claude_dev_01").failed_work_items == ()
+
+    def test_no_health_wired_is_no_op(self, tmp_path) -> None:
+        alice = _alice()
+        clock = self._Clock(UTC_NOW)
+        manager = QuotaManager(
+            {"anthropic": FakeAdapter(_state("anthropic"))},
+            QuotaPolicy(state_ttl=timedelta(seconds=3600)), clock=clock,
+        )
+        selector = WorkerSelector([alice], manager, clock=clock)  # no worker_health
+
+        assert selector.record_failure("claude_dev_01", "wi-1", StopCause.TECHNICAL_ERROR) is False
+        selector.record_success("claude_dev_01", "anthropic", "sonnet")  # no error, just quota_manager
+
+    def test_pause_state_delegates(self, tmp_path) -> None:
+        alice = _alice()
+        clock = self._Clock(UTC_NOW)
+        selector, health, _ = self._selector_with_health(tmp_path, [alice], clock)
+
+        health.record_failure("claude_dev_01", "wi-1", StopCause.TECHNICAL_ERROR)
+        health.record_failure("claude_dev_01", "wi-2", StopCause.INACTIVITY, produced_output=False)
+        health.record_failure("claude_dev_01", "wi-3", StopCause.TECHNICAL_ERROR)
+
+        state = selector.pause_state("claude_dev_01")
+        assert isinstance(state, WorkerPauseState)
+        assert state.paused is True
+        assert state.tier == 1

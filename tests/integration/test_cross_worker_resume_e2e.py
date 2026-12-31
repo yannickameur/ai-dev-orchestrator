@@ -482,9 +482,9 @@ class TestCrossWorkerColdResumeE2E:
         successes = []
         record_success = WorkerSelector.record_success
 
-        def capture_success(selector: WorkerSelector, provider: str, model: str) -> None:
+        def capture_success(selector: WorkerSelector, worker_id: str, provider: str, model: str) -> None:
             successes.append((provider, model))
-            record_success(selector, provider, model)
+            record_success(selector, worker_id, provider, model)
 
         monkeypatch.setattr(WorkerSelector, "record_success", capture_success)
         result = _run_phase_two(facts)

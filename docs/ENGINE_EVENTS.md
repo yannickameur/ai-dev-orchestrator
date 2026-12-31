@@ -20,6 +20,8 @@ Optional fields are `execution_id`, `phase`, `status`, `worker_id`,
 | `provider.quota_refused` | `provider`, `code`, `resets_at` (ISO or `null`) | The backend refused the execution on quota; the provider is excluded. |
 | `execution.cleanup` | `notes` (list of strings) | Ending the execution needed cleanup: leftover processes terminated, or its private `TMPDIR` kept, or a script crashed (script, time, reason). Never a verdict. |
 
+| `worker.paused` | `worker`, `work_item`, `cause`, `tier`, `until` | A worker was paused after repeated failures (technical error or inactivity). `worker` is the worker id, `work_item` the project-qualified WorkItem, `cause` the counting cause, `tier` the new pause tier (1: 1 h, 2: 24 h, 3: 7 days, 4: out of service), `until` the pause end (ISO, or `null` for out of service). Never contains secrets. |
+
 `execution.inactivity` is followed by the phase's `*.interrupted` event.
 The run's `FailureDiagnostic.interruption_reason` is `"inactivity"` or
 `"timeout"` when observed, and `None` for older or non-interrupted results.

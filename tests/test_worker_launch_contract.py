@@ -259,7 +259,7 @@ def test_execution_success_is_reused_by_the_selector():
     adapter = _Answering("nvidia", silent={NEMOTRON})
     selector = _pinged_selector([_vivi()], adapter)
 
-    selector.record_success("nvidia", NEMOTRON)
+    selector.record_success("vivi", "nvidia", NEMOTRON)
 
     assert _select(selector).worker_id == "vivi"
     assert adapter.pinged == []
