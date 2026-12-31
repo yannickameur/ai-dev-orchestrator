@@ -233,25 +233,3 @@ def test_no_answering_worker_is_an_explicit_refusal():
 
 def test_a_provider_without_ping_relies_on_its_own_probe():
     assert _select(_selector([_worker("sonnet", "anthropic", "claude_code", "claude-sonnet-5-5")])).worker_id == "sonnet"
-
-
-@pytest.mark.parametrize("script,answers", [
-    ("""echo '{"type":"step_start"}'; echo '{"type":"text","part":{"text":"OK"}}'""", True),
-    ("""echo '{"type":"step_start"}'""", False),  # seen for real: model withdrawn, exit code 0
-    ("""echo '{"type":"error"}'; exit 1""", False),
-    ("sleep 30", False),
-])
-def test_nvidia_ping_needs_a_real_answer_of_the_model(tmp_path, script, answers):
-    from orchestrator.providers.opencode_nvidia_adapter import OpenCodeNvidiaAdapter
-
-    cli = tmp_path / "opencode"
-    cli.write_text(f"#!/bin/sh\n{script}\n")
-    cli.chmod(0o755)
-    adapter = OpenCodeNvidiaAdapter(cli=str(cli), ping_timeout_seconds=1)
-    assert asyncio.run(adapter.ping(NEMOTRON)) is answers
-
-
-def test_nvidia_ping_without_cli_is_no_answer(tmp_path):
-    from orchestrator.providers.opencode_nvidia_adapter import OpenCodeNvidiaAdapter
-
-    assert asyncio.run(OpenCodeNvidiaAdapter(cli=str(tmp_path / "absent")).ping(NEMOTRON)) is False

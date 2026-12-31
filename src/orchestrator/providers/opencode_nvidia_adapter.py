@@ -3,8 +3,8 @@
 OpenCode does not expose quota or pricing through this integration, so both
 remain unknown. The API key is checked for presence only and is never read
 into provider state or probe output. The probe therefore says nothing of the
-service itself: ``ping`` asks the model for one word, through the same command
-as a real execution, in an empty directory.
+service itself: ``ping`` asks the model for one token, directly through the
+NVIDIA API (never by launching OpenCode), in an empty directory.
 """
 
 from __future__ import annotations
@@ -13,14 +13,30 @@ import asyncio
 import json
 import os
 import shutil
-import tempfile
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Callable
 
-from orchestrator.posix_subprocess import run_in_new_process_group
 from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.providers.contracts import ProviderAvailability, ProviderState, UnavailabilityReason
+
+# NVIDIA integration endpoint (see ROADMAP.md, worker-health facts).
+_NVIDIA_CHAT_COMPLETIONS = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+
+def _nvidia_model_id(model: str) -> str:
+    """Registry model id sent to NVIDIA: without its first ``nvidia/`` prefix.
+
+    ``nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`` becomes
+    ``nvidia/nemotron-3.5-super-vl-120b-a12b``. Only the leading prefix is
+    stripped; the rest of the id is sent unchanged.
+    """
+    name = model.strip()
+    prefix = "nvidia/"
+    if name.startswith(prefix):
+        name = name[len(prefix):]
+    return name
 
 
 class OpenCodeNvidiaAdapter(ProviderAdapter):
@@ -47,19 +63,50 @@ class OpenCodeNvidiaAdapter(ProviderAdapter):
         )
 
     async def ping(self, model: str) -> bool:
-        argv = [self.cli, "run", "--format", "json", "--model", model, "Reply with OK only."]
-        with tempfile.TemporaryDirectory(prefix="aido-ping-") as empty:
-            try:
-                _, stdout, _ = await run_in_new_process_group(argv, Path(empty), self._ping_timeout_seconds)
-            except (OSError, asyncio.TimeoutError):
-                return False
-        # The exit code proves nothing: OpenCode can exit 0 without any answer.
-        return any(_is_answer(line) for line in stdout.splitlines())
+        """One direct single-token sign of life for ``model`` via the NVIDIA API.
 
+        Never launches OpenCode. Returns True only on HTTP 200 containing a
+        ``choice``; False on 401, 404, any other error, an unreadable
+        response, or a timeout, always without raising. The API key is sent
+        in the ``Authorization`` header and never echoed in output, logs, or
+        exceptions.
+        """
+        return await asyncio.to_thread(self._ping_once, model)
 
-def _is_answer(line: bytes) -> bool:
-    try:
-        event = json.loads(line)
-        return event["type"] == "text" and bool(event["part"]["text"].strip())
-    except (ValueError, TypeError, KeyError, AttributeError):
-        return False
+    def _ping_once(self, model: str) -> bool:
+        api_key = os.environ.get("NVIDIA_API_KEY")
+        if not api_key:
+            return False
+        payload = {
+            "model": _nvidia_model_id(model),
+            "messages": [{"role": "user", "content": "Reply with OK only."}],
+            "max_tokens": 1,
+        }
+        request = urllib.request.Request(
+            _NVIDIA_CHAT_COMPLETIONS,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self._ping_timeout_seconds) as response:
+                if response.status != 200:
+                    return False
+                raw = response.read()
+        except Exception:
+            # Any network/timeout/HTTP error means "no sign of life": fail
+            # closed for selection, never propagate (no key in any exception).
+            return False
+        try:
+            body = json.loads(raw)
+        except (ValueError, TypeError):
+            return False
+        return (
+            isinstance(body, dict)
+            and isinstance(body.get("choices"), list)
+            and bool(body["choices"])
+        )
