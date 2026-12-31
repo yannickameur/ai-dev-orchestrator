@@ -322,10 +322,11 @@ remains, selection falls back to the existing cloud pool. A hard
 `require_distinct_provider_for_review` policy still takes precedence.
 
 **Sign of life.** Before assigning a developer or reviewer, the selector
-checks the model that will run. A positive ping is valid for ten minutes
-from the response, within the current run. Workers using the same provider
-and model share that result. A successful execution starts a new ten-minute
-window for the provider and model it used. At expiry, the selector pings again.
+uses the chosen model for any model-specific ping. A positive ping is valid
+for ten minutes from the response, within the current run. Workers using the
+same provider and model share that result. A successful execution starts a
+new ten-minute window for the provider and model it used. At expiry, the
+selector pings again.
 
 A negative ping skips workers on that provider and model for the current
 selection. If no eligible worker remains, the refusal identifies the silent
@@ -335,7 +336,8 @@ key is renewed.
 
 Codex checks the app-server `model/list` response without inference. Claude
 sends a lightweight request to the selected model. Ollama checks the installed
-model inventory without loading a model or running inference.
+model inventory without loading a model or running inference. Mistral Vibe and
+Gravity rely on their provider availability probes.
 
 ### NVIDIA workers through OpenCode
 
