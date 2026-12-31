@@ -291,11 +291,135 @@ class TestAdapterProbeWithInjectedSubprocess:
             "-p",
             "--model",
             "haiku",
+            "--tools",
+            "",
+            "--system-prompt",
+            "Reply OK.",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
             "--output-format",
             "stream-json",
             "--verbose",
             "Réponds uniquement STATUS_OK",
         ]
+
+    def test_probe_uses_custom_system_prompt(self) -> None:
+        captured_args = {}
+
+        async def fake_runner(args, timeout):
+            captured_args["args"] = list(args)
+            return 0, b'{"type": "result", "is_error": false, "result": "ok"}\n', b""
+
+        adapter = ClaudeCodeAdapter(
+            system_prompt="You are a helper.",
+            subprocess_runner=fake_runner,
+            clock=lambda: UTC_NOW,
+        )
+        asyncio.run(adapter.probe())
+
+        assert "--system-prompt" in captured_args["args"]
+        idx = captured_args["args"].index("--system-prompt")
+        assert captured_args["args"][idx + 1] == "You are a helper."
+
+
+class TestAdapterPingWithInjectedSubprocess:
+    async def _fake_runner_factory(self, exit_code: int, stdout: bytes, stderr: bytes):
+        async def _runner(args, timeout):
+            return exit_code, stdout, stderr
+
+        return _runner
+
+    def _lines_with_result(self, is_error: bool) -> list[str]:
+        import json
+
+        return [
+            json.dumps({"type": "result", "is_error": is_error, "result": "ok"}),
+        ]
+
+    def test_ping_returns_true_on_error_free_result(self) -> None:
+        async def fake_runner(args, timeout):
+            return 0, b'{"type": "result", "is_error": false, "result": "ok"}\n', b""
+
+        adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is True
+
+    def test_ping_pings_requested_model_not_probe_model(self) -> None:
+        captured_args = {}
+
+        async def fake_runner(args, timeout):
+            captured_args["args"] = list(args)
+            return 0, b'{"type": "result", "is_error": false, "result": "ok"}\n', b""
+
+        adapter = ClaudeCodeAdapter(
+            model="haiku",
+            subprocess_runner=fake_runner,
+            clock=lambda: UTC_NOW,
+        )
+        asyncio.run(adapter.ping("qwen3.5:9b"))
+
+        assert captured_args["args"][captured_args["args"].index("--model") + 1] == "qwen3.5:9b"
+
+    def test_ping_returns_false_on_non_zero_exit(self) -> None:
+        # Unknown model → claude exits non-zero → negative ping, no exception.
+        async def fake_runner(args, timeout):
+            return 1, b"", b"error: model not found"
+
+        adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
+
+        assert asyncio.run(adapter.ping("unknown-model")) is False
+
+    def test_ping_returns_false_on_error_result(self) -> None:
+        async def fake_runner(args, timeout):
+            return 0, b'{"type": "result", "is_error": true, "result": ""}\n', b""
+
+        adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_returns_false_on_timeout(self) -> None:
+        async def fake_runner(args, timeout):
+            raise asyncio.TimeoutError()
+
+        adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_returns_false_on_invalid_stream(self) -> None:
+        async def fake_runner(args, timeout):
+            return 0, b"{not valid json\n", b""
+
+        adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_returns_false_on_no_result_event(self) -> None:
+        import json
+
+        async def fake_runner(args, timeout):
+            return 0, json.dumps({"type": "system", "subtype": "init"}).encode() + b"\n", b""
+
+        adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_uses_lightweight_command(self) -> None:
+        captured_args = {}
+
+        async def fake_runner(args, timeout):
+            captured_args["args"] = list(args)
+            return 0, b'{"type": "result", "is_error": false, "result": "ok"}\n', b""
+
+        adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
+        asyncio.run(adapter.ping("qwen3.5:9b"))
+
+        args = captured_args["args"]
+        assert "--tools" in args and "" in args
+        assert "--system-prompt" in args
+        assert "--strict-mcp-config" in args
+        assert "--setting-sources" in args and "" in args
+        assert "--output-format" in args and "stream-json" in args
 
 
 class TestDefaultSubprocessRunnerTimeout:
