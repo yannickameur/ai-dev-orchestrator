@@ -320,6 +320,27 @@ different `worker_id` from the author. When no eligible preferred worker
 remains, selection falls back to the existing cloud pool. A hard
 `require_distinct_provider_for_review` policy still takes precedence.
 
+**Sign of life.** Just before handing work to the chosen worker, the selector
+asks its provider whether the model answers. If it does not, every worker on
+that model is skipped for this selection and the next eligible one is tried.
+With none left, the refusal names the provider with `no_answer`. Claude and
+Codex are not pinged: their availability probe already contacts the service
+and reads the remaining quota.
+
+### NVIDIA workers through OpenCode
+
+`provider: nvidia` with `backend: opencode` needs the `opencode` command on the
+`PATH` and `NVIDIA_API_KEY` in the environment, never in the registry. Declare
+`permission_mode: unrestricted` on each worker: OpenCode has no verified
+translation of the `standard` mode. A disabled example is in
+`config/workers.yaml`.
+
+- The probe only checks that the command and the key are present; no quota is
+  observable. The ping is therefore a real one-word request (about 2 s,
+  60 s at most), sent before each selection of such a worker.
+- Two workers on the same model never review each other. Declare a second model
+  to get an independent NVIDIA reviewer.
+
 ## Private TMPDIR
 
 Every QA command and every worker execution gets its own `TMPDIR`, created

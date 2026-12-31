@@ -123,7 +123,24 @@ Both `QARunStore.record_result` and `QARunStore.record_verdict` are insert-only 
 
 `ProtectedTestChange.is_unauthorized` is `True` only when a change was detected **and** no `TestChangeAuthorization` was supplied for that path. A brand-new file outside the captured baseline is never inspected at all — "new unprotected test" is not a violation by construction.
 
-`TestChangeAuthorization` requires an `ExpectedChangeSource` (`ACCEPTANCE_CRITERIA`/`SPECIFICATION`/`ROADMAP_DECISION`/`ARCHITECTURE_DECISION`/`HUMAN_APPROVAL`) and a non-empty justification — this module implements only the contract, not a full human-approval workflow. `has_unauthorized_change(...)` is the direct input to `evaluate_qa_verdict`'s `unauthorized_protected_change` kwarg — an unauthorized protected-test mutation always produces `FAIL`, never `PASS`, regardless of what any engine reports.
+`TestChangeAuthorization` requires an `ExpectedChangeSource` (`ACCEPTANCE_CRITERIA`/`SPECIFICATION`/`ROADMAP_DECISION`/`ARCHITECTURE_DECISION`/`HUMAN_APPROVAL`) and a non-empty justification — this module implements only the contract. `has_unauthorized_change(...)` is the direct input to `evaluate_qa_verdict`'s `unauthorized_protected_change` kwarg — an unauthorized protected-test mutation always produces `FAIL`, never `PASS`, regardless of what any engine reports.
+
+### Approving one exact change
+
+When a product rule changes, an operator can approve one change of one protected test for one WorkItem (CLI: `aido approve-test-change`):
+
+```python
+engine.approve_test_change("wi-1", path="test/rights_test.py", commit_sha="<40-character SHA>", dry_run=True)
+engine.approve_test_change("wi-1", path="test/rights_test.py", commit_sha="<40-character SHA>", reason="rule X changed")
+```
+
+- The preflight returns the whole diff covered, from the WorkItem's `base_sha` to `commit_sha`, and writes nothing.
+- The commit must be on the WorkItem's work branch, whose tip still holds the approved content. The path must be declared as a protected test. Patterns, additions and deletions are refused.
+- Final QA accepts the change only for the same WorkItem and file, with the same SHA-256 before and after, and with the approved commit in the candidate's history. Any later edit of the file needs a new approval.
+- Approvals are append-only, in `qa_runs.sqlite3`; the latest one for a WorkItem and file is in force. The QA run that used one logs `protected_test_change_approved`. A verdict already recorded never changes.
+- Recording needs the exclusive project lock, so it is refused while a run is active: a worker cannot approve its own change through the engine.
+
+`engine.reopen_work_item("wi-1", reason="...")` (CLI: `aido reopen`) then lets the next run resume a `failed` WorkItem. If only the DEV B review is owed, the run resumes there, on the WorkItem's branch, with an independent worker, then QA. A WorkItem left `running` by an execution the engine refused (commit identity audit) is accepted too, unless its branch holds a refused commit.
 
 ## Regression Knowledge Base — Git vs SQLite Boundary
 

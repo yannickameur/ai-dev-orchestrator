@@ -72,6 +72,41 @@ class TestChangeAuthorization:
 
 
 @dataclass(frozen=True, slots=True)
+class ApprovedTestChange:
+    """An operator's approval of one exact change: this WorkItem, this file,
+    from this content to this content, as read in ``commit_sha``. Any other
+    WorkItem, file or content stays unauthorized."""
+
+    work_item_id: str
+    path: str
+    base_sha: str
+    commit_sha: str
+    digest_before: str
+    digest_after: str
+    justification: str
+    approved_at: datetime
+
+    def __post_init__(self) -> None:
+        for name in ("work_item_id", "path", "base_sha", "commit_sha", "digest_before", "digest_after", "justification"):
+            _require_non_empty_str(getattr(self, name), field_name=f"ApprovedTestChange.{name}")
+        _require_aware(self.approved_at, field_name="ApprovedTestChange.approved_at")
+
+    def covers(self, change: ProtectedTestChange, *, work_item_id: str) -> bool:
+        return (
+            self.work_item_id == work_item_id
+            and self.path == change.path
+            and self.digest_before == change.digest_before
+            and self.digest_after == change.digest_after
+        )
+
+    def authorization(self) -> TestChangeAuthorization:
+        return TestChangeAuthorization(
+            path=self.path, source=ExpectedChangeSource.HUMAN_APPROVAL, justification=self.justification,
+            authorized_at=self.approved_at, reference=self.commit_sha,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ProtectedTestFileState:
     """One protected file's digest at baseline-capture time. ``digest is
     None`` only if the file did not exist at capture time."""
