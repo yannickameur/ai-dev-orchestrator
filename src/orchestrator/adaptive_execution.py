@@ -402,6 +402,12 @@ class AdaptiveExecutionSelector:
             recommended_reasoning = None
             recommendation_id = None
 
+        def resolve(worker: Worker) -> tuple[ExecutionProfile, str]:
+            return resolve_profile(
+                worker, minimum_quality_tier=minimum_quality_tier,
+                recommended_reasoning=recommended_reasoning,
+            )
+
         worker = await self._worker_selector.select(
             WorkerSelectionRequest(
                 required_capabilities=required_capabilities,
@@ -411,12 +417,10 @@ class AdaptiveExecutionSelector:
                 complexity_assessment=assessment,
                 work_item_id=estimation_request.work_item_id,
                 cloud_only=assessment is None,
-            )
+            ),
+            profile_for=lambda candidate: resolve(candidate)[0],
         )
-        profile, rationale = resolve_profile(
-            worker, minimum_quality_tier=minimum_quality_tier,
-            recommended_reasoning=recommended_reasoning,
-        )
+        profile, rationale = resolve(worker)
 
         if assessment is not None:
             rationale = f"local_level={assessment.level.value}. {rationale} " + " ".join(assessment.reasons)

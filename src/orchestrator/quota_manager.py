@@ -130,10 +130,7 @@ class QuotaManager:
         #: Providers that refused an execution: until when, or ``None`` for as
         #: long as this manager lives (one run).
         self._refused: dict[str, datetime | None] = {}
-        #: Positive sign-of-life results per (provider, model): ``(result,
-        #: observed_at)``. Only positive results are cached; a negative ping
-        #: is never preserved so the next selection always re-pings.
-        self._ping_results: dict[tuple[str, str], tuple[bool, datetime]] = {}
+        self._last_answer: dict[tuple[str, str], datetime] = {}
 
     async def record_refusal(self, provider: str) -> datetime | None:
         """A provider refused an execution on quota. It is treated as
@@ -203,33 +200,20 @@ class QuotaManager:
         model is not re-pinged for every selection; after that window it is
         re-pinged. A negative result is never cached: the next selection
         always re-pings, so a worker returns as soon as its model answers
-        again (for example after a key rotation). Ollama models are never
-        loaded for a ping -- ``OllamaAdapter.ping`` is a no-op returning
-        ``True`` without starting any model.
+        again (for example after a key rotation).
         """
         adapter = self._require_adapter(provider)
-        now = self._now()
-        cached = self._ping_results.get((provider, model))
-        if cached is not None:
-            result, observed_at = cached
-            if result and now - observed_at <= PING_TTL:
-                return True
-            # A negative or expired entry: fall through and re-ping.
+        observed_at = self._last_answer.get((provider, model))
+        if observed_at is not None and self._now() - observed_at < PING_TTL:
+            return True
         result = await adapter.ping(model)
         if result:
-            self._ping_results[(provider, model)] = (True, now)
-        # A negative ping is never preserved.
+            self.record_success(provider, model)
         return result
 
     def record_success(self, provider: str, model: str) -> None:
-        """Record a successful execution as fresh positive liveness.
-
-        A successful run counts as a positive ping for the ``(provider,
-        model)`` actually used, refreshing the 10-minute sign-of-life window
-        without a real provider call. Overrides any previously cached
-        negative for the same key.
-        """
-        self._ping_results[(provider, model)] = (True, self._now())
+        """Refresh model liveness after a positive ping or successful execution."""
+        self._last_answer[(provider, model)] = self._now()
 
     async def refresh_all(self) -> dict[str, ProviderState]:
         """Force a real probe for every registered provider, concurrently.

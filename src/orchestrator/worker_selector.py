@@ -613,13 +613,17 @@ class WorkerSelector:
         """
         self._quota_manager.record_success(provider, model)
 
-    async def select(self, request: WorkerSelectionRequest) -> Worker:
+    async def select(
+        self, request: WorkerSelectionRequest, *,
+        profile_for: Callable[[Worker], ExecutionProfile] = Worker.profile,
+    ) -> Worker:
         """The best eligible worker whose model answers. A silent model is
-        skipped, for every worker running it, during this selection only."""
+        skipped, for every worker running it, during this selection only.
+        ``profile_for`` resolves the profile the caller will run."""
         silent: set[tuple[str, str]] = set()
         while True:
-            worker = await self._select_candidate(request, silent)
-            model = worker.profile().model
+            worker = await self._select_candidate(request, silent, profile_for)
+            model = profile_for(worker).model
             if await self._quota_manager.answers(worker.provider, model):
                 return worker
             logger.warning("worker %s skipped: %s does not answer", worker.display_name, model)
@@ -627,6 +631,7 @@ class WorkerSelector:
 
     async def _select_candidate(
         self, request: WorkerSelectionRequest, silent: set[tuple[str, str]],
+        profile_for: Callable[[Worker], ExecutionProfile],
     ) -> Worker:
         author = self._resolve_author(request.author_worker_id)
 
@@ -651,7 +656,7 @@ class WorkerSelector:
                     worker = self._with_qualified_profile(worker, request, diagnostic)
                 if worker is None:
                     continue
-            if (worker.provider, worker.profile().model) in silent:
+            if silent and (worker.provider, profile_for(worker).model) in silent:
                 continue
             eligible.append(worker)
 

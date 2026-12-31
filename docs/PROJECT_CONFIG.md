@@ -321,22 +321,21 @@ different `worker_id` from the author. When no eligible preferred worker
 remains, selection falls back to the existing cloud pool. A hard
 `require_distinct_provider_for_review` policy still takes precedence.
 
-**Sign of life.** Just before handing work to the chosen worker, the selector
-asks its provider whether the model answers. If it does not, every worker on
-that model is skipped for this selection and the next eligible one is tried.
-With none left, the refusal names the provider with `no_answer`. Codex checks
-for the model in the app-server `model/list` response without inference. Claude
-uses the availability probe as its sign of life.
+**Sign of life.** Before assigning a developer or reviewer, the selector
+checks the model that will run. A positive ping is valid for ten minutes
+from the response, within the current run. Workers using the same provider
+and model share that result. A successful execution starts a new ten-minute
+window for the provider and model it used. At expiry, the selector pings again.
 
-**Signe de vie valable dix minutes.** Un ping positif vaut dix minutes pour ce
-fournisseur et ce modèle, quel que soit le worker : le modèle n'est pas
-re-pingé pendant cette fenêtre. Une exécution réussie compte comme un ping
-positif pour le modèle réellement utilisé. Un ping négatif n'est jamais
-conservé : la sélection suivante re-pingue toujours, de sorte qu'un worker
-revient dès que son modèle répond à nouveau (par exemple après le renouvellement
-d'une clé). La règle s'applique à la sélection d'un développeur comme d'un
-relecteur. Un modèle Ollama n'est jamais chargé pour un ping (le ping Ollama
-ne déclenche aucune inférence).
+A negative ping skips workers on that provider and model for the current
+selection. If no eligible worker remains, the refusal identifies the silent
+provider with `no_answer`. The next selection retries the ping for an eligible
+worker, so it can return as soon as the model answers, for example after an API
+key is renewed.
+
+Codex checks the app-server `model/list` response without inference. Claude
+sends a lightweight request to the selected model. Ollama checks the installed
+model inventory without loading a model or running inference.
 
 ### NVIDIA workers through OpenCode
 
@@ -346,11 +345,12 @@ ne déclenche aucune inférence).
 translation of the `standard` mode. A disabled example is in
 `config/workers.yaml`.
 
-- The readiness probe checks for the command and API key. Before selecting a
-  worker, AIDO sends a direct HTTPS request to NVIDIA with `max_tokens: 1`,
-  using the registry model ID with its first `nvidia/` prefix removed. The
-  ping succeeds when NVIDIA returns HTTP 200 with a choice within 60 seconds.
-  The API key is sent in the authorization header, and redirects are refused.
+- The readiness probe checks for the command and API key. When NVIDIA model
+  liveness needs a new ping under the ten-minute rule above, AIDO sends a
+  direct HTTPS request with `max_tokens: 1`, using the registry model ID with
+  its first `nvidia/` prefix removed. The ping succeeds when NVIDIA returns
+  HTTP 200 with a choice within 60 seconds. The API key is sent in the
+  authorization header, and redirects are refused.
 - Two workers on the same model never review each other. Declare a second model
   to get an independent NVIDIA reviewer.
 

@@ -231,5 +231,39 @@ def test_no_answering_worker_is_an_explicit_refusal():
         _select(_pinged_selector([_vivi(), _vidia()], _Answering("nvidia", silent={NEMOTRON})))
 
 
+def test_positive_ping_is_shared_between_developer_and_reviewer_workers():
+    adapter = _Answering("nvidia")
+    author = _worker("author", "openai", "codex", "gpt-x", priority=-1)
+    selector = _pinged_selector([_vivi(), _vidia(), author], adapter)
+
+    assert _select(selector, excluded_worker_ids=frozenset({"vidia"})).worker_id == "vivi"
+    assert _select(selector, author_worker_id="author", excluded_worker_ids=frozenset({"vivi"})).worker_id == "vidia"
+    assert adapter.pinged == [NEMOTRON]
+
+
+@pytest.mark.parametrize("author_worker_id", [None, "author"])
+def test_silent_worker_returns_on_the_next_selection(author_worker_id):
+    adapter = _Answering("nvidia", silent={NEMOTRON})
+    author = _worker("author", "openai", "codex", "gpt-x")
+    selector = _pinged_selector([_vivi(), author], adapter)
+    request = dict(author_worker_id=author_worker_id, excluded_worker_ids=frozenset({"author"}))
+
+    with pytest.raises(NoEligibleWorkerError, match="nvidia: no_answer"):
+        _select(selector, **request)
+    adapter.silent.clear()
+    assert _select(selector, **request).worker_id == "vivi"
+    assert adapter.pinged == [NEMOTRON, NEMOTRON]
+
+
+def test_execution_success_is_reused_by_the_selector():
+    adapter = _Answering("nvidia", silent={NEMOTRON})
+    selector = _pinged_selector([_vivi()], adapter)
+
+    selector.record_success("nvidia", NEMOTRON)
+
+    assert _select(selector).worker_id == "vivi"
+    assert adapter.pinged == []
+
+
 def test_a_provider_without_ping_relies_on_its_own_probe():
     assert _select(_selector([_worker("sonnet", "anthropic", "claude_code", "claude-sonnet-5-5")])).worker_id == "sonnet"

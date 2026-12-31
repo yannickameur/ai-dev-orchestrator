@@ -474,10 +474,22 @@ def _run_phase_two(facts: PhaseOneFacts) -> PhaseTwoResult:
 
 
 class TestCrossWorkerColdResumeE2E:
-    def test_worker_a_interrupted_worker_b_completes_after_cold_restart(self, tmp_path: Path) -> None:
+    def test_worker_a_interrupted_worker_b_completes_after_cold_restart(
+        self, tmp_path: Path, monkeypatch,
+    ) -> None:
         source = _create_ralph_spike_fixture_source(tmp_path)
         facts = _run_phase_one(tmp_path, source)
+        successes = []
+        record_success = WorkerSelector.record_success
+
+        def capture_success(selector: WorkerSelector, provider: str, model: str) -> None:
+            successes.append((provider, model))
+            record_success(selector, provider, model)
+
+        monkeypatch.setattr(WorkerSelector, "record_success", capture_success)
         result = _run_phase_two(facts)
+
+        assert successes == [(PROVIDER_B, "model-b-standard"), (PROVIDER_B, "model-c-standard")]
 
         # --- worker identity: never the same worker ---------------------
         assert result.decision_b_worker_id == WORKER_B_ID
