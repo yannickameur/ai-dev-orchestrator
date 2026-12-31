@@ -222,6 +222,10 @@ class RalphTimeoutError(RalphExecutionEngineError):
 class RalphInactivityError(RalphTimeoutError):
     """The worker stopped producing subprocess output."""
 
+    def __init__(self, message: str, *, produced_output: bool | None = None) -> None:
+        super().__init__(message)
+        self.produced_output = produced_output
+
 
 class RalphEventParseError(RalphExecutionEngineError):
     """Raised when a Ralph events JSONL line is invalid or missing required fields."""
@@ -612,6 +616,8 @@ class ExecutionResult:
     #: What ending this execution took: leftover processes terminated, private
     #: ``TMPDIR`` kept. Observational only.
     cleanup_notes: tuple[str, ...] = ()
+    #: Whether an inactivity stop was preceded by output or a verified activity signal.
+    produced_output: bool | None = None
 
 
 def parse_ralph_events(lines: Sequence[str]) -> list[RalphEvent]:
@@ -1404,7 +1410,9 @@ async def _default_subprocess_runner(
             inactivity_timeout=window if armed else None, **extra,
         )
     except SubprocessInactivityError as exc:
-        raise RalphInactivityError(f"ralph produced no output for {window:g}s") from exc
+        raise RalphInactivityError(
+            f"ralph produced no output for {window:g}s", produced_output=exc.produced_output,
+        ) from exc
     except asyncio.TimeoutError:
         note = f" (initial budget, up to {extension.max_count} extensions)" if extension is not None else ""
         raise RalphTimeoutError(f"ralph run timed out after {timeout}s{note}")
@@ -1751,6 +1759,7 @@ class RalphExecutionEngine:
                     return ExecutionResult(
                         record=updated, untracked_changes=untracked_changes,
                         interruption_reason="inactivity" if isinstance(exc, RalphInactivityError) else "timeout",
+                        produced_output=exc.produced_output if isinstance(exc, RalphInactivityError) else None,
                         deadline_extensions=deadline.extensions, deadline_stop_reason=deadline.stop_reason,
                     )
                 except asyncio.CancelledError:

@@ -58,6 +58,7 @@ from orchestrator.qa import (
 )
 from orchestrator.recovery import RecoveryCoordinator
 from orchestrator.ralph_execution_engine import ExecutionResult
+from orchestrator.stop_cause import StopCause
 from orchestrator.validation import (
     QualityGateRunner,
     ValidationCommand,
@@ -68,6 +69,7 @@ from orchestrator.validation import (
     ValidationStore,
 )
 from orchestrator.wait import WaitStore
+from orchestrator.worker_health import WorkerHealth
 from orchestrator.worker_selector import (
     NoEligibleWorkerError,
     ProviderSelectionDiagnostic,
@@ -167,11 +169,11 @@ class ScriptedWorkerSelector:
             raise outcome
         return outcome
 
-    def record_success(self, provider: str, model: str) -> None:
+    def record_success(self, worker_id: str, provider: str, model: str) -> None:
         self.successes.append((provider, model))
 
 
-def _real_worker_selector(workers: list[Worker]):
+def _real_worker_selector(workers: list[Worker], *, worker_health: WorkerHealth | None = None):
     from orchestrator.providers.adapter import ProviderAdapter
     from orchestrator.providers.contracts import ProviderAvailability, ProviderState
     from orchestrator.quota_manager import QuotaManager, QuotaPolicy
@@ -192,7 +194,7 @@ def _real_worker_selector(workers: list[Worker]):
         {"anthropic": _AlwaysAvailableAdapter("anthropic"), "openai": _AlwaysAvailableAdapter("openai")},
         QuotaPolicy(state_ttl=timedelta(hours=1)), clock=lambda: UTC_NOW,
     )
-    return WorkerSelector(workers, manager)
+    return WorkerSelector(workers, manager, worker_health=worker_health)
 
 
 def _real_worker_selector_with_unavailable(workers: list[Worker], *, unavailable_provider: str):
@@ -2538,6 +2540,108 @@ def _pool() -> list[Worker]:
 
 def _status(stack, work_item_id: str = "wi-1") -> WorkItemStatus:
     return stack["project_store"].get_work_item(work_item_id).status
+
+
+@pytest.mark.parametrize("scenario", ["normal", "concurrent_reset", "callback_failure", "pause_callback_failure"])
+def test_worker_failure_on_same_local_id_in_another_project_triggers_pause(
+    tmp_path, caplog, monkeypatch, scenario,
+):
+    workers = _pool()
+    db = tmp_path / "worker_health.sqlite"
+    health = WorkerHealth(db, clock=lambda: UTC_NOW)
+    try:
+        health.record_failure("alice", "other-project/wi-1", StopCause.TECHNICAL_ERROR)
+        health.record_failure("alice", "third-project/wi-1", StopCause.TECHNICAL_ERROR)
+        if scenario == "concurrent_reset":
+            record_failure = health.record_failure
+
+            def fail_and_reset(*args, **kwargs):
+                outcome = record_failure(*args, **kwargs)
+                other = WorkerHealth(db, clock=lambda: UTC_NOW)
+                try:
+                    other.reactivate("alice", "operator reset")
+                finally:
+                    other.close()
+                return outcome
+
+            monkeypatch.setattr(health, "record_failure", fail_and_reset)
+        selector = _real_worker_selector(workers, worker_health=health)
+        stack = _stop_stack(tmp_path, workers=workers, script=["silent"], selector=selector)
+        events = []
+
+        def on_event(event):
+            events.append(event)
+            if scenario == "callback_failure" and event.kind == "dev_a.failed":
+                raise RuntimeError("could not deliver phase transition")
+            if scenario == "pause_callback_failure" and event.kind == "worker.paused":
+                raise RuntimeError("sensitive renderer data")
+
+        run = stack["manager"].run_next_work_item("mvp-1", on_event=on_event)
+        if scenario == "callback_failure":
+            with pytest.raises(RuntimeError, match="could not deliver phase transition"):
+                asyncio.run(run)
+        else:
+            asyncio.run(run)
+
+        until = (UTC_NOW + timedelta(hours=1)).isoformat()
+        [pause] = [e for e in events if e.kind == "worker.paused"]
+        assert pause.phase == "dev_a"
+        assert pause.work_item_id == "wi-1"
+        assert pause.payload == dict(
+            worker="alice", work_item="proj-1/wi-1", cause="technical_error", tier=1, until=until,
+        )
+        state = health.pause_state("alice")
+        if scenario == "concurrent_reset":
+            assert not state.paused
+        else:
+            assert state.failed_work_items[-1] == ("proj-1/wi-1", "technical_error")
+        assert f"worker alice paused (tier 1, until {until}) after technical_error on proj-1/wi-1" in caplog.text
+        if scenario == "pause_callback_failure":
+            assert "worker.paused delivery failed" in caplog.text
+            assert "sensitive renderer data" not in caplog.text
+    finally:
+        health.close()
+
+
+def test_review_and_fix_failures_pause_workers_and_recovery_selects_alternatives(tmp_path):
+    workers = _pool()
+    health = WorkerHealth(tmp_path / "worker_health.sqlite", clock=lambda: UTC_NOW)
+    try:
+        for item in ("proj-1/wi-a", "proj-1/wi-b"):
+            for worker_id in ("alice", "victor"):
+                health.record_failure(worker_id, item, StopCause.TECHNICAL_ERROR)
+        selector = _real_worker_selector(workers, worker_health=health)
+        stack = _stop_stack(tmp_path, workers=workers, selector=selector, script=[
+            ("ok", _commit_action("feature.py", "x = 1\n", "develop")), "silent", "ok", "silent",
+            ("ok", _commit_action("feature.py", "x = 2\n", "fix")),
+        ])
+        stack["qa_engine"]._script.append(
+            lambda request: _qa_result(head_sha=request.head_sha, regressions=("tests/test_x.py::test_foo",)),
+        )
+        events = []
+
+        async def run_next():
+            result = await stack["manager"].run_next_work_item("mvp-1", on_event=events.append)
+            return result.work_item.status
+
+        assert asyncio.run(run_next()) is WorkItemStatus.RECOVERY_REQUIRED
+        assert not health.pause_state("alice").failed_work_items
+        assert health.pause_state("victor").paused
+        assert asyncio.run(run_next()) is WorkItemStatus.NEEDS_REWORK
+        for item in ("proj-1/wi-c", "proj-1/wi-d"):
+            health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+        assert asyncio.run(run_next()) is WorkItemStatus.RECOVERY_REQUIRED
+        assert health.pause_state("alice").paused
+        assert asyncio.run(run_next()) is WorkItemStatus.COMPLETED
+
+        assert [(event.phase, event.worker_id) for event in events if event.kind == "worker.paused"] == [
+            ("dev_b", "victor"), ("dev_fix", "alice"),
+        ]
+        assert [request.worker.worker_id for request in stack["engine"].requests] == [
+            "alice", "victor", "yannick", "alice", "yannick",
+        ]
+    finally:
+        health.close()
 
 
 class TestRecoverableStopsAreNotTerminal:

@@ -73,7 +73,7 @@ from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND, normalize_mode
 if TYPE_CHECKING:
     from orchestrator.complexity_estimation import ComplexityAssessment
     from orchestrator.stop_cause import StopCause
-    from orchestrator.worker_health import WorkerHealth
+    from orchestrator.worker_health import WorkerHealth, WorkerPauseState
 
 
 logger = logging.getLogger(__name__)
@@ -532,10 +532,8 @@ class NoEligibleWorkerError(WorkerSelectorError):
     construct this error directly (e.g. tests) without diagnostics.
 
     ``paused``, when supplied, describes workers that exist and are capable
-    but are currently paused or out of service: each entry is a
-    ``(worker_id, tier, pause_until_or_none, out_of_service, failed_work_items)``
-    tuple. The refusal message names each one so AIDO never uses a paused
-    worker in silence (WI-SANTE-06).
+    but are currently paused or out of service. The refusal message names
+    each worker, its latest counted cause and its pause end (WI-SANTE-06).
     """
 
     def __init__(
@@ -544,7 +542,7 @@ class NoEligibleWorkerError(WorkerSelectorError):
         *,
         diagnostics: tuple[ProviderSelectionDiagnostic, ...] = (),
         same_model_worker_ids: tuple[str, ...] = (),
-        paused: tuple[tuple[str, int, object | None, bool, tuple[tuple[str, str], ...]], ...] = (),
+        paused: tuple[WorkerPauseState, ...] = (),
     ) -> None:
         parts = [
             "no eligible worker for required_capabilities="
@@ -558,15 +556,13 @@ class NoEligibleWorkerError(WorkerSelectorError):
             parts.append(f"; providers: {describe_provider_diagnostics(diagnostics)}")
         if paused:
             pause_descriptions = []
-            for worker_id, tier, pause_until, out_of_service, failed_items in paused:
-                if out_of_service:
-                    pause_descriptions.append(f"{worker_id} (hors service, palier {tier})")
-                elif pause_until is not None:
-                    pause_descriptions.append(
-                        f"{worker_id} (en pause jusqu'au {pause_until.isoformat()}, palier {tier})"
-                    )
-                else:
-                    pause_descriptions.append(f"{worker_id} (en pause, palier {tier})")
+            for state in paused:
+                cause = state.failed_work_items[-1][1]
+                end = (
+                    f"jusqu'au {state.pause_until.isoformat()}" if state.pause_until is not None
+                    else "hors service sans date de fin"
+                )
+                pause_descriptions.append(f"{state.worker_id} ({cause}, palier {state.tier}, {end})")
             parts.append(f"; workers en pause: {', '.join(pause_descriptions)}")
         super().__init__("".join(parts))
         self.same_model_worker_ids = same_model_worker_ids
@@ -650,23 +646,12 @@ class WorkerSelector:
         cause: StopCause,
         *,
         produced_output: bool | None = None,
-    ) -> bool:
-        """Record one failure of ``worker`` on ``work_item`` for WI-SANTE-05.
-
-        Delegates to :class:`~orchestrator.worker_health.WorkerHealth` when
-        wired. Returns ``True`` when this failure triggered a new pause, so
-        callers can emit the public ``worker.paused`` event.
-        """
+    ) -> WorkerPauseState | None:
+        """Record a failure and return any new pause for the public event."""
         if self._worker_health is not None:
             return self._worker_health.record_failure(
                 worker_id, work_item_id, cause, produced_output=produced_output,
             )
-        return False
-
-    def pause_state(self, worker_id: str):
-        """Current pause state of ``worker`` (``None`` when no health store wired)."""
-        if self._worker_health is not None:
-            return self._worker_health.pause_state(worker_id)
         return None
 
     async def select(
@@ -681,6 +666,9 @@ class WorkerSelector:
             worker = await self._select_candidate(request, silent, profile_for)
             model = profile_for(worker).model
             if await self._quota_manager.answers(worker.provider, model):
+                # Another runtime may pause the worker while the probe is in flight.
+                if self._worker_health is not None and self._worker_health.pause_state(worker.worker_id).paused:
+                    continue
                 return worker
             logger.warning("worker %s skipped: %s does not answer", worker.display_name, model)
             silent.add((worker.provider, model))
@@ -695,17 +683,13 @@ class WorkerSelector:
 
         # WI-SANTE-06: a paused or out-of-service worker is never selected.
         # Probe only workers that are currently able to accept work.
-        paused: list[tuple[str, int, object | None, bool, tuple[tuple[str, str], ...]]] = []
+        paused: list[WorkerPauseState] = []
         if self._worker_health is not None:
             active = []
-            now = self._clock()
             for worker in candidates:
                 state = self._worker_health.pause_state(worker.worker_id)
                 if state.paused:
-                    paused.append((
-                        worker.worker_id, state.tier, state.pause_until,
-                        state.out_of_service, state.failed_work_items,
-                    ))
+                    paused.append(state)
                 else:
                     active.append(worker)
             candidates = active
@@ -747,6 +731,12 @@ class WorkerSelector:
             else diagnostic
             for diagnostic in diagnostics
         )
+
+        if paused and author is not None and self._policy.require_distinct_provider_for_review:
+            paused = [state for state in paused if self._by_id[state.worker_id].provider != author.provider]
+            if paused:
+                eligible = [worker for worker in eligible if worker.provider != author.provider]
+                diagnostics = tuple(d for d in diagnostics if d.provider != author.provider)
 
         if not eligible:
             raise NoEligibleWorkerError(

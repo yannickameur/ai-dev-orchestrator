@@ -440,7 +440,7 @@ comes back:
 | Quota unknown | available, no usable window | eligible, treated as neutral, never as unlimited |
 | Quota exhausted | the provider reports it | not eligible; with a provider-reported reset the WorkItem becomes `WAITING` until then |
 | Provider unavailable | probe error, missing CLI/credentials (`provider_error`, `auth_error`) | not eligible; no deadline is invented |
-| Technical failure of a worker | a failed execution | recovery prefers another worker for that WorkItem; the worker stays enabled |
+| Technical failure of a worker | a failed execution | recovery prefers another worker for that WorkItem; repeated failures can pause the worker |
 
 When an exhausted provider reports several windows, the wait ends at the reset
 of the window that is exhausted (the last one if several are), not at the
@@ -453,13 +453,15 @@ again. A due wait is re-checked against the live probe before it resumes.
 
 A worker that repeatedly fails is paused so it is never silently assigned new
 work. Only two causes count as failures: a technical error
-(`technical_error`) or inactivity (`inactivity`, the worker produced nothing
-since launch). A quota exhaustion, a manual stop, a timeout, a frozen test, or
-a motivated work refusal never count and never reset the counter.
+(`technical_error`) or an inactivity stop (`inactivity`) with neither output
+nor verified worker activity since launch. A quota exhaustion, a manual stop,
+a timeout, a frozen test, or a motivated work refusal never count and never
+reset the counter.
 
 Three failures on three distinct WorkItems, without a success between them,
 put the worker in a 1-hour pause. Several failures on the same WorkItem count
-once. A success resets the counter and tier to zero at any tier.
+once. WorkItem IDs are qualified by project. A success resets the counter
+and tier to zero at any tier.
 
 | Tier | Pause duration | Escalation trigger |
 | --- | --- | --- |

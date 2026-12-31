@@ -71,6 +71,9 @@ def classify_stop(result: ExecutionResult) -> StopCause:
         return StopCause.INCONSISTENT_EVENTS
     if _determine_verdict(result.events, success_topics=_SUCCESS, failure_topics=_FAILURE) is False:
         return StopCause.EXPLICIT_FAILURE
-    if ralph_termination(result.events)[0] == "max_iterations":
+    reason, _ = ralph_termination(result.events)
+    if reason == "max_runtime_seconds":
+        return StopCause.TIMEOUT
+    if reason == "max_iterations":
         return StopCause.MAX_ITERATIONS
     return StopCause.TECHNICAL_ERROR

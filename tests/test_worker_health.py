@@ -462,6 +462,7 @@ def test_unreadable_database_no_pause_warning(tmp_path, caplog) -> None:
     "tier = 4",
     "failed_work_items = '{'",
     "failed_work_items = '{}'",
+    "failed_work_items = '[]'",
     "failed_work_items = '[1]'",
     "failed_work_items = '[[\"wi-alpha\", \"unexpected\"]]'",
 ])

@@ -137,7 +137,7 @@ class WorkerHealth:
         cause: StopCause,
         *,
         produced_output: bool | None = None,
-    ) -> bool:
+    ) -> WorkerPauseState | None:
         """Record one failure of ``worker`` on ``work_item``.
 
         Only causes in :data:`COUNTING_CAUSES`` (``technical_error``,
@@ -147,16 +147,15 @@ class WorkerHealth:
         arriving while paused are ignored. Use a project-qualified WorkItem
         ID so identical local IDs in different projects count separately.
 
-        Returns ``True`` when this failure triggered a new pause (tier
-        escalation or first pause), ``False`` otherwise. Callers use this to
-        emit the public ``worker.paused`` event.
+        Returns the committed pause when this failure triggered one, so the
+        public event describes that transition even if the state changes again.
         """
         if self._conn is None:
-            return False
+            return None
         if cause not in COUNTING_CAUSES:
-            return False  # non-counting cause: never counts, never resets
+            return None  # non-counting cause: never counts, never resets
         if cause == StopCause.INACTIVITY and produced_output is not False:
-            return False
+            return None
         _require_non_empty_str(worker_id, field_name="worker_id")
         _require_non_empty_str(work_item_id, field_name="work_item_id")
 
@@ -167,11 +166,11 @@ class WorkerHealth:
                 state = self._load(worker_id)
                 now = self._now()
                 if state.tier == _OUT_OF_SERVICE_TIER:
-                    return False
+                    return None
                 if state.pause_until is not None and now < state.pause_until:
-                    return False
+                    return None
                 if any(wi == work_item_id for wi, _ in state.failed_work_items):
-                    return False
+                    return None
 
                 state.failed_work_items.append((work_item_id, cause.value))
                 triggered_pause = state.tier > 0 or len(state.failed_work_items) >= _FAILURE_THRESHOLD
@@ -182,7 +181,7 @@ class WorkerHealth:
                 self._save(state)
         except sqlite3.Error:
             self._disable_state()
-            return False
+            return None
 
         if triggered_pause:
             logger.warning(
@@ -191,7 +190,11 @@ class WorkerHealth:
                 state.pause_until.isoformat() if state.pause_until is not None else "no end date",
                 cause.value, work_item_id,
             )
-        return triggered_pause
+            return WorkerPauseState(
+                worker_id=worker_id, tier=state.tier, paused=True, pause_until=state.pause_until,
+                out_of_service=state.tier == _OUT_OF_SERVICE_TIER, failed_work_items=tuple(state.failed_work_items),
+            )
+        return None
 
     def record_success(self, worker_id: str) -> None:
         """Record a success for ``worker``: counter and tier reset to zero."""
@@ -304,7 +307,7 @@ class WorkerHealth:
                 raise ValueError("unexpected pause deadline")
 
             items = json.loads(row["failed_work_items"])
-            if not isinstance(items, list):
+            if not isinstance(items, list) or (tier > 0 and not items):
                 raise ValueError("invalid failure history")
             failures = []
             for item in items:

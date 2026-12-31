@@ -1533,6 +1533,41 @@ class TestExecutionOutputAndDiagnostics:
         assert diag.last_output == "observed activity"
         assert any(event.kind == "execution.inactivity" and event.payload == {"reason": "no_subprocess_output"} for event in seen)
 
+    @pytest.mark.parametrize("produced_output", [False, True])
+    def test_worker_pause_uses_subprocess_activity_before_public_filtering(
+        self, tmp_path, runtime_worker_health_db, produced_output,
+    ):
+        from orchestrator.ralph_execution_engine import RalphInactivityError
+        from orchestrator.stop_cause import StopCause
+        from orchestrator.worker_health import WorkerHealth
+
+        class InactiveRunner:
+            async def __call__(self, args, cwd, timeout, *, on_output=None):
+                raise RalphInactivityError("inactive", produced_output=produced_output)
+
+        health = WorkerHealth(runtime_worker_health_db)
+        try:
+            for item in ("demo/wi-a", "demo/wi-b"):
+                health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+            engine = OrchestratorEngine.open(
+                str(_write_config(tmp_path)),
+                provider_adapters={"anthropic": _FakeAdapter()},
+                subprocess_runner=InactiveRunner(),
+            )
+            events = []
+            engine.run(max_cycles=1, on_event=events.append)
+
+            pauses = [event for event in events if event.kind == "worker.paused"]
+            assert health.pause_state("alice").paused is not produced_output
+            if produced_output:
+                assert not pauses
+            else:
+                [pause] = pauses
+                assert pause.payload["cause"] == "inactivity"
+                assert pause.payload["work_item"] == "demo/wi-1"
+        finally:
+            health.close()
+
     def test_explicit_work_failed_keeps_business_verdict_failed(self, tmp_path: Path) -> None:
         engine = _open_engine(tmp_path, [{"topic": "work.failed", "exit_code": 0}])
         (diag,) = engine.run(max_cycles=1).diagnostics
@@ -1980,8 +2015,14 @@ class TestDynamicAvailability:
         assert result.work_items[0].status == "completed"
         assert len(runner.calls) == 2  # DEV A then DEV B: no reviewer skipped
 
-    def test_quota_exhausted_with_a_reset_waits_then_resumes_once_it_is_renewed(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("workers_paused", [False, True])
+    def test_quota_wait_rechecks_worker_eligibility_at_reset(
+        self, tmp_path: Path, runtime_worker_health_db: Path, workers_paused: bool,
+    ) -> None:
         import time
+
+        from orchestrator.stop_cause import StopCause
+        from orchestrator.worker_health import WorkerHealth
 
         config_path = _write_config(tmp_path)
         adapter = _LiveStateAdapter()
@@ -1998,6 +2039,24 @@ class TestDynamicAvailability:
 
         time.sleep(1.7)
         adapter.available, adapter.reason, adapter.reset_in = True, None, None  # quota renewed
+        if workers_paused:
+            now = datetime.now(timezone.utc)
+            health = WorkerHealth(runtime_worker_health_db, clock=lambda: now)
+            try:
+                for worker_id in ("alice", "bob"):
+                    for item in ("wi-a", "wi-b", "wi-c"):
+                        health.record_failure(worker_id, f"other-project/{item}", StopCause.TECHNICAL_ERROR)
+                until = (now + timedelta(hours=1)).isoformat()
+                result = OrchestratorEngine.open(
+                    str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=idle,
+                ).run()
+                assert result.work_items[0].status == "blocked"
+                for worker_id in ("alice", "bob"):
+                    assert f"{worker_id} (technical_error, palier 1, jusqu'au {until})" in result.work_items[0].blocked_reason
+                assert idle.calls == []
+            finally:
+                health.close()
+            return
         runner = _two_step_runner()
         result = OrchestratorEngine.open(
             str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=runner,

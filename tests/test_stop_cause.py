@@ -29,6 +29,7 @@ def _result(status=ExecutionStatus.FAILED, events=(), anomaly=None, exit_code=0)
     ("result", "expected"),
     [
         (_result(ExecutionStatus.INTERRUPTED), StopCause.TIMEOUT),
+        (_result(events=[("loop.terminate", "## Reason\nmax_runtime_seconds")]), StopCause.TIMEOUT),
         (_result(events=[("loop.terminate", MAX_ITER)]), StopCause.MAX_ITERATIONS),
         (_result(events=[("work.failed", "no")]), StopCause.EXPLICIT_FAILURE),
         # a genuine work.failed wins even when Ralph also hit max_iterations

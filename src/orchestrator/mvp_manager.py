@@ -952,7 +952,7 @@ class MVPManager:
                 delivery["failures"] += 1
                 # Exception type only: its message may echo output text.
                 delivery["last_error"] = type(exc).__name__[:_MAX_DELIVERY_ERROR_CHARS]
-                logger.warning("%s delivery failed; ignored", kind, exc_info=True)
+                logger.warning("%s delivery failed (%s); ignored", kind, delivery["last_error"])
 
         timeout_seconds = self._timeout_seconds
         qualification = profile.local_qualification if worker.provider == "ollama" else None
@@ -1020,6 +1020,28 @@ class MVPManager:
                 ))
                 on_event(EngineEvent(kind="run.interrupted", **common))
             raise
+        if result.record.status is ExecutionStatus.SUCCEEDED:
+            self._worker_selector.record_success(
+                worker.worker_id, result.record.provider, result.record.model,
+            )
+        else:
+            cause = classify_stop(result)
+            health_work_item_id = f"{project.project_id}/{work_item.work_item_id}"
+            pause_state = self._worker_selector.record_failure(
+                worker.worker_id, health_work_item_id, cause,
+                produced_output=result.produced_output,
+            )
+            if pause_state is not None and on_event is not None:
+                deliver("worker.paused", {
+                    "worker": worker.worker_id,
+                    "work_item": health_work_item_id,
+                    "cause": cause.value,
+                    "tier": pause_state.tier,
+                    "until": (
+                        pause_state.pause_until.isoformat()
+                        if pause_state.pause_until is not None else None
+                    ),
+                })
         if result.quota_refusal is not None:
             reset_at = await self._worker_selector.record_quota_refusal(worker.provider)
             if on_event is not None:
@@ -1054,38 +1076,11 @@ class MVPManager:
             ))
         diagnostic = None
         if result.record.status is not ExecutionStatus.SUCCEEDED:
-            cause = classify_stop(result)
-            produced_output = (
-                len(observed["text"].strip()) > 0 if cause is StopCause.INACTIVITY else None
-            )
-            paused = self._worker_selector.record_failure(
-                worker.worker_id, work_item.work_item_id, cause,
-                produced_output=produced_output,
-            )
-            if paused and on_event is not None:
-                pause_state = self._worker_selector.pause_state(worker.worker_id)
-                deliver("worker.paused", {
-                    "worker": worker.worker_id,
-                    "work_item": work_item.work_item_id,
-                    "cause": cause.value,
-                    "tier": pause_state.tier,
-                    "until": (
-                        pause_state.pause_until.isoformat()
-                        if pause_state.pause_until is not None else None
-                    ),
-                })
             diagnostic = _build_failure_diagnostic(
                 work_item_id=work_item.work_item_id, phase=phase, worker=worker,
                 profile_id=profile.profile_id, model=model, result=result,
                 delivery_failures=delivery["failures"], last_delivery_error=delivery["last_error"],
                 observed_output=observed["text"].strip(), observed_stream=observed["stream"],
-            )
-        else:
-            # A successful execution counts as a positive ping for the
-            # (provider, model) actually used: no re-ping for 10 minutes.
-            # It also resets this worker's pause counter and tier to zero.
-            self._worker_selector.record_success(
-                worker.worker_id, result.record.provider, result.record.model,
             )
         return result, diagnostic
 
@@ -1315,7 +1310,7 @@ class MVPManager:
         except NoEligibleWorkerError as exc:
             return self._requeue_or_give_up(
                 project_id=project.project_id, mvp_id=mvp_id, work_item=work_item,
-                due=due, diagnostics=exc.diagnostics,
+                due=due, selection_error=exc,
             )
 
         base_sha = handoff.git_sha_after
@@ -1966,7 +1961,7 @@ class MVPManager:
         except NoEligibleWorkerError as exc:
             return self._requeue_or_give_up(
                 project_id=mvp.project_id, mvp_id=mvp_id, work_item=work_item,
-                due=due, diagnostics=exc.diagnostics,
+                due=due, selection_error=exc,
             )
 
         self._wait_coordinator.resolve(due.wait_id, resolution=f"resumed with worker {dev_worker.worker_id!r}")
@@ -2649,7 +2644,7 @@ class MVPManager:
 
     def _requeue_or_give_up(
         self, *, project_id: str, mvp_id: str, work_item: WorkItem, due: WaitRecord,
-        diagnostics: tuple[ProviderSelectionDiagnostic, ...],
+        selection_error: NoEligibleWorkerError,
     ) -> WorkItemRunResult:
         """A due wait's re-probe still found no eligible worker/reviewer.
 
@@ -2662,7 +2657,7 @@ class MVPManager:
         """
         new_wait = self._wait_coordinator.record_wait(
             project_id=project_id, mvp_id=mvp_id, work_item_id=work_item.work_item_id,
-            phase=due.phase, diagnostics=diagnostics,
+            phase=due.phase, diagnostics=selection_error.diagnostics,
             source_execution_id=due.source_execution_id, source_handoff_id=due.source_handoff_id,
         )
         if new_wait is not None:
@@ -2673,7 +2668,8 @@ class MVPManager:
 
         self._wait_coordinator.resolve(due.wait_id, resolution="gave up: no reliable reset known anymore")
         blocked = self._project_state_store.mark_work_item_blocked(
-            work_item.work_item_id, reason="no eligible worker and no reliable reset known"
+            work_item.work_item_id,
+            reason=str(selection_error) if selection_error.paused else "no eligible worker and no reliable reset known",
         )
         return WorkItemRunResult(work_item=blocked, handoff=None)
 

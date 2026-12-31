@@ -14,13 +14,11 @@ Optional fields are `execution_id`, `phase`, `status`, `worker_id`,
 | `execution.output_truncated` | `reason`, `delivered_events`, `delivered_chars` | Live output display limit reached; subprocess draining continues. |
 | `execution.heartbeat` | `elapsed_seconds` | Subprocess is still running during output silence. Activity only. |
 | `execution.inactivity` | `reason: "no_subprocess_output"` | No Ralph output or attributable Codex progress (when enabled) arrived for 360 seconds, and the process session was terminated. |
-
 | `execution.deadline_extended` | `extensions`, `max_extensions`, `added_seconds`, `elapsed_seconds`, `ceiling_seconds` | New progress earned one more slice of time. |
 | `execution.deadline_reached` | `reason` (`no_new_progress`, `max_extensions`), `extensions`, `max_extensions`, `elapsed_seconds`, `ceiling_seconds` | A budget that allowed extensions stops the execution. |
 | `provider.quota_refused` | `provider`, `code`, `resets_at` (ISO or `null`) | The backend refused the execution on quota; the provider is excluded. |
 | `execution.cleanup` | `notes` (list of strings) | Ending the execution needed cleanup: leftover processes terminated, or its private `TMPDIR` kept, or a script crashed (script, time, reason). Never a verdict. |
-
-| `worker.paused` | `worker`, `work_item`, `cause`, `tier`, `until` | A worker was paused after repeated failures (technical error or inactivity). `worker` is the worker id, `work_item` the project-qualified WorkItem, `cause` the counting cause, `tier` the new pause tier (1: 1 h, 2: 24 h, 3: 7 days, 4: out of service), `until` the pause end (ISO, or `null` for out of service). Never contains secrets. |
+| `worker.paused` | `worker`, `work_item`, `cause`, `tier`, `until` | A worker entered a new pause tier. `worker` is the worker ID, `work_item` has the form `<project_id>/<work_item_id>`, and `cause` is `technical_error` or `inactivity`. `tier` is 1 (1 h), 2 (24 h), 3 (7 days), or 4 (out of service). `until` is the ISO pause end or `null` for tier 4. |
 
 `execution.inactivity` is followed by the phase's `*.interrupted` event.
 The run's `FailureDiagnostic.interruption_reason` is `"inactivity"` or

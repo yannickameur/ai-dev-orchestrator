@@ -106,6 +106,8 @@ class SubprocessInactivityError(asyncio.TimeoutError):
     """Neither output bytes nor authentic worker activity arrived within the
     configured silence window."""
 
+    produced_output: bool | None = None
+
 
 #: Authentic-activity probe: returns a monotonically non-decreasing event
 #: counter that only the supervised execution itself can advance, or raises.
@@ -385,6 +387,8 @@ async def run_in_new_process_group(
                 session.leftovers.extend(leftovers)
             await _terminate_process_group(process)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if isinstance(exc, SubprocessInactivityError):
+            exc.produced_output = output_activity[0] != started
         # The pipes are still read while the session ends, so that what it
         # wrote, including on SIGTERM, is not lost.
         await _terminate_process_group(process)

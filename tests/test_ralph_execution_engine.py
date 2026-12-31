@@ -1284,6 +1284,15 @@ class TestDefaultSubprocessRunnerTimeout:
 
 
 class TestDefaultSubprocessRunnerInactivity:
+    @pytest.mark.parametrize("output", ["", "printf '\\n'; "])
+    def test_inactivity_reports_whether_subprocess_had_output(self, tmp_path, monkeypatch, output):
+        from orchestrator import ralph_execution_engine as module
+
+        monkeypatch.setattr(module, "_RALPH_INACTIVITY_TIMEOUT_SECONDS", 0.3)
+        with pytest.raises(module.RalphInactivityError) as error:
+            asyncio.run(_default_subprocess_runner(["sh", "-c", f"{output}sleep 3"], tmp_path, 2))
+        assert error.value.produced_output is bool(output)
+
     @pytest.mark.parametrize(
         ("absolute_timeout", "expected_inactivity"),
         [(900.0, 360.0), (360.0, None), (30.0, None)],

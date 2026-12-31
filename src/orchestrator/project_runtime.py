@@ -205,6 +205,7 @@ class ProjectRuntime:
     qa_run_store: QARunStore
     git_store: GitWorkItemStore
     manager: MVPManager
+    worker_health: WorkerHealth
 
     @classmethod
     def open(
@@ -243,6 +244,7 @@ class ProjectRuntime:
         validation_store = ValidationStore(state_dir / STORE_FILENAMES["validation"], clock=clock)
         qa_run_store = QARunStore(state_dir / STORE_FILENAMES["qa_runs"], clock=clock)
         git_store = GitWorkItemStore(state_dir / STORE_FILENAMES["git_governance"], clock=clock)
+        worker_health = WorkerHealth(clock=clock)
 
         try:
             registry = worker_registry if worker_registry is not None else config.load_worker_registry()
@@ -258,7 +260,6 @@ class ProjectRuntime:
             )
 
             quota_manager = QuotaManager(adapters, QuotaPolicy(state_ttl=timedelta(minutes=2)), clock=clock)
-            worker_health = WorkerHealth(clock=clock)
             supervisor = (
                 LocalInferenceSupervisor.from_environment()
                 if config.execution.permission_mode is not ExecutionPermissionMode.UNRESTRICTED else None
@@ -309,14 +310,15 @@ class ProjectRuntime:
                 max_timeout_extensions=config.execution.dev_budget.max_extensions,
             )
         except Exception:
-            for store in (project_store, handoff_store, execution_store, wait_store, validation_store, qa_run_store, git_store):
+            for store in (project_store, handoff_store, execution_store, wait_store, validation_store, qa_run_store,
+                          git_store, worker_health):
                 store.close()
             raise
 
         return cls(
             config=config, project_store=project_store, handoff_store=handoff_store,
             execution_store=execution_store, wait_store=wait_store, validation_store=validation_store,
-            qa_run_store=qa_run_store, git_store=git_store, manager=manager,
+            qa_run_store=qa_run_store, git_store=git_store, manager=manager, worker_health=worker_health,
         )
 
     def bootstrap(self) -> None:
@@ -398,6 +400,7 @@ class ProjectRuntime:
         self.validation_store.close()
         self.qa_run_store.close()
         self.git_store.close()
+        self.worker_health.close()
 
     def __enter__(self) -> "ProjectRuntime":
         return self
