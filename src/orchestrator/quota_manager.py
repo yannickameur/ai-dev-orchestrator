@@ -187,6 +187,10 @@ class QuotaManager:
         state = await self._probe_and_cache(provider, adapter)
         return self._refusal_state(provider) or state
 
+    async def answers(self, provider: str, model: str) -> bool:
+        """One live sign of life of ``model``, never cached (``ProviderAdapter.ping``)."""
+        return await self._require_adapter(provider).ping(model)
+
     async def refresh_all(self) -> dict[str, ProviderState]:
         """Force a real probe for every registered provider, concurrently.
 

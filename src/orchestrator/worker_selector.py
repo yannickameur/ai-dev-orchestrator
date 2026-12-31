@@ -56,6 +56,7 @@ Selection order:
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -71,6 +72,9 @@ from orchestrator.providers.ollama_adapter import OLLAMA_BACKEND, normalize_mode
 
 if TYPE_CHECKING:
     from orchestrator.complexity_estimation import ComplexityAssessment
+
+
+logger = logging.getLogger(__name__)
 
 
 def _require_non_empty_str(value: object, *, field_name: str) -> None:
@@ -601,6 +605,20 @@ class WorkerSelector:
         return await self._quota_manager.record_refusal(provider)
 
     async def select(self, request: WorkerSelectionRequest) -> Worker:
+        """The best eligible worker whose model answers. A silent model is
+        skipped, for every worker running it, during this selection only."""
+        silent: set[tuple[str, str]] = set()
+        while True:
+            worker = await self._select_candidate(request, silent)
+            model = worker.profile().model
+            if await self._quota_manager.answers(worker.provider, model):
+                return worker
+            logger.warning("worker %s skipped: %s does not answer", worker.display_name, model)
+            silent.add((worker.provider, model))
+
+    async def _select_candidate(
+        self, request: WorkerSelectionRequest, silent: set[tuple[str, str]],
+    ) -> Worker:
         author = self._resolve_author(request.author_worker_id)
 
         candidates, same_model = self._filter_by_capabilities_and_governance(request, author)
@@ -624,12 +642,16 @@ class WorkerSelector:
                     worker = self._with_qualified_profile(worker, request, diagnostic)
                 if worker is None:
                     continue
+            if (worker.provider, worker.profile().model) in silent:
+                continue
             eligible.append(worker)
 
         eligible_providers = {worker.provider for worker in eligible}
+        silent_providers = {provider for provider, _ in silent}
         diagnostics = tuple(
             replace(diagnostic, available=False, reason=(
-                "model_inventory_unknown" if diagnostic.installed_models is None
+                "no_answer" if diagnostic.provider in silent_providers
+                else "model_inventory_unknown" if diagnostic.installed_models is None
                 else "local_supervisor_unavailable" if assessed and self._local_supervisor is None
                 else "no_qualified_ollama_profile" if assessed else "no_eligible_ollama_profile"
             ))

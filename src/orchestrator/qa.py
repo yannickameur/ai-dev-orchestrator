@@ -59,6 +59,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Mapping, Protocol, Sequence
 
+from orchestrator.qa_protection import ApprovedTestChange
+
 if TYPE_CHECKING:
     from orchestrator.validation import QualityGateRunner
 
@@ -492,6 +494,17 @@ CREATE TABLE IF NOT EXISTS operator_qa_sha_retries (
     reason TEXT NOT NULL,
     confirmed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS approved_test_changes (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_item_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    digest_before TEXT NOT NULL,
+    digest_after TEXT NOT NULL,
+    justification TEXT NOT NULL,
+    approved_at TEXT NOT NULL
+);
 """
 
 
@@ -711,6 +724,40 @@ class QARunStore:
         return self._conn.execute(
             "SELECT 1 FROM operator_qa_sha_retries WHERE work_item_id = ?", (work_item_id,),
         ).fetchone() is not None
+
+    def record_approved_test_change(self, change: ApprovedTestChange) -> None:
+        """Append-only: an approval is never edited, a later one for the same
+        WorkItem and file replaces it."""
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO approved_test_changes (work_item_id, path, base_sha, commit_sha, digest_before, "
+                "digest_after, justification, approved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    change.work_item_id, change.path, change.base_sha, change.commit_sha, change.digest_before,
+                    change.digest_after, change.justification, change.approved_at.isoformat(),
+                ),
+            )
+
+    def approved_test_change(self, work_item_id: str, path: str) -> ApprovedTestChange | None:
+        """The approval in force for this exact WorkItem and file."""
+        row = self._conn.execute(
+            "SELECT * FROM approved_test_changes WHERE work_item_id = ? AND path = ? ORDER BY row_id DESC LIMIT 1",
+            (work_item_id, path),
+        ).fetchone()
+        if row is None:
+            return None
+        return ApprovedTestChange(
+            work_item_id=row["work_item_id"], path=row["path"], base_sha=row["base_sha"],
+            commit_sha=row["commit_sha"], digest_before=row["digest_before"], digest_after=row["digest_after"],
+            justification=row["justification"], approved_at=datetime.fromisoformat(row["approved_at"]),
+        )
+
+    def record_approval_used(self, run_id: str, change: ApprovedTestChange) -> None:
+        self._log_event(
+            run_id, "protected_test_change_approved",
+            f"path={change.path!r} commit={change.commit_sha} sha256={change.digest_after} "
+            f"justification={change.justification!r}",
+        )
 
     def update_status(self, run_id: str, new_status: QARunStatus) -> QARun:
         current = self.get(run_id)

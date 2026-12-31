@@ -2,7 +2,7 @@
 
 Une couche mince de gouvernance/quota/sélection au-dessus de Ralph
 Orchestrator (le CLI `ralph`) qui fait travailler plusieurs agents IA
-développeurs (Claude Code, Codex CLI, Mistral Vibe, Gravity) sur un vrai
+développeurs (Claude Code, Codex CLI, Mistral Vibe, Gravity, OpenCode) sur un vrai
 dépôt Git, sous revue indépendante et QA déterministe obligatoire —
 jamais sur la seule parole d'un LLM.
 
@@ -40,6 +40,7 @@ le [WorkItem Flow](ROADMAP.md#4-workitem-flow) pour les reprises et la QA.
 | OpenAI | Codex CLI | ✅ VALIDATED |
 | Mistral | Vibe | ✅ VALIDATED. Son signal de disponibilité reste `EXECUTION_PROBE_ONLY` (pas de fenêtre de quota observable), jamais fabriqué en pourcentage |
 | Gravity | agy | ✅ VALIDATED — voir `ROADMAP.md`. Son état de quota provient du probe read-only `agy -p "/usage" --output-format json` (aucun tour modèle consommé). Workers : Arthur et Nora |
+| NVIDIA | OpenCode | Workers opt-in, à déclarer dans le registre global (exemple désactivé dans `config/workers.yaml`). Ni quota ni prix observables : le modèle doit répondre à un ping avant chaque sélection ([détails](docs/PROJECT_CONFIG.md#nvidia-workers-through-opencode)) |
 
 Ollama est disponible via Codex/Ralph avec un registre global opt-in.
 La [recette BMAX](docs/BMAX_OLLAMA.md) documente la configuration, les

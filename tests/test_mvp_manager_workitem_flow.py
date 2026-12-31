@@ -87,6 +87,10 @@ def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return result
 
 
+def _checked_out_branch(repo: Path) -> str:
+    return _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
+
 def _git_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "workspace"
     repo.mkdir()
@@ -1661,7 +1665,11 @@ class TestWorkItemDevBQuotaWait:
         project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A")
         git_service, git_store = _git_service(tmp_path)
         qa_run_store = QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW)
-        engine = WorkItemFlowFakeEngine(dev_actions=[_commit_action("feature.py", "x = 1\n", "DEV A"), None])
+        branches: list[str] = []
+        engine = WorkItemFlowFakeEngine(dev_actions=[
+            _commit_action("feature.py", "x = 1\n", "DEV A"),
+            lambda repo: branches.append(_checked_out_branch(repo)),
+        ])
         clock_box = {"now": UTC_NOW}
         wait_store = WaitStore(tmp_path / "wait.sqlite3", clock=lambda: clock_box["now"])
         reset_at = UTC_NOW + timedelta(hours=2)
@@ -1686,9 +1694,11 @@ class TestWorkItemDevBQuotaWait:
         assert first.work_item.status is WorkItemStatus.WAITING
         assert first.wait is not None and first.wait.phase.value == "dev_b_review"
 
+        _run_git(repo, "switch", "main")  # another WorkItem or the operator moved the checkout
         clock_box["now"] = reset_at + timedelta(minutes=1)
         second = asyncio.run(manager.run_next_work_item("mvp-1"))
 
+        assert branches == ["work/wi-1"]
         assert second.work_item.status is WorkItemStatus.COMPLETED
         assert [request.author_worker_id for request in selector.requests] == [None, "alice", "alice"]
         assessment = selector.requests[0].complexity_assessment
@@ -2280,6 +2290,27 @@ class TestQAOnlyResumeAfterInterruption:
         record = seeded["git_store"].get("wi-1")
         assert record.status is GitWorkItemStatus.MERGED
 
+    def test_resumed_qa_starts_on_the_work_branch_whatever_is_checked_out(self, tmp_path: Path) -> None:
+        seeded = self._seed_interrupted_qa_state(tmp_path)
+        _run_git(seeded["repo"], "switch", "main")
+        branches: list[str] = []
+
+        def record_branch(request):
+            branches.append(_checked_out_branch(seeded["repo"]))
+            return _qa_result(head_sha=request.head_sha)
+
+        manager = _manager(
+            seeded["project_store"], seeded["handoff_store"], _real_worker_selector([_worker("alice")]),
+            WorkItemFlowFakeEngine(dev_actions=[]),
+            git_governance_service=seeded["git_service"], qa_engine=DynamicQAEngine([record_branch]),
+            qa_run_store=seeded["qa_run_store"], execution_store=seeded["execution_store"],
+        )
+
+        result = asyncio.run(manager.run_next_work_item("mvp-1"))
+
+        assert branches == ["work/wi-1"]
+        assert result.work_item.status is WorkItemStatus.COMPLETED
+
     def test_head_drift_since_interruption_fails_closed_no_qa_no_merge(self, tmp_path: Path) -> None:
         seeded = self._seed_interrupted_qa_state(tmp_path)
         # A real, independent change landed on the governed branch after
@@ -2668,6 +2699,19 @@ class TestAuditedReopenOfFailedWorkItem:
         assert len(engine.requests) == 3  # DEV A not replayed
         assert stack["git_store"].get("wi-1").status is GitWorkItemStatus.MERGED
 
+    def test_reopened_review_starts_on_the_work_branch_whatever_is_checked_out(self, tmp_path: Path) -> None:
+        stack = self._failed_stack(tmp_path)
+        manager, repo = stack["manager"], stack["repo"]
+        manager.reopen_failed_work_item("wi-1", reason="provider outage")
+        _run_git(repo, "switch", "main")
+        branches: list[str] = []
+        stack["engine"].script.append(("ok", lambda repo: branches.append(_checked_out_branch(repo))))
+
+        result = asyncio.run(manager.run_next_work_item("mvp-1"))
+
+        assert branches == ["work/wi-1"]
+        assert result.work_item.status is WorkItemStatus.COMPLETED
+
     def test_reopen_grants_a_fresh_recovery_budget(self, tmp_path: Path) -> None:
         stack = _stop_stack(tmp_path, workers=_pool(), script=["silent"] * 6)
         manager = stack["manager"]
@@ -2678,6 +2722,45 @@ class TestAuditedReopenOfFailedWorkItem:
         manager.reopen_failed_work_item("wi-1", reason="environment fixed")
 
         assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.RECOVERY_REQUIRED
+
+    def _refused_review(self, tmp_path: Path, monkeypatch, *, review):
+        """The engine refused the review after recording it FAILED (commit
+        identity audit): the exception leaves the WorkItem RUNNING."""
+        stack = _stop_stack(tmp_path, workers=_pool(), script=[
+            ("ok", _commit_action("a.py", "a = 1\n", "DEV A work")), ("silent", review), "ok",
+        ])
+        execute = stack["engine"].execute
+
+        async def refuse_failed(request):
+            result = await execute(request)
+            if result.record.status is ExecutionStatus.FAILED:
+                raise RuntimeError("wrong commit identity")
+            return result
+
+        monkeypatch.setattr(stack["engine"], "execute", refuse_failed)
+        with pytest.raises(RuntimeError):
+            asyncio.run(stack["manager"].run_next_work_item("mvp-1"))
+        assert _status(stack) is WorkItemStatus.RUNNING
+        return stack
+
+    def test_a_refused_review_without_new_commit_can_be_reopened(self, tmp_path: Path, monkeypatch) -> None:
+        stack = self._refused_review(tmp_path, monkeypatch, review=None)
+        manager = stack["manager"]
+
+        changed = manager.reopen_failed_work_item("wi-1", reason="review started on the wrong branch")
+
+        assert [w.status for w in changed] == [WorkItemStatus.RECOVERY_REQUIRED]
+        assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.COMPLETED
+        assert len(stack["engine"].requests) == 3  # DEV A not replayed
+
+    def test_a_refused_commit_is_never_let_through_by_a_reopen(self, tmp_path: Path, monkeypatch) -> None:
+        from orchestrator.project_state import InvalidWorkItemTransitionError
+
+        stack = self._refused_review(tmp_path, monkeypatch, review=_commit_action("b.py", "b = 1\n", "refused"))
+
+        with pytest.raises(InvalidWorkItemTransitionError):
+            stack["manager"].reopen_failed_work_item("wi-1", reason="why")
+        assert _status(stack) is WorkItemStatus.RUNNING
 
     @pytest.mark.parametrize("target", ["completed", "ready"])
     def test_only_failed_work_items_can_be_reopened(self, tmp_path: Path, target: str) -> None:

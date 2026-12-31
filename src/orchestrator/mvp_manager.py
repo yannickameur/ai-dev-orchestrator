@@ -182,6 +182,7 @@ from orchestrator.qa import (
 )
 from orchestrator.qa_protection import (
     ProtectedTestBaseline,
+    ProtectedTestChange,
     ProtectedTestFileState,
     compare_protected_test_baseline,
     has_unauthorized_change,
@@ -1758,7 +1759,9 @@ class MVPManager:
         baseline = self._capture_protected_baseline(workspace=request.workspace, base_sha=request.base_sha)
         if baseline is not None:
             changes = compare_protected_test_baseline(baseline, request.workspace)
-            unauthorized = has_unauthorized_change(changes)
+            unauthorized = has_unauthorized_change(
+                [self._with_operator_approval(change, run=run, request=request) for change in changes]
+            )
 
         verdict = evaluate_qa_verdict(
             run=run, result=result, now=self._clock(),
@@ -1768,6 +1771,29 @@ class MVPManager:
         )
         self._qa_run_store.record_verdict(run.run_id, verdict)
         return self._qa_run_store.get(run.run_id)
+
+    def _with_operator_approval(
+        self, change: ProtectedTestChange, *, run: QARun, request: QARequest,
+    ) -> ProtectedTestChange:
+        """Authorizes ``change`` only if the operator approved this exact one
+        (``orchestrator.protected_change_approval``): same WorkItem, file,
+        content before and after, the approved commit still in the candidate's
+        history and the candidate commit itself holding the approved content."""
+        if not change.is_unauthorized:
+            return change
+        approval = self._qa_run_store.approved_test_change(request.work_item_id, change.path)
+        if approval is None or not approval.covers(change, work_item_id=request.work_item_id):
+            return change
+        workspace = LocalGitWorkspace(request.workspace)
+        committed = workspace.read_blob(request.head_sha, change.path)
+        if (
+            committed is None or hashlib.sha256(committed).hexdigest() != approval.digest_after
+            or workspace.try_rev_parse(f"{approval.commit_sha}^{{commit}}") is None
+            or not workspace.is_ancestor(approval.commit_sha, request.head_sha)
+        ):
+            return change
+        self._qa_run_store.record_approval_used(run.run_id, approval)
+        return replace(change, authorization=approval.authorization())
 
     def _environment_drift_detail(self, *, run: QARun, request: QARequest, result) -> str | None:
         """Compares this QA attempt's validation environment against the
@@ -2096,22 +2122,31 @@ class MVPManager:
         records who/why, then the WorkItem resumes through the normal
         RECOVERY_REQUIRED path (new execution, bounded, independent DEV B).
         Dependents blocked only by it return to PLANNED. Never edits SQLite
-        by hand, never marks anything COMPLETED."""
+        by hand, never marks anything COMPLETED.
+
+        Also accepts a WorkItem left RUNNING by an execution the engine
+        refused after recording it FAILED, but only while its branch holds no
+        commit beyond the last accepted one: a refused commit never gets in."""
         if not reason or not reason.strip():
             raise ValueError("reason must be a non-empty string")
         work_item = self._project_state_store.get_work_item(work_item_id)
-        if work_item.status is not WorkItemStatus.FAILED:
-            raise InvalidWorkItemTransitionError(
-                work_item_id, work_item.status, WorkItemStatus.RECOVERY_REQUIRED
-            )
-        mvp = self._project_state_store.get_mvp(work_item.mvp_id)
-        previous = self._handoff_store.latest_for_work_item(work_item_id)
         last_dev = None
         if self._execution_store is not None:
             developer_runs = [
                 e for e in self._execution_store.list_for_task(work_item_id) if e.role == DEFAULT_WORK_ITEM_ROLE
             ]
             last_dev = developer_runs[-1] if developer_runs else None
+        refused = (
+            work_item.status is WorkItemStatus.RUNNING
+            and last_dev is not None and last_dev.status is ExecutionStatus.FAILED
+            and self._branch_holds_only_accepted_commits(work_item_id)
+        )
+        if work_item.status is not WorkItemStatus.FAILED and not refused:
+            raise InvalidWorkItemTransitionError(
+                work_item_id, work_item.status, WorkItemStatus.RECOVERY_REQUIRED
+            )
+        mvp = self._project_state_store.get_mvp(work_item.mvp_id)
+        previous = self._handoff_store.latest_for_work_item(work_item_id)
         self._handoff_store.create(
             handoff_id=self._id_factory(), project_id=mvp.project_id, mvp_id=mvp.mvp_id,
             work_item_id=work_item_id, objective=work_item.title,
@@ -2124,7 +2159,17 @@ class MVPManager:
             git_sha_after=(last_dev.git_sha_after if last_dev else None) or (previous.git_sha_after if previous else None),
             created_at=self._clock(),
         )
+        if refused:
+            return [self._project_state_store.mark_work_item_recovery_required(work_item_id)]
         return self._project_state_store.reopen_failed_work_item(work_item_id)
+
+    def _branch_holds_only_accepted_commits(self, work_item_id: str) -> bool:
+        if self._git_governance_service is None:
+            return False
+        record = self._git_governance_service.try_get(work_item_id)
+        if record is None or record.current_head_sha is None:
+            return False
+        return LocalGitWorkspace(record.repository_path).try_rev_parse(record.work_branch) == record.current_head_sha
 
     def _review_selection(self, work_item: WorkItem, author_worker_id: str) -> WorkerSelectionRequest:
         """The one DEV B selection request: independence is judged on the models the
@@ -2589,7 +2634,8 @@ class MVPManager:
     _RALPH_HOUSEKEEPING_PREFIX = RALPH_RUNTIME_NOISE_PREFIXES
 
     def _reconcile_governed_head(self, work_item_id: str, workspace: str | Path) -> GitWorkItemRecord:
-        """Re-verifies the governed branch is exactly where MVPManager
+        """Checks out the governed branch — whatever was checked out since the
+        last attempt — and re-verifies it is exactly where MVPManager
         expects before a review reads it — tolerating a HEAD drift only
         when it is provably legitimate, via either of two independent,
         content-verified signals (Slice 24 fix, found via real-provider
@@ -2624,7 +2670,7 @@ class MVPManager:
                 if record.git_sha_after
             )
         return self._git_governance_service.reconcile(
-            work_item_id, repository_path=workspace, known_execution_shas=known_execution_shas,
+            work_item_id, repository_path=workspace, checkout=True, known_execution_shas=known_execution_shas,
             noise_path_prefixes=self._RALPH_HOUSEKEEPING_PREFIX,
         )
 

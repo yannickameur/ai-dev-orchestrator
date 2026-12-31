@@ -51,7 +51,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from orchestrator import cancellation, delivery_reconciliation
+from orchestrator import cancellation, delivery_reconciliation, protected_change_approval
 from orchestrator.activity_report import ActivityReportStore
 from orchestrator.campaign import (
     CampaignCommandOutcome,
@@ -70,10 +70,14 @@ from orchestrator.delivery_reconciliation import (
 )
 from orchestrator.worker_selector import NoEligibleWorkerError, WorkerSelectionRequest, WorkerSelector
 from orchestrator.engine_events import CheckDiagnostic, EngineEvent, FailureDiagnostic
-from orchestrator.git_governance import GitCommandError, GitGovernanceError, GitWorkItemStatus, GitWorkItemStore, LocalGitWorkspace
+from orchestrator.git_governance import (
+    GitCommandError, GitGovernanceError, GitWorkItemStatus, GitWorkItemStore, LocalGitWorkspace,
+    NotAGitRepositoryError,
+)
 from orchestrator.mvp_manager import DEFAULT_WORK_ITEM_ROLE, REOPEN_NEXT_ACTION
 from orchestrator.execution_store import ExecutionStatus, ExecutionStore, ExecutionStoreError
 from orchestrator.qa import QAError, QAVerdictStatus
+from orchestrator.protected_change_approval import ProtectedChangeApproval, ProtectedChangeApprovalError
 from orchestrator.wait import WaitStoreError
 from orchestrator.project_config import ProjectConfig, ProjectConfigError
 from orchestrator.project_runtime import (
@@ -998,7 +1002,16 @@ class OrchestratorEngine:
         (hotfix #58): keeps its commits/history, grants a fresh bounded
         recovery budget and releases dependents blocked only by it. The
         next ``run()`` resumes it with a new execution. Raises
-        ``EngineError`` if it is not FAILED."""
+        ``EngineError`` if it is not FAILED, or while a run is active. A
+        WorkItem left RUNNING by a refused execution is accepted too, as
+        long as its branch holds no refused commit."""
+        try:
+            with project_lock(self._config.project.state_dir, exclusive=True):
+                return self._reopen_failed(work_item_id, reason=reason)
+        except ProjectBusyError as exc:
+            raise EngineError(str(exc)) from exc
+
+    def _reopen_failed(self, work_item_id: str, *, reason: str) -> WorkItemSnapshot:
         try:
             runtime = ProjectRuntime.open(
                 self._config, worker_registry=self._worker_registry,
@@ -1016,6 +1029,24 @@ class OrchestratorEngine:
             return WorkItemSnapshot(work_item_id=wi.work_item_id, status=wi.status.value, blocked_reason=wi.blocked_reason)
         finally:
             runtime.close()
+
+    def approve_test_change(
+        self, work_item_id: str, *, path: str, commit_sha: str, reason: str | None = None, dry_run: bool = False,
+    ) -> ProtectedChangeApproval:
+        """Record the operator's approval of one exact change to one protected
+        test, for one WorkItem: final QA then accepts that content and nothing
+        else. ``dry_run`` checks everything and writes nothing. Refused while a
+        run is active, so no worker can approve its own change. Never launches
+        a worker and never changes Git. Raises ``EngineError`` on refusal."""
+        try:
+            return protected_change_approval.approve(
+                self._config, work_item_id, path=path, commit_sha=commit_sha, reason=reason, dry_run=dry_run,
+            )
+        except (
+            ProtectedChangeApprovalError, DeliveryReconciliationError, ProjectStateError, QAError,
+            GitGovernanceError, GitCommandError, NotAGitRepositoryError, sqlite3.Error,
+        ) as exc:
+            raise EngineError(str(exc)) from exc
 
     def cancel_work_item(
         self, work_item_id: str, *, reason: str | None = None, dry_run: bool = False,
