@@ -118,6 +118,20 @@ Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", 
 
 - Affichage dans AIDO Code (lot frontend ultérieur), coûts monétaires et optimisation automatique.
 
+## Prochain lot proposé — M6 Doctor
+
+Status: DRAFT (non exécutable).
+
+Objectif : établir la santé de l'installation, des workers et du projet, en lecture seule, sans lancer de modèle ni réparer automatiquement. Les sondes des fournisseurs sont facultatives et explicitement demandées ; les résultats non observés restent `UNKNOWN`.
+
+Spécification et critères testables : [docs/DOCTOR_SPEC.md](docs/DOCTOR_SPEC.md).
+
+- WI-DOC-01 : rapport typé et diagnostics locaux, moteur.
+- WI-DOC-02 : sondes facultatives et projet courant, moteur.
+- WI-DOC-03 : commande et rendu, AIDO Code, après publication de l'API moteur.
+
+Ce lot n'est pas activé et ne remplace pas `phase-metrics` dans le `## Current milestone`. Il nécessite une validation explicite avant développement.
+
 ## Backlog différé
 
 Ces sujets gardent leurs exigences ; aucun n'est prêt à être activé.
