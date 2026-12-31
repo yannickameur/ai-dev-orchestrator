@@ -324,9 +324,9 @@ remains, selection falls back to the existing cloud pool. A hard
 **Sign of life.** Just before handing work to the chosen worker, the selector
 asks its provider whether the model answers. If it does not, every worker on
 that model is skipped for this selection and the next eligible one is tried.
-With none left, the refusal names the provider with `no_answer`. Claude and
-Codex are not pinged: their availability probe already contacts the service
-and reads the remaining quota.
+With none left, the refusal names the provider with `no_answer`. Codex checks
+for the model in the app-server `model/list` response without inference. Claude
+uses the availability probe as its sign of life.
 
 ### NVIDIA workers through OpenCode
 

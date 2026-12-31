@@ -1,18 +1,18 @@
-"""CodexAdapter — probes Codex app-server quota/availability state.
+"""Read Codex quota and model availability from app-server.
 
 Speaks a minimal, bounded subset of the Codex ``app-server`` JSON-RPC-over-
-stdio protocol to perform exactly one read-only round trip:
+stdio protocol for read-only requests:
 
     1. spawn ``codex app-server``
     2. send ``initialize``, await its response
     3. send the ``initialized`` notification
-    4. send ``account/rateLimits/read``, await its response
+    4. read ``account/rateLimits/read`` for quota or ``model/list`` for liveness
     5. terminate the subprocess cleanly
 
 This adapter only probes state: it never becomes an execution engine (see
 ``orchestrator.providers.adapter.ProviderAdapter``), and it never calls any
-method other than ``account/rateLimits/read``. In particular it must never
-call ``account/usage/read`` or ``account/rateLimitResetCredit/consume`` —
+method other than the ones above. In particular it must never call
+``account/usage/read`` or ``account/rateLimitResetCredit/consume`` —
 this probe is strictly read-only, and normalizing a reset credit's presence
 is never the same thing as consuming one (``ResetCredit.auto_consume`` is
 pinned to ``False`` by the contract itself; this adapter defines no
@@ -21,7 +21,7 @@ consumption method at all).
 Design notes:
 
 - The JSON-RPC exchange is deliberately NOT a generic JSON-RPC client: it
-  only implements the fixed 4-message sequence above, with a small,
+  implements the sequence above, with a small,
   explicit message loop that tolerates unrelated server notifications
   (e.g. ``remoteControl/status/changed``) arriving between the expected
   responses, bounded by ``_MAX_LINES_PER_PHASE`` so a chatty or confused
@@ -75,7 +75,7 @@ DEFAULT_CLIENT_NAME = "ai-dev-orchestrator"
 DEFAULT_CLIENT_VERSION = "0.1.0"
 
 _INIT_REQUEST_ID = 1
-_RATE_LIMITS_REQUEST_ID = 2
+_FIRST_READ_REQUEST_ID = 2
 _MAX_LINES_PER_PHASE = 25
 
 # Native rateLimits.<key> -> normalized QuotaWindow.window_type. Confirmed
@@ -149,14 +149,7 @@ class CodexAdapter(ProviderAdapter):
         return parse_rate_limits_result(result, observed_at=observed_at)
 
     async def ping(self, model: str) -> bool:
-        """Does ``model`` answer right now? Read-only ``model/list`` round trip.
-
-        Positive iff the requested model appears in ``result.data[*].model``.
-        Any error, unreadable response, or timeout yields a negative ping
-        without raising; the spawned app-server is always terminated by the
-        transport's ``finally``. The exchange reuses the existing transport
-        machinery and is not a second, duplicated app-server protocol.
-        """
+        """Check whether ``model`` appears in ``model/list`` without inference."""
         try:
             result = await self._transport(
                 codex_binary=self._codex_binary,
@@ -164,7 +157,7 @@ class CodexAdapter(ProviderAdapter):
                 client_version=self._client_version,
                 timeout_seconds=self._timeout_seconds,
                 method="model/list",
-                params=None,
+                params={},
             )
         except Exception:
             return False
@@ -294,7 +287,7 @@ def _reset_credit_status(value: object) -> ResetCreditStatus:
     return ResetCreditStatus.UNKNOWN
 
 
-def _models_from_model_list(result: dict) -> frozenset[str]:
+def _models_from_model_list(result: object) -> frozenset[str]:
     """Extract the set of model names from a ``model/list`` result.
 
     Pure function, no subprocess involved. Collects ``result.data[*].model``
@@ -302,7 +295,7 @@ def _models_from_model_list(result: dict) -> frozenset[str]:
     non-list ``data`` yields an empty set, so a caller can always compare
     membership without guessing about the response shape.
     """
-    data = result.get("data")
+    data = result.get("data") if isinstance(result, dict) else None
     if not isinstance(data, list):
         return frozenset()
     models = set()
@@ -354,7 +347,8 @@ async def _run_with_timeout(process: Any, coro: Awaitable[dict], timeout_seconds
         return await asyncio.wait_for(coro, timeout=timeout_seconds)
     except asyncio.TimeoutError:
         process.kill()
-        await process.wait()
+        # A paused output pipe can prevent wait() from finishing after kill().
+        await process.communicate()
         raise CodexProbeTimeout(
             f"codex app-server probe timed out after {timeout_seconds}s"
         )
@@ -380,10 +374,27 @@ async def _run_app_server_exchange(
 
     await _write_message(process, {"method": "initialized"})
 
-    await _write_message(
-        process, {"id": _RATE_LIMITS_REQUEST_ID, "method": method, "params": params}
-    )
-    return await _await_response(process, _RATE_LIMITS_REQUEST_ID)
+    request_id = _FIRST_READ_REQUEST_ID
+    models = []
+    seen_cursors: set[str] = set()
+    while True:
+        await _write_message(process, {"id": request_id, "method": method, "params": params})
+        result = await _await_response(process, request_id)
+        if method != "model/list":
+            return result
+
+        data = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(data, list):
+            return result
+        models.extend(data)
+        cursor = result.get("nextCursor")
+        if cursor is None:
+            return {"data": models}
+        if not isinstance(cursor, str) or cursor in seen_cursors:
+            raise CodexProtocolError("invalid or repeated model/list cursor")
+        seen_cursors.add(cursor)
+        params = {"cursor": cursor}
+        request_id += 1
 
 
 async def _write_message(process: Any, message: dict) -> None:
@@ -401,8 +412,8 @@ async def _await_response(process: Any, expected_id: int) -> dict:
             raise CodexProcessError(exit_code, stderr)
 
         try:
-            message = json.loads(raw.decode("utf-8", errors="replace").strip())
-        except json.JSONDecodeError as exc:
+            message = json.loads(raw.decode("utf-8").strip())
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise CodexProtocolError(
                 f"invalid JSON from codex app-server: {exc}"
             ) from exc
@@ -429,10 +440,8 @@ async def _await_response(process: Any, expected_id: int) -> dict:
 async def _terminate_cleanly(process: Any) -> None:
     if process.returncode is not None:
         return
-    if process.stdin is not None and not process.stdin.is_closing():
-        process.stdin.close()
     try:
-        await asyncio.wait_for(process.wait(), timeout=5.0)
+        await asyncio.wait_for(process.communicate(), timeout=5.0)
     except asyncio.TimeoutError:
         process.kill()
-        await process.wait()
+        await process.communicate()
