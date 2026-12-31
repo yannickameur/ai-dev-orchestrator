@@ -26,7 +26,7 @@ Design invariants:
   the user's projects and surviving restarts. It holds the worker, the
   tier, the pause end, the counted WorkItems and causes — never a worker's
   output.
-- UNREADABLE STATE: an illreadable database never stops AIDO: no worker is
+- UNREADABLE STATE: an unreadable database never stops AIDO: no worker is
   considered paused and a warning is logged.
 """
 
@@ -79,7 +79,7 @@ def _default_db_path() -> Path:
 
 def _require_non_empty_str(value: object, *, field_name: str) -> None:
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field_name} must be a non-empty string, got {value!r}")
+        raise ValueError(f"{field_name} must be a non-empty string")
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,22 +117,14 @@ class WorkerHealth:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._db_path = Path(db_path) if db_path is not None else _default_db_path()
         self._conn: sqlite3.Connection | None = None
-        self._unreadable = False
         try:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(str(self._db_path))
             self._conn.row_factory = sqlite3.Row
             with self._conn:
                 self._conn.execute(_CREATE_TABLE_SQL)
-        except (OSError, sqlite3.Error) as exc:  # pragma: no cover - defensive
-            # An illreadable state must never stop AIDO: no worker is
-            # paused, and a warning says so.
-            self._unreadable = True
-            self._conn = None
-            logger.warning(
-                "worker health state is unreadable at %s (%s): no worker will be paused",
-                self._db_path, exc,
-            )
+        except (OSError, sqlite3.Error):
+            self._disable_state()
 
     # ------------------------------------------------------------------
     # recording
@@ -143,69 +135,63 @@ class WorkerHealth:
         worker_id: str,
         work_item_id: str,
         cause: StopCause,
+        *,
+        produced_output: bool | None = None,
     ) -> None:
         """Record one failure of ``worker`` on ``work_item``.
 
         Only causes in :data:`COUNTING_CAUSES`` (``technical_error``,
         ``inactivity``) count. Any other cause is ignored: it never
-        increments the counter and never resets it. A worker currently
-        paused cannot be executing, so a failure arriving while paused is
-        a no-op.
+        increments the counter and never resets it. Inactivity requires
+        ``produced_output=False`` to confirm silence since launch. Failures
+        arriving while paused are ignored. Use a project-qualified WorkItem
+        ID so identical local IDs in different projects count separately.
         """
-        if self._unreadable:
-            logger.warning(
-                "worker health state unreadable: failure for %s on %s not recorded", worker_id, work_item_id
-            )
+        if self._conn is None:
             return
         if cause not in COUNTING_CAUSES:
             return  # non-counting cause: never counts, never resets
+        if cause == StopCause.INACTIVITY and produced_output is not False:
+            return
         _require_non_empty_str(worker_id, field_name="worker_id")
         _require_non_empty_str(work_item_id, field_name="work_item_id")
 
-        now = self._now()
-        state = self._load(worker_id)
-        if state.tier == _OUT_OF_SERVICE_TIER:
-            return  # out of service: nothing changes
-        if state.pause_until is not None and now < state.pause_until:
-            return  # paused: the worker cannot be executing
+        try:
+            with self._conn:
+                # Other projects may record a result for this worker at the same time.
+                self._conn.execute("BEGIN IMMEDIATE")
+                state = self._load(worker_id)
+                now = self._now()
+                if state.tier == _OUT_OF_SERVICE_TIER:
+                    return
+                if state.pause_until is not None and now < state.pause_until:
+                    return
+                if any(wi == work_item_id for wi, _ in state.failed_work_items):
+                    return
 
-        if state.tier == 0:
-            if not any(wi == work_item_id for wi, _ in state.failed_work_items):
                 state.failed_work_items.append((work_item_id, cause.value))
-            distinct = {wi for wi, _ in state.failed_work_items}
-            if len(distinct) >= _FAILURE_THRESHOLD:
-                state.tier = 1
-                state.pause_until = now + _PAUSE_DURATION[1]
-                logger.warning(
-                    "worker %s paused (tier 1, 1 h) after failures on %s",
-                    worker_id, sorted(distinct),
-                )
-        elif state.tier in (1, 2, 3):
-            # A pause was served: a single new failure escalates the tier.
-            state.failed_work_items.append((work_item_id, cause.value))
-            state.tier += 1
-            if state.tier == _OUT_OF_SERVICE_TIER:
-                state.pause_until = None
-                logger.warning(
-                    "worker %s out of service (tier 4, no end date) after failure on %s",
-                    worker_id, work_item_id,
-                )
-            else:
-                state.pause_until = now + _PAUSE_DURATION[state.tier]
-                logger.warning(
-                    "worker %s paused (tier %s, %s) after failure on %s",
-                    worker_id, state.tier, _PAUSE_DURATION[state.tier], work_item_id,
-                )
-        self._save(state)
+                triggered_pause = state.tier > 0 or len(state.failed_work_items) >= _FAILURE_THRESHOLD
+                if triggered_pause:
+                    state.tier += 1
+                    duration = _PAUSE_DURATION.get(state.tier)
+                    state.pause_until = now + duration if duration is not None else None
+                self._save(state)
+        except sqlite3.Error:
+            self._disable_state()
+            return
+
+        if triggered_pause:
+            logger.warning(
+                "worker %s paused (tier %s, until %s) after %s on %s",
+                worker_id, state.tier,
+                state.pause_until.isoformat() if state.pause_until is not None else "no end date",
+                cause.value, work_item_id,
+            )
 
     def record_success(self, worker_id: str) -> None:
         """Record a success for ``worker``: counter and tier reset to zero."""
-        if self._unreadable:
-            logger.warning("worker health state unreadable: success for %s not recorded", worker_id)
-            return
-        _require_non_empty_str(worker_id, field_name="worker_id")
-        self._save(_WorkerHealthState(worker_id=worker_id))
-        logger.info("worker %s success: pause counter and tier reset to zero", worker_id)
+        if self._reset(worker_id):
+            logger.info("worker %s success: pause counter and tier reset to zero", worker_id)
 
     # ------------------------------------------------------------------
     # queries
@@ -213,13 +199,17 @@ class WorkerHealth:
 
     def pause_state(self, worker_id: str) -> WorkerPauseState:
         """Current pause state of ``worker`` (never raises on unreadable state)."""
-        if self._unreadable:
-            logger.warning("worker health state unreadable: %s treated as not paused", worker_id)
+        state = None
+        if self._conn is not None:
+            try:
+                state = self._load(worker_id)
+            except sqlite3.Error:
+                self._disable_state()
+        if state is None:
             return WorkerPauseState(
                 worker_id=worker_id, tier=0, paused=False, pause_until=None,
                 out_of_service=False, failed_work_items=(),
             )
-        state = self._load(worker_id)
         now = self._now()
         out_of_service = state.tier == _OUT_OF_SERVICE_TIER
         paused = out_of_service or (
@@ -241,20 +231,12 @@ class WorkerHealth:
     def reactivate(self, worker_id: str, reason: str) -> None:
         """Manually put ``worker`` back in service.
 
-        ``reason`` is mandatory (never a secret) and is logged. Resets the
-        counter and the tier to zero.
+        ``reason`` is mandatory. The reset is logged without the reason text.
         """
-        if self._unreadable:
-            logger.warning("worker health state unreadable: reactivation of %s not recorded", worker_id)
-            return
-        _require_non_empty_str(worker_id, field_name="worker_id")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("reactivating a worker requires a non-empty reason")
-        state = self._load(worker_id)
-        if state.tier == 0 and state.pause_until is None and not state.failed_work_items:
-            return  # already healthy: nothing to reset
-        self._save(_WorkerHealthState(worker_id=worker_id))
-        logger.info("worker %s reactivated (tier and pause counter reset to zero): %s", worker_id, reason)
+        if self._reset(worker_id):
+            logger.info("worker %s reactivated (tier and pause counter reset to zero)", worker_id)
 
     def close(self) -> None:
         if self._conn is not None:
@@ -271,44 +253,76 @@ class WorkerHealth:
             raise ValueError("WorkerHealth clock() must return a timezone-aware datetime")
         return value
 
+    def _disable_state(self) -> None:
+        self.close()
+        logger.warning("worker health state is unreadable: no worker will be paused")
+
+    def _reset(self, worker_id: str) -> bool:
+        _require_non_empty_str(worker_id, field_name="worker_id")
+        if self._conn is None:
+            return False
+        try:
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._load(worker_id)
+                return self._conn.execute(
+                    "DELETE FROM worker_health WHERE worker_id = ?", (worker_id,),
+                ).rowcount > 0
+        except sqlite3.Error:
+            self._disable_state()
+            return False
+
     def _load(self, worker_id: str) -> _WorkerHealthState:
         assert self._conn is not None
-        row = self._conn.execute(
-            "SELECT tier, pause_until, failed_work_items FROM worker_health WHERE worker_id = ?",
-            (worker_id,),
-        ).fetchone()
-        if row is None:
-            return _WorkerHealthState(worker_id=worker_id)
+        state = _WorkerHealthState(worker_id)
+        # A corrupt row disables pauses for the whole registry.
+        for row in self._conn.execute(
+            "SELECT worker_id, tier, pause_until, failed_work_items FROM worker_health"
+        ):
+            loaded = self._decode_row(row)
+            if loaded.worker_id == worker_id:
+                state = loaded
+        return state
+
+    @staticmethod
+    def _decode_row(row: sqlite3.Row) -> _WorkerHealthState:
         try:
-            raw = row["failed_work_items"]
-            items = json.loads(raw) if raw else []
-        except (json.JSONDecodeError, TypeError):
-            items = []
-        pause_until = None
-        if row["pause_until"] is not None:
-            pause_until = datetime.fromisoformat(row["pause_until"])
-        return _WorkerHealthState(
-            worker_id=worker_id,
-            tier=int(row["tier"]),
-            pause_until=pause_until,
-            failed_work_items=[(str(it[0]), str(it[1])) for it in items],
-        )
+            tier = row["tier"]
+            if not isinstance(tier, int) or not 0 <= tier <= _OUT_OF_SERVICE_TIER:
+                raise ValueError("invalid pause tier")
+            until = row["pause_until"]
+            pause_until = datetime.fromisoformat(until) if until is not None else None
+            if tier in _PAUSE_DURATION:
+                if pause_until is None or pause_until.tzinfo is None:
+                    raise ValueError("missing aware pause deadline")
+            elif pause_until is not None:
+                raise ValueError("unexpected pause deadline")
+
+            items = json.loads(row["failed_work_items"])
+            if not isinstance(items, list):
+                raise ValueError("invalid failure history")
+            failures = []
+            for item in items:
+                if not isinstance(item, list) or len(item) != 2 or item[1] not in COUNTING_CAUSES:
+                    raise ValueError("invalid WorkItem failure")
+                _require_non_empty_str(item[0], field_name="work_item_id")
+                failures.append((item[0], item[1]))
+            return _WorkerHealthState(row["worker_id"], tier, pause_until, failures)
+        except (ValueError, TypeError, RecursionError):
+            raise sqlite3.DatabaseError("invalid worker health row") from None
 
     def _save(self, state: _WorkerHealthState) -> None:
         assert self._conn is not None
         payload = json.dumps([[wi, cause] for wi, cause in state.failed_work_items])
         pause_until = None if state.pause_until is None else state.pause_until.isoformat()
-        with self._conn:
-            self._conn.execute(
-                "DELETE FROM worker_health WHERE worker_id = ?",
-                (state.worker_id,),
-            )
-            self._conn.execute(
-                "INSERT INTO worker_health "
-                "(worker_id, tier, pause_until, failed_work_items, updated_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    state.worker_id, state.tier, pause_until, payload,
-                    self._now().isoformat(),
-                ),
-            )
+        self._conn.execute(
+            "INSERT INTO worker_health "
+            "(worker_id, tier, pause_until, failed_work_items, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(worker_id) DO UPDATE SET "
+            "tier = excluded.tier, pause_until = excluded.pause_until, "
+            "failed_work_items = excluded.failed_work_items, updated_at = excluded.updated_at",
+            (
+                state.worker_id, state.tier, pause_until, payload,
+                self._now().isoformat(),
+            ),
+        )
