@@ -604,6 +604,15 @@ class WorkerSelector:
         ``QuotaManager.record_refusal``."""
         return await self._quota_manager.record_refusal(provider)
 
+    def record_success(self, provider: str, model: str) -> None:
+        """Record that ``model`` on ``provider`` successfully answered.
+
+        A successful execution counts as a positive ping for the
+        ``(provider, model)`` actually used, refreshing the 10-minute
+        sign-of-life window so it is not re-pinged on the next selection.
+        """
+        self._quota_manager.record_success(provider, model)
+
     async def select(self, request: WorkerSelectionRequest) -> Worker:
         """The best eligible worker whose model answers. A silent model is
         skipped, for every worker running it, during this selection only."""

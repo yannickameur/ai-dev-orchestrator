@@ -328,6 +328,16 @@ With none left, the refusal names the provider with `no_answer`. Codex checks
 for the model in the app-server `model/list` response without inference. Claude
 uses the availability probe as its sign of life.
 
+**Signe de vie valable dix minutes.** Un ping positif vaut dix minutes pour ce
+fournisseur et ce modèle, quel que soit le worker : le modèle n'est pas
+re-pingé pendant cette fenêtre. Une exécution réussie compte comme un ping
+positif pour le modèle réellement utilisé. Un ping négatif n'est jamais
+conservé : la sélection suivante re-pingue toujours, de sorte qu'un worker
+revient dès que son modèle répond à nouveau (par exemple après le renouvellement
+d'une clé). La règle s'applique à la sélection d'un développeur comme d'un
+relecteur. Un modèle Ollama n'est jamais chargé pour un ping (le ping Ollama
+ne déclenche aucune inférence).
+
 ### NVIDIA workers through OpenCode
 
 `provider: nvidia` with `backend: opencode` needs the `opencode` command on the

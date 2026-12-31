@@ -1060,6 +1060,10 @@ class MVPManager:
                 delivery_failures=delivery["failures"], last_delivery_error=delivery["last_error"],
                 observed_output=observed["text"].strip(), observed_stream=observed["stream"],
             )
+        else:
+            # A successful execution counts as a positive ping for the
+            # (provider, model) actually used: no re-ping for 10 minutes.
+            self._worker_selector.record_success(result.record.provider, result.record.model)
         return result, diagnostic
 
     async def _execute_work_item(
