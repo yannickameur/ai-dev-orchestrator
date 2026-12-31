@@ -493,6 +493,19 @@ def _build_dev_b_instructions(
     )
 
 
+_QA_GUIDE_PATH = "resources/roles/qa/AGENTS.md"
+
+
+def _scoped_guide_paths(scope: str, phase: str) -> list[str]:
+    role = "review" if phase == "dev_b" else "dev"
+    paths = ["AGENTS.md", f"resources/roles/{role}/AGENTS.md"]
+    if scope == "frontend":
+        paths.extend(("resources/roles/ux/AGENTS.md", "resources/roles/ui/AGENTS.md"))
+    if phase == "dev_b":
+        paths.append(_QA_GUIDE_PATH)
+    return paths
+
+
 @dataclass(frozen=True, slots=True)
 class WorkItemRunResult:
     """What happened when MVPManager ran one WorkItem.
@@ -630,20 +643,18 @@ class MVPManager:
             return ""
         if self._git_governance_service is None or base_sha is None:
             raise MVPManagerError(f"{work_item.work_item_id}: scoped instructions require a governed Git base SHA")
-        role = "review" if phase == "dev_b" else "dev"
-        paths = ["AGENTS.md", f"resources/roles/{role}/AGENTS.md"]
-        if work_item.instruction_scope == "frontend":
-            paths.extend(("resources/roles/ux/AGENTS.md", "resources/roles/ui/AGENTS.md"))
         guides = []
-        for path in paths:
+        for path in _scoped_guide_paths(work_item.instruction_scope, phase):
             try:
                 blob = self._git_governance_service.read_file_at(workspace, ref=base_sha, path=path)
                 if blob is None:
+                    if path == _QA_GUIDE_PATH:
+                        continue
                     raise ValueError("missing from committed base")
                 content = blob.decode("utf-8")
             except (GitCommandError, NotAGitRepositoryError, OSError, UnicodeError, ValueError) as exc:
                 raise MVPManagerError(
-                    f"{work_item.work_item_id}: cannot load required {phase} guide {path!r} "
+                    f"{work_item.work_item_id}: cannot load {phase} guide {path!r} "
                     f"at governed base {base_sha}: {exc}"
                 ) from exc
             guides.append(f"{path}:\n{content.rstrip()}")

@@ -392,7 +392,7 @@ _DEV_B_RECIPE = "sans refaire toute la recette de DEV A"
 
 
 def _commit_real_guides(repo: Path) -> None:
-    for path in ("AGENTS.md", *(f"resources/roles/{r}/AGENTS.md" for r in ("dev", "review", "ux", "ui"))):
+    for path in ("AGENTS.md", *(f"resources/roles/{r}/AGENTS.md" for r in ("dev", "review", "qa", "ux", "ui"))):
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         (repo / path).write_bytes((_GUIDES_ROOT / path).read_bytes())
     _run_git(repo, "add", "AGENTS.md", "resources")
@@ -455,17 +455,23 @@ class TestRepositoryGuidesReachTheWorkers:
 
 
 class TestWorkItemNominalFlow:
+    @pytest.mark.parametrize("qa_at_base", [True, False])
     @pytest.mark.parametrize("scope,extra", [("backend", ()), ("frontend", ("ux", "ui"))])
-    def test_scoped_guides_use_governed_base_for_each_role(self, tmp_path: Path, scope: str, extra: tuple[str, ...]) -> None:
+    def test_scoped_guides_use_governed_base_for_each_role(
+        self, tmp_path: Path, scope: str, extra: tuple[str, ...], qa_at_base: bool,
+    ) -> None:
+        qa_path = "resources/roles/qa/AGENTS.md"
         stack = _new_stack(
             tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
             work_item_options={"title": "A", "instruction_scope": scope},
-            dev_actions=[_commit_action("resources/roles/dev/AGENTS.md", "changed after base\n", "change guide"), None],
+            dev_actions=[_commit_action(qa_path, "changed after base\n", "change QA guide"), None],
         )
         repo = stack["repo"]
         paths = ("AGENTS.md", "resources/roles/dev/AGENTS.md", "resources/roles/review/AGENTS.md") + tuple(
             f"resources/roles/{role}/AGENTS.md" for role in extra
         )
+        if qa_at_base:
+            paths += (qa_path,)
         for path in paths:
             file = repo / path
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -480,6 +486,8 @@ class TestWorkItemNominalFlow:
         assert "base guide AGENTS.md" in first and "base guide AGENTS.md" in second
         assert "base guide resources/roles/dev/AGENTS.md" in first
         assert "base guide resources/roles/review/AGENTS.md" in second
+        assert qa_path not in first
+        assert (f"base guide {qa_path}" in second) is qa_at_base
         assert "changed after base" not in second
         for role in extra:
             assert f"base guide resources/roles/{role}/AGENTS.md" in first
@@ -1662,7 +1670,8 @@ class TestWorkItemDevBQuotaWait:
         alice, victor = _worker("alice"), _worker("victor", provider="openai", backend="codex")
         repo = _git_repo(tmp_path)
         project_store, handoff_store = _stores(tmp_path, repo)
-        project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A")
+        project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A", instruction_scope="backend")
+        _commit_real_guides(repo)
         git_service, git_store = _git_service(tmp_path)
         qa_run_store = QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW)
         branches: list[str] = []
@@ -1707,6 +1716,9 @@ class TestWorkItemDevBQuotaWait:
         dev_requests = [r for r in engine.requests if r.role == "developer"]
         assert dev_requests[0].worker.worker_id == "alice"
         assert dev_requests[1].worker.worker_id == "victor"
+        resumed = dev_requests[1].instructions
+        assert "Recette du produit (DEV B)" in resumed
+        assert resumed.index("Code review:") < resumed.index("Product review:")
         assert git_store.get("wi-1").status is GitWorkItemStatus.MERGED
 
     def test_structurally_no_second_developer_blocks_not_waits(self, tmp_path: Path) -> None:
@@ -2072,7 +2084,7 @@ class TestOnEventFineGrainedEvents:
             ],
             qa_script=[_fail_for],  # first QA fails; the fake defaults to PASS afterwards
         )
-        for role in (None, "dev", "review", "ux", "ui"):
+        for role in (None, "dev", "review", "qa", "ux", "ui"):
             path = "AGENTS.md" if role is None else f"resources/roles/{role}/AGENTS.md"
             guide = stack["repo"] / path
             guide.parent.mkdir(parents=True, exist_ok=True)
@@ -2111,6 +2123,7 @@ class TestOnEventFineGrainedEvents:
         fix_prompt = stack["engine"].requests[2].instructions
         assert "guide dev" in fix_prompt and "guide ux" in fix_prompt and "guide ui" in fix_prompt
         assert "guide review" not in fix_prompt
+        assert "guide qa" not in fix_prompt and "Product review:" not in fix_prompt
 
     def test_on_event_none_is_unaffected(self, tmp_path: Path) -> None:
         """Byte-for-byte pre-P18 behavior when on_event is omitted."""
@@ -2648,6 +2661,9 @@ class TestRecoverableStopsAreNotTerminal:
 
         assert result.work_item.status is WorkItemStatus.COMPLETED
         assert len(engine.requests) == 3  # DEV A, interrupted DEV B, resumed DEV B
+        resumed = engine.requests[2].instructions
+        assert resumed.index("Code review:") < resumed.index("Product review:")
+        assert "result per criterion" in resumed
         assert "DEV A work" in _run_git(stack["repo"], "log", "--format=%s", "work/wi-1").stdout
 
     def test_qa_fail_dev_fix_stop_resumes_as_rework_with_qa_findings(self, tmp_path: Path) -> None:
@@ -2675,6 +2691,8 @@ class TestAuditedReopenOfFailedWorkItem:
         ])
         manager = stack["manager"]
         assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.FAILED
+        assert stack["qa_engine"].requests == []
+        assert stack["git_store"].get("wi-1").status is not GitWorkItemStatus.MERGED
         asyncio.run(manager.run_next_work_item("mvp-1"))  # refresh: wi-2 becomes BLOCKED
         assert _status(stack, "wi-2") is WorkItemStatus.BLOCKED
         return stack

@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -26,7 +24,7 @@ from orchestrator.instruction_inventory import (
     export_inventory_json,
 )
 from orchestrator.project_state import MVP, WorkItem, WorkItemStatus, MVPStatus
-from orchestrator.git_governance import GitGovernanceService, GitWorkItemStore, GitGovernancePolicy
+from orchestrator.git_governance import GitGovernanceService
 from orchestrator.worker_selector import Worker, ExecutionProfile, QualityTier
 
 
@@ -151,55 +149,26 @@ class TestInventoryScopedGuides:
         sources = inventory_scoped_guides(wi, Path("/tmp"), "abc123", "dev_a", None)
         assert sources == []
 
-    def _init_repo(self, tmp_path: Path, name: str = "repo") -> Path:
-        repo = tmp_path / name
-        repo.mkdir()
-        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), capture_output=True, check=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), capture_output=True, check=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), capture_output=True, check=True)
-        (repo / "README.md").write_text("hello\n")
-        subprocess.run(["git", "add", "README.md"], cwd=str(repo), capture_output=True, check=True)
-        subprocess.run(["git", "commit", "-m", "initial"], cwd=str(repo), capture_output=True, check=True)
-        return repo
-
-    def _head_sha(self, repo: Path) -> str:
-        result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True)
-        return result.stdout.strip()
-
-    def test_scoped_guides_load_qa_guide_for_dev_b(self, tmp_path: Path) -> None:
-        repo = self._init_repo(tmp_path)
-        qa_dir = repo / "resources" / "roles" / "qa"
-        qa_dir.mkdir(parents=True)
-        (qa_dir / "AGENTS.md").write_text("# QA guide\nfor DEV B reviewer\n")
-        subprocess.run(["git", "add", "resources/roles/qa/AGENTS.md"], cwd=str(repo), capture_output=True, check=True)
-        subprocess.run(["git", "commit", "-m", "add qa guide"], cwd=str(repo), capture_output=True, check=True)
-        base_sha = self._head_sha(repo)
-
-        store = GitWorkItemStore(tmp_path / "store.sqlite3", clock=lambda: datetime(2026, 9, 13, 18, 0, tzinfo=timezone.utc))
-        git_governance = GitGovernanceService(store)
+    @pytest.mark.parametrize("phase", ["dev_a", "dev_b", "dev_fix"])
+    def test_scoped_inventory_reports_qa_guide_only_for_dev_b(self, tmp_path: Path, phase: str) -> None:
+        qa_path = "resources/roles/qa/AGENTS.md"
+        content = "# Recette\n"
+        git_governance = Mock(spec=GitGovernanceService)
+        git_governance.read_file_at.return_value = content.encode()
 
         wi = self._make_work_item(scope="backend")
-        sources = inventory_scoped_guides(wi, repo, base_sha, "dev_b", git_governance)
+        sources = inventory_scoped_guides(wi, tmp_path, "abc123", phase, git_governance)
 
-        qa_sources = [s for s in sources if s.path == "resources/roles/qa/AGENTS.md"]
-        assert len(qa_sources) == 1
-        assert qa_sources[0].status == SourceStatus.INJECTED
-        assert qa_sources[0].phase == "dev_b"
-        assert qa_sources[0].size_chars > 0
-        assert qa_sources[0].content_hash is not None
-        assert qa_sources[0].loading_condition == LoadingCondition.CONDITIONAL_SCOPE
-
-    def test_scoped_guides_qa_guide_absent_for_dev_a(self, tmp_path: Path) -> None:
-        repo = self._init_repo(tmp_path)
-        base_sha = self._head_sha(repo)
-
-        store = GitWorkItemStore(tmp_path / "store.sqlite3", clock=lambda: datetime(2026, 9, 13, 18, 0, tzinfo=timezone.utc))
-        git_governance = GitGovernanceService(store)
-
-        wi = self._make_work_item(scope="backend")
-        sources = inventory_scoped_guides(wi, repo, base_sha, "dev_a", git_governance)
-
-        assert not any(s.path == "resources/roles/qa/AGENTS.md" for s in sources)
+        qa_sources = [source for source in sources if source.path == qa_path]
+        assert len(qa_sources) == (1 if phase == "dev_b" else 0)
+        if phase == "dev_b":
+            [source] = qa_sources
+            git_governance.read_file_at.assert_any_call(str(tmp_path), ref="abc123", path=qa_path)
+            assert source.status == SourceStatus.INJECTED
+            assert source.phase == phase
+            assert source.size_chars == len(content)
+            assert source.content_hash == _hash_content(content)
+            assert source.loading_condition == LoadingCondition.CONDITIONAL_SCOPE
 
 
 class TestInventoryRalphInjections:

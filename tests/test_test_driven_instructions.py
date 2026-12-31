@@ -97,9 +97,12 @@ def test_reviewer_checks_and_fixes_test_hygiene_with_protected_test_approval() -
 def test_dev_b_has_two_steps_code_review_then_product_review() -> None:
     text = _dev_b()
     assert "Two steps in the same execution:" in text
-    assert "1. Code review:" in text
-    assert "2. Product review:" in text
-    assert "real entry points" in text
+    split = text.index("2. Product review:")
+    assert text.index("1. Code review:") < split
+    assert "committed diff and associated code/tests" in text[:split]
+    assert "real entry points" in text[split:]
+    assert "Verify each acceptance criterion, the errors and the regressions on what changed and what depends on it" in text[split:]
+    assert "Fix proven defects in TDD." in text[split:]
 
 
 def test_dev_b_reports_result_per_criterion() -> None:
@@ -112,3 +115,4 @@ def test_dev_b_reports_result_per_criterion() -> None:
 def test_dev_b_signals_unfixable_defect_by_failure_event() -> None:
     text = _dev_b()
     assert "A defect you cannot fix is signaled by the existing failure event" in text
+    assert 'ralph emit "work.failed" "<short reason>"' in text

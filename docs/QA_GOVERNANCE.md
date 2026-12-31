@@ -33,7 +33,7 @@ After that retry is consumed, the same action admits exactly one more confirmed,
 
 ## DEV B Role — Independent Code Review Then Product Review
 
-`DEV B` is the independent reviewer worker (selected by `WorkerSelector` with `author_worker_id` set, guaranteeing a different worker and, per policy, a different provider). Its native instruction (delivered via the Ralph prompt, not a new phase or engine status) requires **two sequential steps in the same execution**:
+`WorkerSelector` selects DEV B independently of DEV A's worker and model. Provider diversity follows the existing selection policy. The native Ralph prompt asks DEV B to complete two steps in the same execution.
 
 1. **Code review** — starting from the approved criteria and the diff at DEV A's HEAD SHA:
    - Independently verifies callers, tests, contracts, and trust boundaries
@@ -43,16 +43,16 @@ After that retry is consumed, the same action admits exactly one more confirmed,
    - Fixes proven defects in scope: writes the failing test first, then fixes, then re-runs checks
    - Commits fixes with the governed Git identity
 
-2. **Product review** — using the product through its real entry points (not a synthetic test):
+2. **Product review** — using the product through its real entry points:
    - Verifies each acceptance criterion, errors, and regressions on what changed and what depends on it
    - Fixes proven defects in TDD (failing test first, then fix, then re-run)
    - Reports a result **per criterion**: `verified`, `fixed`, or `not verified` with the reason
    - A `not verified` criterion is **never** presented as compliant
    - A defect DEV B cannot fix is signaled via the existing `work.failed` event
 
-This two-step instruction applies to every project, with or without `Instruction scope:`. DEV A and DEV FIX never receive it. When `Instruction scope:` is declared on the WorkItem, DEV B also receives `resources/roles/qa/AGENTS.md` from the governed base Git (if it exists there); its absence changes nothing — the QA guide complements but does not repeat the native DEV B instruction.
+DEV B receives this instruction with or without `Instruction scope:`, including on resume. A scoped WorkItem also gives DEV B the optional `resources/roles/qa/AGENTS.md` from the governed Git base.
 
-No new execution, phase, or status is introduced. The project's QA commands and the engine's verdict remain unchanged. `docs/MULTI_ROLE_GUIDANCE.md`, this document, and the instruction inventory (`src/orchestrator/instruction_inventory.py`) describe this role.
+After DEV B completes, the engine runs the project's configured QA commands and computes the verdict for the reviewed SHA. [Role guides](MULTI_ROLE_GUIDANCE.md) [Instruction inventory](../src/orchestrator/instruction_inventory.py)
 
 ## QA Phases
 

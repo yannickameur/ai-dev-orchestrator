@@ -638,15 +638,26 @@ class TestRunEndToEnd:
                 {"topic": "work.completed"},  # DEV B: no further change needed
             ]
         )
+        prompts = []
+
+        async def capture_prompt(args: list[str], cwd: Path, timeout: float) -> tuple[int, bytes, bytes]:
+            config_file = Path(args[args.index("-c") + 1])
+            prompts.append(config_file.with_name("PROMPT.md").read_text(encoding="utf-8"))
+            return await runner(args, cwd, timeout)
+
         exit_code = _invoke(
             ["run", str(config_path)],
             provider_adapters={"anthropic": _FakeAdapter(available=True)},
-            subprocess_runner=runner,
+            subprocess_runner=capture_prompt,
         )
         out = capsys.readouterr().out
         assert exit_code == 0
         assert "wi-1 -> completed" in out
         assert len(runner.calls) == 2  # exactly DEV A + DEV B, no complexity estimation, no QA-as-Ralph-call
+        dev_a, dev_b = prompts
+        assert "Product review:" not in dev_a
+        assert dev_b.index("Code review:") < dev_b.index("Product review:")
+        assert "real entry points" in dev_b and "result per criterion" in dev_b
 
         from orchestrator.project_runtime import ProjectRuntime
 
