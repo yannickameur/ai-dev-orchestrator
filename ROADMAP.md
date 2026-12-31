@@ -13,7 +13,7 @@ conservent l'historique.
 | 0.2.24 | 0.2.15 | QA par étape `workitem`, `post_merge`, `release` ([contrat](docs/QA_GOVERNANCE.md#delivery-stages-and-campaigns)) | Publié (release GitHub) |
 | 0.2.25 | 0.2.16 | Cause d'un contrôle non passé, repli sur refus de quota Codex, `TMPDIR` privé, verdict par maquette, `check_updates()` | Publié (release GitHub) |
 | 0.2.26 | 0.2.16 | Codex n'est plus relancé par Ralph après 300 s sans affichage, TDD solo dans chaque phase de développement, lanceur `scripts/run_recipe.py`, sources d'icônes dans les guides UI/UX | Publié (release GitHub) |
-| 0.2.27 | 0.2.16 | Entrée standard des workers et des contrôles toujours fermée : Codex ne reste plus bloqué au démarrage selon la façon de lancer AIDO | Publié (release GitHub) |
+| 0.2.27 | 0.2.17 | Entrée standard des workers et des contrôles toujours fermée : Codex ne reste plus bloqué au démarrage selon la façon de lancer AIDO | Publié (release GitHub) |
 | 0.2.28 | 0.2.18 | Toute reprise (revue, attente de quota, QA seule) se place d'abord sur la branche du WorkItem ; `reopen` accepte un lot resté en cours après une exécution refusée ; approbation d'un changement exact de test protégé ; ping du modèle NVIDIA avant de lui confier un travail | Publié (release GitHub) |
 
 La paire 0.2.25 / 0.2.16 contient les trois lignes précédentes.
@@ -117,6 +117,20 @@ Argv: ["env", "PYTHONPATH=src", ".venv/bin/python", "-m", "pytest", "-q", "-p", 
 ### Out of scope
 
 - Affichage dans AIDO Code (lot frontend ultérieur), coûts monétaires et optimisation automatique.
+
+## Prochain lot proposé — M6 Doctor
+
+Status: DRAFT (non exécutable).
+
+Objectif : établir la santé de l'installation, des workers et du projet, en lecture seule, sans réparer automatiquement ni, par défaut, appeler de modèle. Les sondes des fournisseurs et le ping des modèles sont facultatifs et explicitement demandés ; les résultats non observés restent `UNKNOWN`.
+
+Spécification et critères testables : [docs/DOCTOR_SPEC.md](docs/DOCTOR_SPEC.md).
+
+- WI-DOC-01 : rapport typé et diagnostics locaux, moteur.
+- WI-DOC-02 : sondes facultatives et projet courant, moteur.
+- WI-DOC-03 : commande et rendu, AIDO Code, après publication de l'API moteur.
+
+Ce lot n'est pas activé et ne remplace pas `phase-metrics` dans le `## Current milestone`. Il nécessite une validation explicite avant développement.
 
 ## Backlog différé
 
