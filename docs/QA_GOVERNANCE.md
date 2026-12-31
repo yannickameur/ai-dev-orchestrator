@@ -31,6 +31,29 @@ After that retry is consumed, the same action admits exactly one more confirmed,
 
 `evaluate_qa_verdict` mirrors `git_governance.compute_merge_eligibility`'s shape exactly: it takes `run`/`result` plus a handful of caller-supplied boolean facts (`unauthorized_protected_change`, `read_only_violation`, `read_only_unprovable`) and never queries a store or the filesystem itself.
 
+## DEV B Role — Independent Code Review Then Product Review
+
+`DEV B` is the independent reviewer worker (selected by `WorkerSelector` with `author_worker_id` set, guaranteeing a different worker and, per policy, a different provider). Its native instruction (delivered via the Ralph prompt, not a new phase or engine status) requires **two sequential steps in the same execution**:
+
+1. **Code review** — starting from the approved criteria and the diff at DEV A's HEAD SHA:
+   - Independently verifies callers, tests, contracts, and trust boundaries
+   - Verifies DEV A's conclusions by re-checking them
+   - Looks for regressions and tests that would pass despite a defect
+   - Verifies every added function/rule has a test that would fail without the covering code
+   - Fixes proven defects in scope: writes the failing test first, then fixes, then re-runs checks
+   - Commits fixes with the governed Git identity
+
+2. **Product review** — using the product through its real entry points (not a synthetic test):
+   - Verifies each acceptance criterion, errors, and regressions on what changed and what depends on it
+   - Fixes proven defects in TDD (failing test first, then fix, then re-run)
+   - Reports a result **per criterion**: `verified`, `fixed`, or `not verified` with the reason
+   - A `not verified` criterion is **never** presented as compliant
+   - A defect DEV B cannot fix is signaled via the existing `work.failed` event
+
+This two-step instruction applies to every project, with or without `Instruction scope:`. DEV A and DEV FIX never receive it. When `Instruction scope:` is declared on the WorkItem, DEV B also receives `resources/roles/qa/AGENTS.md` from the governed base Git (if it exists there); its absence changes nothing — the QA guide complements but does not repeat the native DEV B instruction.
+
+No new execution, phase, or status is introduced. The project's QA commands and the engine's verdict remain unchanged. `docs/MULTI_ROLE_GUIDANCE.md`, this document, and the instruction inventory (`src/orchestrator/instruction_inventory.py`) describe this role.
+
 ## QA Phases
 
 `QAPhase.TEST_AUTHORING`: kept as a contract enum value only — legacy from the removed `GOVERNED_FULL` pipeline's isolated QA Test Authoring step (see `ROADMAP.md`'s dated removal entry). WorkItem Flow's QA call only ever uses `QAPhase.FINAL_VERIFICATION`; no current code path reaches `TEST_AUTHORING`.

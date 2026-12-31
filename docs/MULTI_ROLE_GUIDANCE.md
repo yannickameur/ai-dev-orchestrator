@@ -17,7 +17,7 @@ Source canonique : les fichiers `AGENTS.md` et `resources/roles/*/AGENTS.md` de 
 
 Le moteur supporte le chargement des guides de rôle via un champ optionnel `instruction_scope` sur le WorkItem (valeurs `backend` ou `frontend`). Quand ce champ est déclaré :
 
-- **backend** : charge `AGENTS.md` + `resources/roles/dev/AGENTS.md` (DEV A/DEV FIX) ou `resources/roles/review/AGENTS.md` (DEV B)
+- **backend** : charge `AGENTS.md` + `resources/roles/dev/AGENTS.md` (DEV A/DEV FIX) ou `resources/roles/review/AGENTS.md` et `resources/roles/qa/AGENTS.md` (DEV B, quand il existe à la base gouvernée)
 - **frontend** : ajoute `resources/roles/ux/AGENTS.md` et `resources/roles/ui/AGENTS.md`
 
 Le chargement s'effectue au SHA de base Git gouverné du WorkItem, compose un bloc unique et le transmet via le prompt Ralph existant. Un guide obligatoire manquant ou illisible produit un diagnostic avant le lancement de la phase.
@@ -79,5 +79,5 @@ Limites : seul ce qui est lancé par le lanceur est couvert (pas `python3 script
 
 ## Notes de cohérence
 
-- `resources/roles/qa/AGENTS.md` est conservé comme documentation : la QA ne charge aucun guide au lancement (voir le tableau de chargement) et le verdict reste produit par les commandes. Il ne sera retiré que s'il est démontré inutile.
+- `resources/roles/qa/AGENTS.md` est chargé pour DEV B (relecture) quand `instruction_scope` est déclaré et qu'il existe à la base gouvernée ; la phase QA elle-même ne charge aucun guide au lancement et le verdict reste produit par les commandes. Il ne sera retiré que s'il est démontré inutile.
 - `CLAUDE.md` n'est volontairement pas ajouté. Claude Code lit `CLAUDE.md` de lui-même, tandis que le moteur injecte déjà les guides par le prompt de Ralph pour tous les backends : un second chargement pour le seul backend Claude ferait doublon, voire se contredirait. Il faut d'abord observer le comportement natif de Claude Code face aux instructions injectées.

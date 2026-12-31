@@ -92,3 +92,23 @@ def test_reviewer_checks_and_fixes_test_hygiene_with_protected_test_approval() -
     text = _dev_b()
     assert "Check the tests in the diff against these rules and fix confirmed defects" in text
     assert "Change a protected test only with the required approval" in text
+
+
+def test_dev_b_has_two_steps_code_review_then_product_review() -> None:
+    text = _dev_b()
+    assert "Two steps in the same execution:" in text
+    assert "1. Code review:" in text
+    assert "2. Product review:" in text
+    assert "real entry points" in text
+
+
+def test_dev_b_reports_result_per_criterion() -> None:
+    text = _dev_b()
+    assert "result per criterion" in text
+    assert "verified, fixed, or not verified with the reason" in text
+    assert "An unverified criterion is never presented as compliant" in text
+
+
+def test_dev_b_signals_unfixable_defect_by_failure_event() -> None:
+    text = _dev_b()
+    assert "A defect you cannot fix is signaled by the existing failure event" in text

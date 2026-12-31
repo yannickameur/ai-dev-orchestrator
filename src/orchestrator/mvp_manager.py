@@ -462,9 +462,9 @@ def _build_dev_instructions(
 def _build_dev_b_instructions(
     work_item: WorkItem, *, dev_a_worker_id: str, resume_context: str | None = None,
 ) -> str:
-    """DEV B's corrective review — deliberately NOT read-only: fix evident
-    issues directly rather than only listing suggestions, and commit the
-    fix."""
+    """DEV B's corrective review — two steps in one execution: code review,
+    then product review through the product's real entry points; fix evident
+    issues directly rather than only listing suggestions, and commit the fix."""
     criteria = "\n".join(f"- {c}" for c in work_item.acceptance_criteria) or "- (none specified)"
     resume_block = f"{resume_context}\n\n" if resume_context else ""
     return (
@@ -472,9 +472,16 @@ def _build_dev_b_instructions(
         f"({dev_a_worker_id}) for: {work_item.title}\n\n"
         f"Acceptance criteria:\n{criteria}\n\n"
         f"{resume_block}"
-        "Review the committed diff and relevant code/tests against these criteria. "
+        "Two steps in the same execution:\n"
+        "1. Code review: examine the committed diff and associated code/tests against these criteria. "
         "Check that each added function or rule has a test that would fail without the code it covers. "
-        "Fix real defects directly, test affected behavior and commit corrections. "
+        "Fix real defects directly, test affected behavior and commit corrections.\n"
+        "2. Product review: use the product through its real entry points. "
+        "Verify each acceptance criterion, the errors and the regressions on what changed and what depends on it. "
+        "Fix proven defects in TDD.\n\n"
+        "Your report gives a result per criterion: verified, fixed, or not verified with the reason. "
+        "An unverified criterion is never presented as compliant. "
+        "A defect you cannot fix is signaled by the existing failure event.\n\n"
         "Reuse existing components; KISS/YAGNI, no unrelated refactors. Give a concise verdict.\n\n"
         f"{_TEST_DRIVEN_RULES}\n\n"
         f"{_TEST_HYGIENE_RULES}\n"

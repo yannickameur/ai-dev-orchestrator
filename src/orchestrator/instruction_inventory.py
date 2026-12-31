@@ -423,6 +423,10 @@ def inventory_scoped_guides(
     sources = []
     role = "review" if phase == "dev_b" else "dev"
     paths = ["AGENTS.md", f"resources/roles/{role}/AGENTS.md"]
+    if phase == "dev_b":
+        # DEV B also receives the QA role guide when it exists at the governed base
+        # (WI-QA-01 criterion 4); its absence changes nothing.
+        paths.append("resources/roles/qa/AGENTS.md")
     if work_item.instruction_scope == "frontend":
         paths.extend(("resources/roles/ux/AGENTS.md", "resources/roles/ui/AGENTS.md"))
     
