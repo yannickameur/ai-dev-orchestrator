@@ -487,6 +487,7 @@ class TestWorkItemNominalFlow:
         assert "base guide resources/roles/dev/AGENTS.md" in first
         assert "base guide resources/roles/review/AGENTS.md" in second
         assert qa_path not in first
+        assert (qa_path in second) is qa_at_base
         assert (f"base guide {qa_path}" in second) is qa_at_base
         assert "changed after base" not in second
         for role in extra:
@@ -1676,7 +1677,7 @@ class TestWorkItemDevBQuotaWait:
         qa_run_store = QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW)
         branches: list[str] = []
         engine = WorkItemFlowFakeEngine(dev_actions=[
-            _commit_action("feature.py", "x = 1\n", "DEV A"),
+            _commit_action("resources/roles/qa/AGENTS.md", "replacement guide after base\n", "DEV A"),
             lambda repo: branches.append(_checked_out_branch(repo)),
         ])
         clock_box = {"now": UTC_NOW}
@@ -1718,6 +1719,7 @@ class TestWorkItemDevBQuotaWait:
         assert dev_requests[1].worker.worker_id == "victor"
         resumed = dev_requests[1].instructions
         assert "Recette du produit (DEV B)" in resumed
+        assert "replacement guide after base" not in resumed
         assert resumed.index("Code review:") < resumed.index("Product review:")
         assert git_store.get("wi-1").status is GitWorkItemStatus.MERGED
 
