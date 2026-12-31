@@ -239,7 +239,8 @@ same three parts, in this order:
    before any state change or worker launch, so the operator shortens them.
 2. **Scoped role guides**, only when the WorkItem declares an `instruction_scope`.
 3. **The phase task**: WorkItem title and acceptance criteria, resume context, and
-   the engine's fixed execution, commit and completion rules.
+   the engine's fixed rules for TDD, test isolation and cleanup, execution, commits, and completion.
+   DEV B also checks the tests in the diff and follows the protected-test approval procedure.
 
 Permissions, independent review, SHA-bound QA and Git governance are enforced by the
 engine's code, not by this text.

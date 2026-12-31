@@ -353,6 +353,14 @@ _TEST_DRIVEN_RULES = (
     "configuration are outside this rule: no artificial test for them."
 )
 
+_TEST_HYGIENE_RULES = (
+    "Each test must pass alone, in the suite, and in a different order. "
+    "Set up each test's own state and share no mutable state across tests. "
+    "Register cleanup immediately when opening or starting a resource (database, file, stream, timer or process) "
+    "or changing global state. Ensure cleanup runs even if setup or the test fails. "
+    "Bound every wait and avoid arbitrary sleeps. Reuse the project's test helpers."
+)
+
 _COMPLETION_INSTRUCTIONS = (
     "When your assigned phase is complete, emit:\n"
     f'ralph emit "{SUCCESS_TOPIC}" "done"\n'
@@ -444,6 +452,7 @@ def _build_dev_instructions(
         f"{triage_block}"
         "Satisfy the criteria. Reuse existing components; keep changes within this task.\n\n"
         f"{_TEST_DRIVEN_RULES}\n\n"
+        f"{_TEST_HYGIENE_RULES}\n\n"
         f"{_WORKER_EXECUTION_RULES}\n\n"
         f"{_COMMIT_GOVERNANCE_REMINDER}\n\n"
         f"{_COMPLETION_INSTRUCTIONS}"
@@ -468,6 +477,9 @@ def _build_dev_b_instructions(
         "Fix real defects directly, test affected behavior and commit corrections. "
         "Reuse existing components; KISS/YAGNI, no unrelated refactors. Give a concise verdict.\n\n"
         f"{_TEST_DRIVEN_RULES}\n\n"
+        f"{_TEST_HYGIENE_RULES}\n"
+        "Check the tests in the diff against these rules and fix confirmed defects. "
+        "Change a protected test only with the required approval.\n\n"
         f"{_WORKER_EXECUTION_RULES}\n\n"
         f"{_COMMIT_GOVERNANCE_REMINDER}\n\n"
         f"{_COMPLETION_INSTRUCTIONS}"
