@@ -1547,7 +1547,10 @@ class RalphExecutionEngine:
         if self._tmp_base is None:
             return await self._execute(request, None)
         try:
-            tmp = ExecutionTmp(self._tmp_base)
+            tmp = ExecutionTmp(
+                self._tmp_base,
+                context=f"{request.task_id}, {request.worker.display_name}, execution {request.execution_id}",
+            )
         except OSError as exc:
             raise RalphLaunchError(f"could not create a private TMPDIR under {self._tmp_base}: {exc}") from exc
         notes: tuple[str, ...] = ()
@@ -1636,7 +1639,7 @@ class RalphExecutionEngine:
                         # unless an output observer is explicitly set.
                         env = _worker_git_identity_env(request.worker)
                         if tmp is not None:
-                            env["TMPDIR"] = str(tmp.path)
+                            env.update(tmp.env())
                         timed = {"observation": request.observation} if request.observation is not None else {}
                         if bridge is not None:
                             env["PATH"] = bridge.path_value()

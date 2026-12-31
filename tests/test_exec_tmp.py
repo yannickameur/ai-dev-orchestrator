@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import subprocess
@@ -254,3 +255,86 @@ def test_worker_execution_gets_a_private_tmpdir_and_leaves_no_process(tmp_path):
     assert not _alive(int(pid))
     [note] = result.cleanup_notes
     assert note.startswith(f"terminated 1 process(es) left in the session: {pid} ")
+
+
+#: Writes the report Ubuntu's Python crash hook writes for a failing script.
+_REPORT = """ProblemType: Crash
+ExecutablePath: /var/tmp/check.py
+ProcEnviron:
+ PATH=(custom, user)
+Traceback:
+ Traceback (most recent call last):
+   File "/var/tmp/check.py", line 39, in <module>
+     assert 'resume' in tile, tile
+            ^^^^^^^^^^^^^^^^
+ AssertionError: Word Search
+ second line of the message
+UserGroups: users
+"""
+_CRASH = (
+    "import os\n"
+    "reports = os.environ['APPORT_REPORT_DIR']\n"
+    "os.makedirs(reports, exist_ok=True)\n"
+    f"open(os.path.join(reports, '_var_tmp_check.py.1000.crash'), 'w').write({_REPORT!r})\n"
+)
+
+
+def test_script_crash_in_a_qa_command_is_logged_with_who_when_and_why(tmp_path, caplog, monkeypatch):
+    monkeypatch.setenv("APPORT_REPORT_DIR", str(tmp_path / "system"))
+    store = ValidationStore(tmp_path / "validation.sqlite3")
+    store.set_project_commands("p", [_command(sys.executable, "-c", _CRASH)])
+    runner = QualityGateRunner(store, tmp_base=tmp_path / "base")
+
+    with caplog.at_level(logging.WARNING):
+        gate = asyncio.run(runner.run_gate(
+            project_id="p", cwd=tmp_path, work_item_id="WI-1", validation_run_id="run-1",
+        ))
+
+    [result] = gate.results
+    assert result.status is ValidationStatus.PASSED
+    assert "[engine] script crashed at " in result.stderr
+    [message] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert message.startswith("WI-1, QA t, run run-1: script crashed at 20")
+    assert message.endswith(": /var/tmp/check.py line 39: AssertionError: Word Search")
+    assert not (tmp_path / "system").exists()
+    assert list((tmp_path / "base").iterdir()) == []
+
+
+def test_script_crash_in_a_worker_execution_names_the_work_item_and_the_worker(tmp_path, caplog):
+    fake = tmp_path / "fake-ralph"
+    fake.write_text(f"#!{sys.executable}\n" + _CRASH)
+    fake.chmod(0o755)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    engine = RalphExecutionEngine(
+        ExecutionStore(tmp_path / "executions.sqlite3"), ralph_binary=str(fake), tmp_base=tmp_path / "base",
+    )
+    worker = Worker.with_single_profile(
+        worker_id="victor", display_name="Victor", provider="anthropic", backend="claude_code",
+        model="m", capabilities=frozenset({"developer"}),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(engine.execute(ExecutionRequest(
+            execution_id="exec-1", task_id="WI-1", worker=worker, role="developer", workspace=workspace,
+            instructions="Do the thing.", initial_event_topic="work.start",
+            success_topics=frozenset({"work.completed"}), failure_topics=frozenset({"work.failed"}),
+            timeout_seconds=60, model="m",
+        )))
+
+    [note] = result.cleanup_notes
+    assert note.endswith(": /var/tmp/check.py line 39: AssertionError: Word Search")
+    assert f"WI-1, Victor, execution exec-1: {note}" in [r.getMessage() for r in caplog.records]
+
+
+def test_crash_report_without_a_traceback_is_still_reported(tmp_path):
+    tmp = ExecutionTmp(tmp_path / "base")
+    reports = Path(tmp.env()["APPORT_REPORT_DIR"])
+    reports.mkdir()
+    (reports / "_usr_bin_tool.1000.crash").write_bytes(b"\xff\x00")
+
+    [note] = tmp.close()
+
+    assert note.startswith("script crashed at ")
+    assert note.endswith(": _usr_bin_tool.1000.crash")
+    assert not tmp.path.exists()

@@ -716,7 +716,8 @@ async def _default_subprocess_runner(
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     session = None
     if tmp is not None:
-        env["TMPDIR"], session = str(tmp.path), tmp.session
+        env.update(tmp.env())
+        session = tmp.session
     try:
         return await run_in_new_process_group(argv, cwd, timeout, env=env, session=session)
     except asyncio.TimeoutError as exc:
@@ -922,7 +923,7 @@ class QualityGateRunner:
         for command in commands:
             started_at = self._clock()
             try:
-                result = await self._run_one(run_id, command, cwd)
+                result = await self._run_one(run_id, command, cwd, work_item_id=work_item_id)
             except asyncio.CancelledError as exc:
                 self._store.record_result(
                     run_id, project_id, self.interrupted_result(run_id, command, exc, started_at=started_at),
@@ -985,12 +986,15 @@ class QualityGateRunner:
         )
 
     async def _run_one(
-        self, validation_run_id: str, command: ValidationCommand, cwd: Path
+        self, validation_run_id: str, command: ValidationCommand, cwd: Path, *, work_item_id: str | None = None,
     ) -> ValidationResult:
         if self._tmp_base is None:
             return await self._launch(validation_run_id, command, cwd, self._run_subprocess)
         try:
-            tmp = ExecutionTmp(self._tmp_base)
+            who = f"{work_item_id}, " if work_item_id else ""
+            tmp = ExecutionTmp(
+                self._tmp_base, context=f"{who}QA {command.validation_id}, run {validation_run_id}",
+            )
         except OSError as exc:
             now = self._clock()
             return ValidationResult(

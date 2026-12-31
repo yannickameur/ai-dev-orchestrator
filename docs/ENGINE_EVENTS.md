@@ -18,7 +18,7 @@ Optional fields are `execution_id`, `phase`, `status`, `worker_id`,
 | `execution.deadline_extended` | `extensions`, `max_extensions`, `added_seconds`, `elapsed_seconds`, `ceiling_seconds` | New progress earned one more slice of time. |
 | `execution.deadline_reached` | `reason` (`no_new_progress`, `max_extensions`), `extensions`, `max_extensions`, `elapsed_seconds`, `ceiling_seconds` | A budget that allowed extensions stops the execution. |
 | `provider.quota_refused` | `provider`, `code`, `resets_at` (ISO or `null`) | The backend refused the execution on quota; the provider is excluded. |
-| `execution.cleanup` | `notes` (list of strings) | Ending the execution needed cleanup: leftover processes terminated, or its private `TMPDIR` kept. Never a verdict. |
+| `execution.cleanup` | `notes` (list of strings) | Ending the execution needed cleanup: leftover processes terminated, or its private `TMPDIR` kept, or a script crashed (script, time, reason). Never a verdict. |
 
 `execution.inactivity` is followed by the phase's `*.interrupted` event.
 The run's `FailureDiagnostic.interruption_reason` is `"inactivity"` or

@@ -357,6 +357,12 @@ purges, ages out or pattern-deletes anything, and symlinks are not followed.
 A cleanup problem is logged, appended to the command's stderr or emitted as
 `execution.cleanup`; it never changes a verdict.
 
+A Python script that fails under Ubuntu's crash hook (Apport) does not raise a
+desktop alert: `APPORT_REPORT_DIR` points into the private directory, and each
+report becomes one warning through the same channels, for example
+`WI-1, Victor, execution 2fa6…: script crashed at 2026-12-31T11:45:34+01:00: /var/tmp/check.py line 39: AssertionError: …`.
+A crash of a compiled program is still handled by the system.
+
 Limits: a process that moved to another session (`setsid`) is neither seen nor
 terminated, and a tool that ignores `TMPDIR` writes where it likes. Unix socket
 paths are limited to about 107 bytes: set a short `execution.tmp_dir` if a tool
