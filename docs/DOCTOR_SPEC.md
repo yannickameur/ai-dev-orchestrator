@@ -65,7 +65,7 @@ Acceptance criteria:
 - Moteur : suite complète offline Python 3.14 sur le code exact du candidat.
 - AIDO Code : suite complète offline Python 3.14 et tests CLI simulant le moteur ; publication moteur préalable à toute dépendance frontend.
 - Aucun auto-fix, changement de modèle, d'ordre des workers, de quotas, de permissions, de branche ou de statut de WorkItem. Pas de benchmark, de daemon, de monitoring continu ni de nouvelle infrastructure de skills.
-- Ne pas faire dépendre M6 de `phase-metrics` : le diagnostic de santé n'est pas une analyse de performance. Conserver les milieux `phase-metrics` existants en DRAFT.
+- Ne pas faire dépendre M6 de `phase-metrics` : le diagnostic de santé n'est pas une analyse de performance. Conserver les milestones `phase-metrics` existants en DRAFT.
 
 ## Activation
 
