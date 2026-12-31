@@ -102,6 +102,7 @@ from orchestrator.updates import (
     ChangeEvidence, FrontendInfo, Subject, UpdateItem, UpdateReport, UpdateStatus,
 )
 from orchestrator.updates import check_updates as _check_updates
+from orchestrator.worker_health import WorkerHealth, WorkerPauseState
 from orchestrator.worker_registry import UnknownWorkerError, WorkerRegistry, WorkerRegistryError
 
 DEFAULT_MAX_CYCLES = 50
@@ -201,8 +202,17 @@ class ReleaseSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class WorkerSnapshot:
-    """One configured worker's static identity. Never a provider probe;
-    see ``ProviderSnapshot``/``probe_workers()`` for that."""
+    """One configured worker's static identity plus its current pause state.
+
+    Never a provider probe; see ``ProviderSnapshot``/``probe_workers()`` for
+    real availability. Pause fields come from the shared worker-health state
+    and are read-only: querying them never creates or writes a file.
+
+    ``cause`` is the last counted failure cause (``technical_error`` /
+    ``inactivity``) behind the pause; ``pause_until`` is ``None`` both when
+    there is no pause and when the worker is out of service with no end date
+    (distinguished by ``out_of_service``).
+    """
 
     worker_id: str
     display_name: str
@@ -213,6 +223,11 @@ class WorkerSnapshot:
     priority: int
     default_profile_id: str | None
     model: str | None
+    paused: bool = False
+    tier: int = 0
+    cause: str | None = None
+    pause_until: str | None = None
+    out_of_service: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,6 +352,9 @@ class ProjectStatusSnapshot:
     project_name: str | None
     mvp: MVPStatusSnapshot | None
     work_items: tuple[WorkItemSnapshot, ...] = ()
+    #: Each configured worker's pause state (cause, tier, end or no end),
+    #: read-only and computed without creating or writing any file.
+    workers: tuple[WorkerSnapshot, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,6 +439,7 @@ class OrchestratorEngine:
     def __init__(
         self, config: ProjectConfig, *,
         worker_registry: WorkerRegistry | None = None,
+        worker_health: WorkerHealth | None = None,
         provider_adapters: dict[str, Any] | None = None,
         subprocess_runner: object | None = None,
     ) -> None:
@@ -434,6 +453,11 @@ class OrchestratorEngine:
         # `_load_worker_registry()`), for a `ProjectConfig` that still
         # carries a `workers:` section.
         self._worker_registry = worker_registry
+        # Optional, caller-owned worker-health seam. ``workers()``/``status()``
+        # query pause state through it when given; otherwise they read the
+        # shared default database read-only and never create it. ``reactivate_worker()``
+        # writes through it when given, otherwise through a default-path instance.
+        self._worker_health = worker_health
         # Test-only seams, the same shape/purpose as
         # ``ProjectRuntime.open()``'s own ``provider_adapters``/
         # ``subprocess_runner``: production callers never set these. A
@@ -446,6 +470,7 @@ class OrchestratorEngine:
     def open(
         cls, config_path: str, *,
         worker_registry: WorkerRegistry | None = None,
+        worker_health: WorkerHealth | None = None,
         provider_adapters: dict[str, Any] | None = None,
         subprocess_runner: object | None = None,
     ) -> "OrchestratorEngine":
@@ -460,13 +485,19 @@ class OrchestratorEngine:
         instead of a legacy ``workers.registry`` path read from
         ``aido.yaml`` — the modern engine boundary never requires
         ``config_path`` to reference one at all (see ``ProjectConfig``'s
-        own module docstring)."""
+        own module docstring).
+
+        ``worker_health``, when given, is used for every worker-pause
+        call (``.workers()``, ``.status()``, ``.reactivate_worker()``)
+        instead of the shared default database; read calls never create a
+        file and write nothing. `None` falls back to the read-only default
+        database at ``WorkerHealth``'s default path."""
         try:
             config = ProjectConfig.load(config_path)
         except (ProjectConfigError, WorkerRegistryError) as exc:
             raise EngineConfigError(str(exc)) from exc
         return cls(
-            config, worker_registry=worker_registry,
+            config, worker_registry=worker_registry, worker_health=worker_health,
             provider_adapters=provider_adapters, subprocess_runner=subprocess_runner,
         )
 
@@ -504,25 +535,49 @@ class OrchestratorEngine:
             release_command_count=len(cfg.release_commands),
         )
 
+    def _pause_state(self, worker_id: str) -> WorkerPauseState:
+        """Read-only pause state of one configured worker (no side effects).
+
+        Uses the injected worker-health seam when one is provided, otherwise
+        the shared default database read-only: never creates or writes a
+        file, and an absent database simply means "not paused".
+        """
+        if self._worker_health is not None:
+            return self._worker_health.pause_state(worker_id)
+        return WorkerHealth.pause_state_for(worker_id)
+
+    def _worker_snapshots(self, registry: WorkerRegistry) -> tuple[WorkerSnapshot, ...]:
+        """Every configured worker with its current pause state, read-only."""
+        snapshots = []
+        for w in registry.all_workers():
+            pause = self._pause_state(w.worker_id)
+            snapshots.append(
+                WorkerSnapshot(
+                    worker_id=w.worker_id,
+                    display_name=w.display_name,
+                    enabled=w.enabled,
+                    provider=w.provider,
+                    backend=w.backend,
+                    capabilities=tuple(sorted(w.capabilities)),
+                    priority=w.priority,
+                    default_profile_id=w.default_profile_id,
+                    model=w.profile().model,
+                    paused=pause.paused,
+                    tier=pause.tier,
+                    cause=pause.failed_work_items[-1][1] if pause.failed_work_items else None,
+                    pause_until=pause.pause_until.isoformat() if pause.pause_until is not None else None,
+                    out_of_service=pause.out_of_service,
+                )
+            )
+        return tuple(snapshots)
+
     def workers(self) -> tuple[WorkerSnapshot, ...]:
         """Static worker inspection: every configured worker (enabled or
-        not), no provider probe. See ``probe_workers()`` for real
-        availability."""
+        not), each with its current pause state (cause, tier, end or no
+        end). No provider probe; see ``probe_workers()`` for real
+        availability. Reading never creates or writes a file."""
         registry = self._load_worker_registry()
-        return tuple(
-            WorkerSnapshot(
-                worker_id=w.worker_id,
-                display_name=w.display_name,
-                enabled=w.enabled,
-                provider=w.provider,
-                backend=w.backend,
-                capabilities=tuple(sorted(w.capabilities)),
-                priority=w.priority,
-                default_profile_id=w.default_profile_id,
-                model=w.profile().model,
-            )
-            for w in registry.all_workers()
-        )
+        return self._worker_snapshots(registry)
 
     def probe_workers(self) -> tuple[ProviderSnapshot, ...]:
         """Explicit, real provider probe for every provider an *enabled*
@@ -695,10 +750,12 @@ class OrchestratorEngine:
             self._work_item_snapshot(reader, wi, registry)
             for wi in sorted(reader.project_store.list_work_items(cfg.mvp.id), key=lambda w: w.work_item_id)
         )
+        workers = self._worker_snapshots(registry) if registry is not None else ()
         return ProjectStatusSnapshot(
             initialized=True, project_id=project.project_id, project_name=project.name,
             mvp=MVPStatusSnapshot(mvp_id=mvp.mvp_id, status=mvp.status.value),
             work_items=work_items,
+            workers=workers,
         )
 
     def _work_item_snapshot(
@@ -1255,6 +1312,30 @@ class OrchestratorEngine:
             return WorkItemSnapshot(work_item_id=wi.work_item_id, status=wi.status.value, blocked_reason=wi.blocked_reason)
         finally:
             runtime.close()
+
+    def reactivate_worker(self, worker_id: str, *, reason: str) -> WorkerPauseState:
+        """Put a paused worker back in service (operator action).
+
+        ``reason`` is mandatory and is logged without its text. Refuses
+        clearly: an unknown worker (not in the configured registry) or a
+        worker that is not currently paused. Writes through the injected
+        worker-health seam, or the shared default database otherwise.
+        Returns the worker's post-reactivation pause state (tier zero, not
+        paused, no end date)."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise EngineError("reactivating a worker requires a non-empty reason")
+        registry = self._load_worker_registry()
+        if worker_id not in {w.worker_id for w in registry.all_workers()}:
+            raise EngineError(f"unknown worker: {worker_id!r}")
+        health = self._worker_health if self._worker_health is not None else WorkerHealth()
+        try:
+            if not health.pause_state(worker_id).paused:
+                raise EngineError(f"worker {worker_id!r} is not paused: nothing to reactivate")
+            health.reactivate(worker_id, reason)
+        finally:
+            if self._worker_health is None:
+                health.close()
+        return health.pause_state(worker_id)
 
     def _drive(
         self, runtime: ProjectRuntime, *, max_cycles: int,

@@ -53,8 +53,21 @@ from orchestrator.providers.contracts import ProviderAvailability, ProviderState
 from orchestrator.validation import ValidationCommand, ValidationKind
 from orchestrator.worker_registry import WorkerRegistry
 from orchestrator.worker_selector import Worker
+from orchestrator.worker_health import WorkerHealth
+from orchestrator.stop_cause import StopCause
 
 UTC_T0 = datetime(2026, 9, 19, 10, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+
+
+class _FixedClock:
+    """Clock fixed at a chosen instant (advanced manually by the test)."""
+
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
 
 
 class _FakeAdapter(ProviderAdapter):
@@ -361,6 +374,161 @@ class TestWorkers:
         config_path = _write_config(tmp_path)
         engine = OrchestratorEngine.open(str(config_path), provider_adapters={"anthropic": _NeverCalledAdapter()})
         engine.workers()  # would raise via _NeverCalledAdapter.probe if ever called
+
+
+class TestWorkerPauseExposure:
+    """workers()/status() expose each worker's pause (cause, tier, end or no
+    end) read-only, without creating or writing the health database file."""
+
+    def _engine(self, tmp_path: Path, *, worker_health: WorkerHealth | None = None) -> OrchestratorEngine:
+        config_path = _write_config(tmp_path, include_workers_section=False)
+        return OrchestratorEngine.open(
+            str(config_path),
+            worker_registry=_worker_registry("alice", "bob"),
+            worker_health=worker_health,
+            provider_adapters={"anthropic": _NeverCalledAdapter()},
+        )
+
+    def _pause_alice(self, health: WorkerHealth, clock: _FixedClock) -> None:
+        clock.now = NOW
+        for item in ("wi-alpha", "wi-beta", "wi-gamma"):
+            health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+
+    def test_workers_exposes_pause_cause_tier_and_end(self, tmp_path: Path) -> None:
+        clock = _FixedClock(NOW)
+        health = WorkerHealth(tmp_path / "worker_health.sqlite", clock=clock)
+        engine = self._engine(tmp_path, worker_health=health)
+        self._pause_alice(health, clock)
+
+        workers = {w.worker_id: w for w in engine.workers()}
+        alice = workers["alice"]
+        assert alice.paused is True
+        assert alice.tier == 1
+        assert alice.cause == "technical_error"
+        assert alice.pause_until == (NOW + timedelta(hours=1)).isoformat()
+        assert alice.out_of_service is False
+        bob = workers["bob"]
+        assert bob.paused is False
+        assert bob.tier == 0
+        assert bob.cause is None
+        assert bob.pause_until is None
+        assert bob.out_of_service is False
+
+    def test_workers_read_never_creates_health_db(self, tmp_path: Path, monkeypatch) -> None:
+        # No health seam injected: read-only default-path query, nothing exists yet.
+        monkeypatch.setattr(
+            "orchestrator.worker_health._default_db_path", lambda: tmp_path / "missing.sqlite",
+        )
+        engine = self._engine(tmp_path, worker_health=None)
+        missing = tmp_path / "missing.sqlite"
+        assert not missing.exists()
+        engine.workers()
+        assert not missing.exists()
+
+    def test_status_exposes_worker_pause(self, tmp_path: Path) -> None:
+        clock = _FixedClock(NOW)
+        health = WorkerHealth(tmp_path / "worker_health.sqlite", clock=clock)
+        registry = _worker_registry("alice", "bob")
+        engine = self._engine(tmp_path, worker_health=health)
+        from orchestrator.project_runtime import ProjectRuntime
+
+        config = ProjectConfig.load(tmp_path / "aido.yaml")
+        with ProjectRuntime.open(
+            config, clock=lambda: UTC_T0, worker_registry=registry,
+            provider_adapters={"anthropic": _FakeAdapter()},
+        ) as rt:
+            rt.bootstrap()
+        self._pause_alice(health, clock)
+
+        snapshot = engine.status()
+        workers = {w.worker_id: w for w in snapshot.workers}
+        assert workers["alice"].paused is True
+        assert workers["alice"].tier == 1
+        assert workers["alice"].cause == "technical_error"
+        assert workers["alice"].pause_until == (NOW + timedelta(hours=1)).isoformat()
+        assert workers["bob"].paused is False
+
+    def test_out_of_service_worker_shows_no_end_date(self, tmp_path: Path) -> None:
+        clock = _FixedClock(NOW)
+        health = WorkerHealth(tmp_path / "worker_health.sqlite", clock=clock)
+        engine = self._engine(tmp_path, worker_health=health)
+        health.record_failure("alice", "wi-alpha", StopCause.TECHNICAL_ERROR)
+        health.record_failure("alice", "wi-beta", StopCause.TECHNICAL_ERROR)
+        health.record_failure("alice", "wi-gamma", StopCause.TECHNICAL_ERROR)
+        clock.now = NOW + timedelta(hours=1, seconds=1)
+        health.record_failure("alice", "wi-delta", StopCause.TECHNICAL_ERROR)  # tier 2
+        clock.now = NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1)
+        health.record_failure("alice", "wi-epsilon", StopCause.TECHNICAL_ERROR)  # tier 3
+        clock.now = (
+            NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1) + timedelta(days=7, seconds=1)
+        )
+        health.record_failure("alice", "wi-zeta", StopCause.TECHNICAL_ERROR)  # tier 4
+
+        workers = {w.worker_id: w for w in engine.workers()}
+        alice = workers["alice"]
+        assert alice.paused is True
+        assert alice.tier == 4
+        assert alice.out_of_service is True
+        assert alice.pause_until is None  # no end date
+        assert alice.cause == "technical_error"
+
+
+class TestReactivateWorker:
+    """reactivate_worker() puts a paused worker back in service with a
+    mandatory reason and refuses unknown / not-paused workers clearly."""
+
+    def _engine_with_paused_alice(self, tmp_path: Path) -> tuple[OrchestratorEngine, WorkerHealth]:
+        clock = _FixedClock(NOW)
+        health = WorkerHealth(tmp_path / "worker_health.sqlite", clock=clock)
+        engine = self._make_engine(tmp_path, health)
+        self._pause_alice(health, clock)
+        assert health.pause_state("alice").paused is True
+        return engine, health
+
+    def _make_engine(self, tmp_path: Path, health: WorkerHealth) -> OrchestratorEngine:
+        config_path = _write_config(tmp_path, include_workers_section=False)
+        return OrchestratorEngine.open(
+            str(config_path),
+            worker_registry=_worker_registry("alice", "bob"),
+            worker_health=health,
+            provider_adapters={"anthropic": _NeverCalledAdapter()},
+        )
+
+    def _pause_alice(self, health: WorkerHealth, clock: _FixedClock) -> None:
+        clock.now = NOW
+        for item in ("wi-alpha", "wi-beta", "wi-gamma"):
+            health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+
+    def test_reactivate_returns_not_paused_tier_zero(self, tmp_path: Path) -> None:
+        engine, health = self._engine_with_paused_alice(tmp_path)
+        state = engine.reactivate_worker("alice", reason="clé API renouvelée, worker de nouveau fiable")
+        assert state.tier == 0
+        assert state.paused is False
+        assert state.pause_until is None
+        assert state.out_of_service is False
+        assert state.failed_work_items == ()
+        alice = next(w for w in engine.workers() if w.worker_id == "alice")
+        assert alice.paused is False
+        assert alice.tier == 0
+        assert alice.cause is None
+
+    def test_reactivate_requires_non_empty_reason(self, tmp_path: Path) -> None:
+        engine, _ = self._engine_with_paused_alice(tmp_path)
+        for bad in ("", "   ", None):  # type: ignore[list-item]
+            with pytest.raises(EngineError, match="non-empty reason"):
+                engine.reactivate_worker("alice", reason=bad)  # type: ignore[arg-type]
+
+    def test_reactivate_refuses_unknown_worker(self, tmp_path: Path) -> None:
+        engine, _ = self._engine_with_paused_alice(tmp_path)
+        with pytest.raises(EngineError, match="unknown worker"):
+            engine.reactivate_worker("nobody", reason="opérateur")
+
+    def test_reactivate_refuses_not_paused_worker(self, tmp_path: Path) -> None:
+        clock = _FixedClock(NOW)
+        health = WorkerHealth(tmp_path / "worker_health.sqlite", clock=clock)
+        engine = self._make_engine(tmp_path, health)
+        with pytest.raises(EngineError, match="is not paused"):
+            engine.reactivate_worker("bob", reason="opérateur")
 
 
 class TestStatus:

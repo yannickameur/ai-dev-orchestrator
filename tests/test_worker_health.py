@@ -431,6 +431,90 @@ def test_internal_write_error_leaves_saved_state_intact(tmp_path, caplog, outcom
 
 
 # -----------------------------------------------------------------------
+# read-only snapshot (pause_state_for): never creates or writes a file
+# ----------------------------------------------------------------------
+
+
+def test_pause_state_for_missing_database_creates_nothing(tmp_path) -> None:
+    """An absent database means "not paused" and must not be created by a read."""
+    missing = tmp_path / "worker_health.sqlite"
+    assert not missing.exists()
+    state = WorkerHealth.pause_state_for("alice", db_path=missing)
+    assert state.tier == 0
+    assert state.paused is False
+    assert state.out_of_service is False
+    assert state.pause_until is None
+    assert state.failed_work_items == ()
+    assert not missing.exists()
+
+
+def test_pause_state_for_reads_without_writing(tmp_path) -> None:
+    """A read-only snapshot reflects a real pause and leaves the file untouched."""
+    db = tmp_path / "worker_health.sqlite"
+    assert not db.exists()
+    state = WorkerHealth.pause_state_for("alice", db_path=db)
+    assert state.paused is False
+    assert not db.exists()
+
+    health = WorkerHealth(db, clock=_AdvanceableClock(NOW))
+    try:
+        for item in (W1, W2, W3):
+            health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+    finally:
+        health.close()
+    assert db.exists()
+    before = db.read_bytes()
+
+    read_clock = _AdvanceableClock(NOW)
+    state = WorkerHealth.pause_state_for("alice", db_path=db, clock=read_clock)
+    assert state.tier == 1
+    assert state.paused is True
+    assert state.out_of_service is False
+    assert state.pause_until == NOW + timedelta(hours=1)
+    assert state.failed_work_items == (
+        (W1, "technical_error"), (W2, "technical_error"), (W3, "technical_error"),
+    )
+    assert db.read_bytes() == before  # the read wrote nothing
+
+
+def test_pause_state_for_out_of_service_has_no_end_date(tmp_path) -> None:
+    db = tmp_path / "worker_health.sqlite"
+    clock = _AdvanceableClock(NOW)
+    health = WorkerHealth(db, clock=clock)
+    try:
+        health.record_failure("alice", W1, StopCause.TECHNICAL_ERROR)
+        health.record_failure("alice", W2, StopCause.TECHNICAL_ERROR)
+        health.record_failure("alice", W3, StopCause.TECHNICAL_ERROR)
+        clock.now = NOW + timedelta(hours=1, seconds=1)
+        health.record_failure("alice", W4, StopCause.TECHNICAL_ERROR)  # tier 2
+        clock.now = NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1)
+        health.record_failure("alice", W5, StopCause.TECHNICAL_ERROR)  # tier 3
+        clock.now = (
+            NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1) + timedelta(days=7, seconds=1)
+        )
+        health.record_failure("alice", W6, StopCause.TECHNICAL_ERROR)  # tier 4
+    finally:
+        health.close()
+
+    state = WorkerHealth.pause_state_for("alice", db_path=db)
+    assert state.tier == 4
+    assert state.paused is True
+    assert state.out_of_service is True
+    assert state.pause_until is None  # no end date
+
+
+def test_pause_state_for_corrupt_database_is_not_paused(tmp_path, caplog) -> None:
+    db = tmp_path / "worker_health.sqlite"
+    db.write_bytes(b"not a sqlite database")
+    with caplog.at_level(logging.WARNING):
+        state = WorkerHealth.pause_state_for("alice", db_path=db)
+    assert state.tier == 0
+    assert state.paused is False
+    assert state.out_of_service is False
+    assert "unreadable" in caplog.text
+
+
+# -----------------------------------------------------------------------
 # unreadable state
 # -----------------------------------------------------------------------
 

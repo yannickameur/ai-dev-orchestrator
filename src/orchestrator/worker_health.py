@@ -293,12 +293,15 @@ class WorkerHealth:
         return state
 
     @staticmethod
-    def _decode_row(row: sqlite3.Row) -> _WorkerHealthState:
+    def _decode_values(worker_id: str, tier: object, until: object, items: object) -> _WorkerHealthState:
+        """Decode one stored row's values into mutable state, validating strictly.
+
+        A corrupt row (bad tier, unaware/missing deadline, malformed failure
+        history) disables pauses for the whole registry.
+        """
         try:
-            tier = row["tier"]
             if not isinstance(tier, int) or not 0 <= tier <= _OUT_OF_SERVICE_TIER:
                 raise ValueError("invalid pause tier")
-            until = row["pause_until"]
             pause_until = datetime.fromisoformat(until) if until is not None else None
             if tier in _PAUSE_DURATION:
                 if pause_until is None or pause_until.tzinfo is None:
@@ -306,18 +309,79 @@ class WorkerHealth:
             elif pause_until is not None:
                 raise ValueError("unexpected pause deadline")
 
-            items = json.loads(row["failed_work_items"])
-            if not isinstance(items, list) or (tier > 0 and not items):
+            parsed_items = json.loads(items) if items is not None else []
+            if not isinstance(parsed_items, list) or (tier > 0 and not parsed_items):
                 raise ValueError("invalid failure history")
             failures = []
-            for item in items:
+            for item in parsed_items:
                 if not isinstance(item, list) or len(item) != 2 or item[1] not in COUNTING_CAUSES:
                     raise ValueError("invalid WorkItem failure")
                 _require_non_empty_str(item[0], field_name="work_item_id")
                 failures.append((item[0], item[1]))
-            return _WorkerHealthState(row["worker_id"], tier, pause_until, failures)
+            return _WorkerHealthState(worker_id, tier, pause_until, failures)
         except (ValueError, TypeError, RecursionError):
             raise sqlite3.DatabaseError("invalid worker health row") from None
+
+    @staticmethod
+    def _decode_row(row: sqlite3.Row) -> _WorkerHealthState:
+        return WorkerHealth._decode_values(
+            row["worker_id"], row["tier"], row["pause_until"], row["failed_work_items"],
+        )
+
+    # ------------------------------------------------------------------
+    # read-only queries (never create or write the database file)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _open_read_only(cls, db_path: str | Path, clock: Clock | None = None) -> "WorkerHealth":
+        """Open an existing worker-health database read-only.
+
+        Never creates files and never writes: the connection is read-only
+        and no schema statement is ever executed. Intended for read-only
+        snapshot callers (``OrchestratorEngine.workers()/status()``).
+        """
+        path = Path(db_path)
+        health = cls.__new__(cls)
+        health._clock = clock or (lambda: datetime.now(timezone.utc))
+        health._db_path = path
+        health._conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        health._conn.row_factory = sqlite3.Row
+        return health
+
+    @classmethod
+    def pause_state_for(
+        cls,
+        worker_id: str,
+        *,
+        db_path: str | Path | None = None,
+        clock: Clock | None = None,
+    ) -> WorkerPauseState:
+        """Read-only pause state for ``worker_id`` (no side effects).
+
+        Never creates the database file and never writes to it: when no
+        database exists yet, the worker is simply reported as not paused.
+        A corrupt or unreadable database yields "not paused" (no worker is
+        ever paused by an unreadable state), matching :meth:`pause_state`.
+        """
+        _require_non_empty_str(worker_id, field_name="worker_id")
+        path = Path(db_path) if db_path is not None else _default_db_path()
+        if not path.is_file():
+            return WorkerPauseState(
+                worker_id=worker_id, tier=0, paused=False, pause_until=None,
+                out_of_service=False, failed_work_items=(),
+            )
+        try:
+            health = cls._open_read_only(path, clock=clock)
+        except (OSError, sqlite3.Error):
+            logger.warning("worker health state is unreadable: no worker will be paused")
+            return WorkerPauseState(
+                worker_id=worker_id, tier=0, paused=False, pause_until=None,
+                out_of_service=False, failed_work_items=(),
+            )
+        try:
+            return health.pause_state(worker_id)
+        finally:
+            health.close()
 
     def _save(self, state: _WorkerHealthState) -> None:
         assert self._conn is not None
