@@ -148,6 +148,28 @@ class CodexAdapter(ProviderAdapter):
         observed_at = self._clock()
         return parse_rate_limits_result(result, observed_at=observed_at)
 
+    async def ping(self, model: str) -> bool:
+        """Does ``model`` answer right now? Read-only ``model/list`` round trip.
+
+        Positive iff the requested model appears in ``result.data[*].model``.
+        Any error, unreadable response, or timeout yields a negative ping
+        without raising; the spawned app-server is always terminated by the
+        transport's ``finally``. The exchange reuses the existing transport
+        machinery and is not a second, duplicated app-server protocol.
+        """
+        try:
+            result = await self._transport(
+                codex_binary=self._codex_binary,
+                client_name=self._client_name,
+                client_version=self._client_version,
+                timeout_seconds=self._timeout_seconds,
+                method="model/list",
+                params=None,
+            )
+        except Exception:
+            return False
+        return model in _models_from_model_list(result)
+
 
 def parse_rate_limits_result(result: dict, *, observed_at: datetime) -> ProviderState:
     """Normalize a raw ``account/rateLimits/read`` result into a ProviderState.
@@ -272,11 +294,37 @@ def _reset_credit_status(value: object) -> ResetCreditStatus:
     return ResetCreditStatus.UNKNOWN
 
 
+def _models_from_model_list(result: dict) -> frozenset[str]:
+    """Extract the set of model names from a ``model/list`` result.
+
+    Pure function, no subprocess involved. Collects ``result.data[*].model``
+    entries that are non-empty strings; anything else is ignored. Missing or
+    non-list ``data`` yields an empty set, so a caller can always compare
+    membership without guessing about the response shape.
+    """
+    data = result.get("data")
+    if not isinstance(data, list):
+        return frozenset()
+    models = set()
+    for entry in data:
+        if isinstance(entry, dict):
+            model = entry.get("model")
+            if isinstance(model, str) and model.strip():
+                models.add(model)
+    return frozenset(models)
+
+
 # --- Subprocess / JSON-RPC transport -----------------------------------
 
 
 async def _default_transport(
-    *, codex_binary: str, client_name: str, client_version: str, timeout_seconds: float
+    *,
+    codex_binary: str,
+    client_name: str,
+    client_version: str,
+    timeout_seconds: float,
+    method: str = "account/rateLimits/read",
+    params: dict | None = None,
 ) -> dict:
     process = await asyncio.create_subprocess_exec(
         codex_binary,
@@ -288,8 +336,12 @@ async def _default_transport(
     try:
         return await _run_with_timeout(
             process,
-            _run_rate_limits_exchange(
-                process, client_name=client_name, client_version=client_version
+            _run_app_server_exchange(
+                process,
+                method=method,
+                params=params,
+                client_name=client_name,
+                client_version=client_version,
             ),
             timeout_seconds,
         )
@@ -308,7 +360,14 @@ async def _run_with_timeout(process: Any, coro: Awaitable[dict], timeout_seconds
         )
 
 
-async def _run_rate_limits_exchange(process: Any, *, client_name: str, client_version: str) -> dict:
+async def _run_app_server_exchange(
+    process: Any,
+    *,
+    method: str,
+    params: dict | None,
+    client_name: str,
+    client_version: str,
+) -> dict:
     await _write_message(
         process,
         {
@@ -322,8 +381,7 @@ async def _run_rate_limits_exchange(process: Any, *, client_name: str, client_ve
     await _write_message(process, {"method": "initialized"})
 
     await _write_message(
-        process,
-        {"id": _RATE_LIMITS_REQUEST_ID, "method": "account/rateLimits/read", "params": None},
+        process, {"id": _RATE_LIMITS_REQUEST_ID, "method": method, "params": params}
     )
     return await _await_response(process, _RATE_LIMITS_REQUEST_ID)
 

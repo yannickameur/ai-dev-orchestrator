@@ -29,6 +29,7 @@ from orchestrator.providers.codex_adapter import (
     CodexProcessError,
     CodexProtocolError,
     _await_response,
+    _models_from_model_list,
     _run_with_timeout,
     parse_rate_limits_result,
 )
@@ -452,3 +453,104 @@ class TestAdapterProbeWithInjectedTransport:
             "client_version": "0.1.0",
             "timeout_seconds": 12.0,
         }
+
+
+class TestModelsFromModelList:
+    def test_extracts_models_from_data(self) -> None:
+        result = {
+            "data": [
+                {"model": "qwen3.5:9b", "other": 1},
+                {"model": "gpt-5"},
+                {"not_a_model": "x"},
+            ]
+        }
+        assert _models_from_model_list(result) == frozenset({"qwen3.5:9b", "gpt-5"})
+
+    def test_missing_data_yields_empty(self) -> None:
+        assert _models_from_model_list({}) == frozenset()
+
+    def test_non_list_data_yields_empty(self) -> None:
+        assert _models_from_model_list({"data": "nope"}) == frozenset()
+        assert _models_from_model_list({"data": None}) == frozenset()
+        assert _models_from_model_list({"data": 42}) == frozenset()
+
+    def test_ignores_entries_without_string_model(self) -> None:
+        result = {"data": [{}, {"model": ""}, {"model": 7}, {"model": "kept"}]}
+        assert _models_from_model_list(result) == frozenset({"kept"})
+
+
+class TestPingModelList:
+    def _adapter(self, transport) -> CodexAdapter:
+        return CodexAdapter(
+            codex_binary="codex",
+            client_name="ai-dev-orchestrator",
+            client_version="0.1.0",
+            timeout_seconds=30.0,
+            transport=transport,
+            clock=lambda: UTC_NOW,
+        )
+
+    def test_ping_true_when_model_in_list(self) -> None:
+        captured = {}
+
+        async def fake_transport(**kwargs):
+            captured.update(kwargs)
+            return {"data": [{"model": "qwen3.5:9b"}, {"model": "gpt-5"}]}
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is True
+
+        assert captured["method"] == "model/list"
+        assert captured["params"] is None
+        assert captured["timeout_seconds"] == 30.0
+        assert captured["codex_binary"] == "codex"
+
+    def test_ping_false_when_model_absent(self) -> None:
+        async def fake_transport(**kwargs):
+            return {"data": [{"model": "gpt-5"}]}
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_false_on_process_error(self) -> None:
+        async def fake_transport(**kwargs):
+            raise CodexProcessError(1, "not logged in")
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_false_on_timeout(self) -> None:
+        async def fake_transport(**kwargs):
+            raise CodexProbeTimeout("timed out")
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_false_on_protocol_error(self) -> None:
+        async def fake_transport(**kwargs):
+            raise CodexProtocolError("garbage")
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_false_on_unexpected_exception(self) -> None:
+        async def fake_transport(**kwargs):
+            raise OSError("codex binary not found")
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_never_raises(self) -> None:
+        async def boom(**kwargs):
+            raise RuntimeError("anything")
+
+        adapter = self._adapter(boom)
+
+        # No exception may propagate: negative ping instead.
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
