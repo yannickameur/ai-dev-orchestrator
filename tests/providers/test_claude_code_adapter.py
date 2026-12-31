@@ -280,7 +280,6 @@ class TestAdapterProbeWithInjectedSubprocess:
 
         adapter = ClaudeCodeAdapter(
             model="haiku",
-            prompt="Réponds uniquement STATUS_OK",
             subprocess_runner=fake_runner,
             clock=lambda: UTC_NOW,
         )
@@ -301,7 +300,7 @@ class TestAdapterProbeWithInjectedSubprocess:
             "--output-format",
             "stream-json",
             "--verbose",
-            "Réponds uniquement STATUS_OK",
+            "OK",
         ]
 
     def test_probe_uses_custom_system_prompt(self) -> None:
@@ -324,19 +323,6 @@ class TestAdapterProbeWithInjectedSubprocess:
 
 
 class TestAdapterPingWithInjectedSubprocess:
-    async def _fake_runner_factory(self, exit_code: int, stdout: bytes, stderr: bytes):
-        async def _runner(args, timeout):
-            return exit_code, stdout, stderr
-
-        return _runner
-
-    def _lines_with_result(self, is_error: bool) -> list[str]:
-        import json
-
-        return [
-            json.dumps({"type": "result", "is_error": is_error, "result": "ok"}),
-        ]
-
     def test_ping_returns_true_on_error_free_result(self) -> None:
         async def fake_runner(args, timeout):
             return 0, b'{"type": "result", "is_error": false, "result": "ok"}\n', b""
@@ -345,21 +331,29 @@ class TestAdapterPingWithInjectedSubprocess:
 
         assert asyncio.run(adapter.ping("qwen3.5:9b")) is True
 
-    def test_ping_pings_requested_model_not_probe_model(self) -> None:
-        captured_args = {}
+    def test_ping_uses_the_probe_request_with_the_worker_model(self) -> None:
+        calls = []
 
         async def fake_runner(args, timeout):
-            captured_args["args"] = list(args)
+            calls.append((list(args), timeout))
             return 0, b'{"type": "result", "is_error": false, "result": "ok"}\n', b""
 
         adapter = ClaudeCodeAdapter(
             model="haiku",
+            prompt="Say OK.",
+            system_prompt="Reply briefly.",
             subprocess_runner=fake_runner,
             clock=lambda: UTC_NOW,
         )
-        asyncio.run(adapter.ping("qwen3.5:9b"))
+        asyncio.run(adapter.probe())
+        asyncio.run(adapter.ping("sonnet"))
 
-        assert captured_args["args"][captured_args["args"].index("--model") + 1] == "qwen3.5:9b"
+        (probe_args, probe_timeout), (ping_args, ping_timeout) = calls
+        model_index = probe_args.index("--model") + 1
+        assert probe_args[model_index] == "haiku"
+        probe_args[model_index] = "sonnet"
+        assert ping_args == probe_args
+        assert ping_timeout == probe_timeout == 60.0
 
     def test_ping_returns_false_on_non_zero_exit(self) -> None:
         # Unknown model → claude exits non-zero → negative ping, no exception.
@@ -386,9 +380,12 @@ class TestAdapterPingWithInjectedSubprocess:
 
         assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
 
-    def test_ping_returns_false_on_invalid_stream(self) -> None:
+    @pytest.mark.parametrize("invalid_line", [b"{not valid json", b"null", b"[]"])
+    def test_ping_returns_false_on_invalid_stream(self, invalid_line: bytes) -> None:
+        stdout = invalid_line + b'\n{"type": "result", "is_error": false, "result": "ok"}\n'
+
         async def fake_runner(args, timeout):
-            return 0, b"{not valid json\n", b""
+            return 0, stdout, b""
 
         adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
 
@@ -403,23 +400,6 @@ class TestAdapterPingWithInjectedSubprocess:
         adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
 
         assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
-
-    def test_ping_uses_lightweight_command(self) -> None:
-        captured_args = {}
-
-        async def fake_runner(args, timeout):
-            captured_args["args"] = list(args)
-            return 0, b'{"type": "result", "is_error": false, "result": "ok"}\n', b""
-
-        adapter = ClaudeCodeAdapter(subprocess_runner=fake_runner, clock=lambda: UTC_NOW)
-        asyncio.run(adapter.ping("qwen3.5:9b"))
-
-        args = captured_args["args"]
-        assert "--tools" in args and "" in args
-        assert "--system-prompt" in args
-        assert "--strict-mcp-config" in args
-        assert "--setting-sources" in args and "" in args
-        assert "--output-format" in args and "stream-json" in args
 
 
 class TestDefaultSubprocessRunnerTimeout:
