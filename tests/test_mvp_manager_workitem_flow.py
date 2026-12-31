@@ -158,6 +158,7 @@ class ScriptedWorkerSelector:
     def __init__(self, script: list) -> None:
         self._script = list(script)
         self.requests: list = []
+        self.successes: list[tuple[str, str]] = []
 
     async def select(self, request):
         self.requests.append(request)
@@ -165,6 +166,9 @@ class ScriptedWorkerSelector:
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
+
+    def record_success(self, provider: str, model: str) -> None:
+        self.successes.append((provider, model))
 
 
 def _real_worker_selector(workers: list[Worker]):
