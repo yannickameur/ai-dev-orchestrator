@@ -1,10 +1,7 @@
 """Read-only OpenCode/NVIDIA CLI readiness probe.
 
-OpenCode does not expose quota or pricing through this integration, so both
-remain unknown. The API key is checked for presence only and is never read
-into provider state or probe output. The probe therefore says nothing of the
-service itself: ``ping`` asks the model for one token, directly through the
-NVIDIA API (never by launching OpenCode), in an empty directory.
+``probe`` checks CLI and key presence. ``ping`` checks model availability
+with a one-token request to the NVIDIA API. Quota and pricing remain unknown.
 """
 
 from __future__ import annotations
@@ -13,30 +10,21 @@ import asyncio
 import json
 import os
 import shutil
-import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from typing import Callable
 
+from orchestrator.providers._blocking_probe import run_blocking_probe
 from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.providers.contracts import ProviderAvailability, ProviderState, UnavailabilityReason
 
-# NVIDIA integration endpoint (see ROADMAP.md, worker-health facts).
 _NVIDIA_CHAT_COMPLETIONS = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 
-def _nvidia_model_id(model: str) -> str:
-    """Registry model id sent to NVIDIA: without its first ``nvidia/`` prefix.
-
-    ``nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`` becomes
-    ``nvidia/nemotron-3.5-super-vl-120b-a12b``. Only the leading prefix is
-    stripped; the rest of the id is sent unchanged.
-    """
-    name = model.strip()
-    prefix = "nvidia/"
-    if name.startswith(prefix):
-        name = name[len(prefix):]
-    return name
+class _DirectResponse(urllib.request.HTTPErrorProcessor):
+    def https_response(self, request, response):
+        # A redirect must never forward the Authorization header.
+        return response
 
 
 class OpenCodeNvidiaAdapter(ProviderAdapter):
@@ -71,14 +59,19 @@ class OpenCodeNvidiaAdapter(ProviderAdapter):
         in the ``Authorization`` header and never echoed in output, logs, or
         exceptions.
         """
-        return await asyncio.to_thread(self._ping_once, model)
+        try:
+            async with asyncio.timeout(self._ping_timeout_seconds):
+                return await run_blocking_probe(lambda: self._ping_once(model))
+        except Exception:
+            # Transport errors may contain credentials.
+            return False
 
     def _ping_once(self, model: str) -> bool:
         api_key = os.environ.get("NVIDIA_API_KEY")
         if not api_key:
             return False
         payload = {
-            "model": _nvidia_model_id(model),
+            "model": model.strip().removeprefix("nvidia/"),
             "messages": [{"role": "user", "content": "Reply with OK only."}],
             "max_tokens": 1,
         }
@@ -92,21 +85,13 @@ class OpenCodeNvidiaAdapter(ProviderAdapter):
             },
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(request, timeout=self._ping_timeout_seconds) as response:
-                if response.status != 200:
-                    return False
-                raw = response.read()
-        except Exception:
-            # Any network/timeout/HTTP error means "no sign of life": fail
-            # closed for selection, never propagate (no key in any exception).
-            return False
-        try:
-            body = json.loads(raw)
-        except (ValueError, TypeError):
-            return False
+        opener = urllib.request.build_opener(_DirectResponse())
+        with opener.open(request, timeout=self._ping_timeout_seconds) as response:
+            if response.status != 200:
+                return False
+            body = json.loads(response.read())
         return (
             isinstance(body, dict)
             and isinstance(body.get("choices"), list)
-            and bool(body["choices"])
+            and any(isinstance(choice, dict) for choice in body["choices"])
         )

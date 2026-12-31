@@ -336,9 +336,11 @@ uses the availability probe as its sign of life.
 translation of the `standard` mode. A disabled example is in
 `config/workers.yaml`.
 
-- The probe only checks that the command and the key are present; no quota is
-  observable. The ping is therefore a real one-word request (about 2 s,
-  60 s at most), sent before each selection of such a worker.
+- The readiness probe checks for the command and API key. Before selecting a
+  worker, AIDO sends a direct HTTPS request to NVIDIA with `max_tokens: 1`,
+  using the registry model ID with its first `nvidia/` prefix removed. The
+  ping succeeds when NVIDIA returns HTTP 200 with a choice within 60 seconds.
+  The API key is sent in the authorization header, and redirects are refused.
 - Two workers on the same model never review each other. Declare a second model
   to get an independent NVIDIA reviewer.
 
