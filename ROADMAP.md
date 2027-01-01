@@ -16,6 +16,7 @@ conservent l'historique.
 | 0.2.27 | 0.2.17 | Entrée standard des workers et des contrôles toujours fermée : Codex ne reste plus bloqué au démarrage selon la façon de lancer AIDO | Publié (release GitHub) |
 | 0.2.28 | 0.2.18 | Toute reprise (revue, attente de quota, QA seule) se place d'abord sur la branche du WorkItem ; `reopen` accepte un lot resté en cours après une exécution refusée ; approbation d'un changement exact de test protégé ; ping du modèle NVIDIA avant de lui confier un travail | Publié (release GitHub) |
 | 0.2.29 | 0.2.18 | Un script jetable qui échoue ne déclenche plus d'alerte de plantage Ubuntu : le moteur journalise un avertissement (WorkItem, worker ou contrôle, heure, cause) | Publié (release GitHub) |
+| 0.2.30 | 0.2.18 | DEV B revoit le code puis le produit ; signe de vie léger de chaque modèle avant de lui confier un travail (Claude, Codex, NVIDIA) ; pause d'un worker après des pannes répétées et remise en service par l'API ; aucun processus oublié après une exécution ou un arrêt brutal ; tests isolés des réglages Git du poste | Publié (release GitHub) |
 
 La paire 0.2.25 / 0.2.16 contient les trois lignes précédentes.
 
@@ -52,13 +53,13 @@ conservée et transmise au DEV FIX, repli après un
 
 ## Lots proposés
 
-`worker-health` est activé. L'activation d'un lot demande la validation du PO, le passage du
+`worker-health` est livré en 0.2.30 ; reste à faire dans AIDO Code : afficher les pauses et remettre un worker en service. L'activation d'un lot demande la validation du PO, le passage du
 lot en `## Current milestone`, puis `Status: APPROVED`.
 
 | Priorité | Lot | Nature | Dépôts | Dépend de |
 |---|---|---|---|---|
-| P1 | `worker-health` — revue du produit par DEV B, processus oubliés, tests qui se nettoient, signe de vie léger et pause des workers en panne | code | moteur, puis AIDO Code | aucune |
-| P1 | M6 `aido doctor` — diagnostic de santé | code | moteur, puis AIDO Code | `worker-health` |
+| P1 | Pauses des workers — affichage et remise en service | code | AIDO Code | aucune |
+| P1 | M6 `aido doctor` — diagnostic de santé | code | moteur, puis AIDO Code | aucune |
 | P2 | `phase-metrics` — durée et consommation par phase | code | moteur, puis AIDO Code | aucune |
 
 `qa-evidence`, `quota-failover`, `exec-tmp-isolation`, `ui-acceptance` et
