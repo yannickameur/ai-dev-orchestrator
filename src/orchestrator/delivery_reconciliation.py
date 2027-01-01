@@ -65,8 +65,8 @@ class DeliveryReconciliation:
 
 @contextmanager
 def project_lock(state_dir: Path, *, exclusive: bool, create: bool = True) -> Iterator[None]:
-    """Runs share the lock; a reconciliation needs it alone. ``create=False``
-    keeps a preflight strictly read-only."""
+    """Serialize project runs and reconciliations. ``create=False`` keeps a
+    preflight strictly read-only."""
     path = state_dir / RUN_LOCK_FILENAME
     if not create and not path.is_file():
         yield

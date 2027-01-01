@@ -374,6 +374,14 @@ survives or cleanup cannot be verified. Cleanup reports appear in the log,
 the command's stderr or the `execution.cleanup` event. The execution verdict
 is preserved.
 
+After an abrupt AIDO stop, the next `aido run` takes the exclusive project
+lock and uses the recorded worker and QA marks for that project to stop and
+report leftover processes before launching a worker. If the Linux process
+scan fails or a marked process survives, the run stops with a diagnostic.
+`aido status` and `aido validate` leave processes alone. Recovery needs an
+intact state database and a matching, readable mark. It leaves temporary
+directories from interrupted executions on disk.
+
 A Python script that fails under Ubuntu's crash hook (Apport) does not raise a
 desktop alert: `APPORT_REPORT_DIR` points into the private directory, and each
 report becomes one warning through the same channels, for example

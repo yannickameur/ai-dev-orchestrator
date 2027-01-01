@@ -8,6 +8,7 @@ invocation anywhere in this file.
 from __future__ import annotations
 
 import inspect
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -134,7 +135,8 @@ class TestCreateAndRead:
         _create_running(store, execution_mark="mark-a")
         _create_running(store, execution_id="exec-002", execution_mark=None)
         _create_running(store, execution_id="exec-003", execution_mark="mark-b")
-        assert store.list_execution_marks() == ["mark-a", "mark-b"]
+        _create_running(store, execution_id="exec-004", task_id="foreign", execution_mark="mark-c")
+        assert store.list_execution_marks({"task-001"}) == ["mark-a", "mark-b"]
 
     def test_unknown_execution_raises(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
@@ -436,10 +438,15 @@ class TestPermissionModeAudit:
         legacy_conn.commit()
         legacy_conn.close()
 
-        migrated_store = ExecutionStore(db_path, clock=lambda: UTC_NOW)
-        record = migrated_store.get("legacy-exec")
-        assert record.permission_mode is None  # never fabricated as standard/unrestricted
-        assert record.status is ExecutionStatus.SUCCEEDED  # everything else decodes fine too
+        with closing(ExecutionStore(db_path, read_only=True)) as reader:
+            assert reader.get("legacy-exec").execution_mark is None
+        with closing(ExecutionStore(db_path, clock=lambda: UTC_NOW)) as migrated_store:
+            record = migrated_store.get("legacy-exec")
+            assert record.permission_mode is None
+            assert record.execution_mark is None
+            assert record.status is ExecutionStatus.SUCCEEDED
+            _create_running(migrated_store, execution_mark="mark-after-migration")
+            assert migrated_store.list_execution_marks({"legacy-task", "task-001"}) == ["mark-after-migration"]
 
     def test_migration_is_idempotent(self, tmp_path: Path) -> None:
         db_path = tmp_path / "executions.sqlite3"

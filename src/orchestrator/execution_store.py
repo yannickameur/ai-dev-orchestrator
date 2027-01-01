@@ -415,18 +415,12 @@ class ExecutionStore:
         ).fetchall()
         return [_decode_row(row) for row in rows]
 
-    def list_execution_marks(self) -> list[str]:
-        """The ``RALPH_EXECUTION_MARK`` of every recorded execution of this
-        project that has one (WI-PROC-02).
-
-        A later run sweeps any process still bearing one of these marks that
-        outlived a brutally interrupted previous execution. ``None`` marks
-        (executions without a private TMPDIR, or historical rows) are
-        omitted. Order is insertion order."""
+    def list_execution_marks(self, task_ids: set[str]) -> list[str]:
+        """Persisted marks for the caller's WorkItems, oldest first."""
         rows = self._conn.execute(
-            "SELECT execution_mark FROM executions WHERE execution_mark IS NOT NULL ORDER BY started_at ASC"
-        ).fetchall()
-        return [row["execution_mark"] for row in rows]
+            "SELECT task_id, execution_mark FROM executions WHERE execution_mark IS NOT NULL ORDER BY started_at ASC"
+        )
+        return [row["execution_mark"] for row in rows if row["task_id"] in task_ids]
 
     def mark_succeeded(
         self,

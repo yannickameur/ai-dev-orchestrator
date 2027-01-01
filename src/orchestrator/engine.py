@@ -832,36 +832,31 @@ class OrchestratorEngine:
         merged) and ``KeyboardInterrupt`` is raised to the caller. No new
         cycle starts once it is set."""
         try:
-            with project_lock(self._config.project.state_dir, exclusive=False):
+            with project_lock(self._config.project.state_dir, exclusive=True):
                 return self._run_locked(max_cycles=max_cycles, on_event=on_event, interrupt=interrupt)
         except ProjectBusyError as exc:
             raise EngineError(str(exc)) from exc
 
     def _sweep_leftover_marked_processes(self, runtime: ProjectRuntime) -> None:
-        """WI-PROC-02: at run start, once the project lock is obtained and
-        before any worker is launched, terminate and report same-user
-        processes still bearing the execution mark of a previous execution
-        of this project.
-
-        The execution store is per-project, so another project's marks are
-        never seen; at run start no run of this invocation is active yet, so
-        no active-run process is touched; only processes whose environment
-        bears a recorded mark are ever signaled. `status()`/`validate()` do
-        not call this, so they never stop anything.
-        """
-        marks = runtime.execution_store.list_execution_marks()
+        """Recover marked processes under the exclusive project lock, before launch."""
+        project_id = runtime.config.project.id
+        task_ids = runtime.project_store.work_item_ids_for_project(project_id)
+        marks = runtime.execution_store.list_execution_marks(task_ids)
+        marks.extend(runtime.validation_store.list_execution_marks(project_id))
         if not marks:
             return
-        terminated, survivors = asyncio.run(_sweep_marked_processes(marks, GRACE_PERIOD_SECONDS))
+        try:
+            terminated, survivors = asyncio.run(_sweep_marked_processes(marks, GRACE_PERIOD_SECONDS))
+        except (OSError, AttributeError) as exc:
+            raise EngineError(f"could not inspect marked processes ({type(exc).__name__})") from exc
         if terminated:
             logger.warning(
                 "WI-PROC-02: terminated %d leftover process(es) from a previous execution of this project: %s",
                 len(terminated), ", ".join(terminated[:10]),
             )
         if survivors:
-            logger.warning(
-                "WI-PROC-02: %d marked process(es) still alive after cleanup: %s",
-                len(survivors), ", ".join(survivors[:10]),
+            raise EngineError(
+                f"{len(survivors)} marked process(es) still alive after cleanup: {', '.join(survivors[:10])}"
             )
 
     def _run_locked(
@@ -1305,23 +1300,20 @@ class OrchestratorEngine:
         the reason and full candidate SHA are persisted before QA starts.
         """
         try:
-            runtime = ProjectRuntime.open(
+            with project_lock(self._config.project.state_dir, exclusive=True), ProjectRuntime.open(
                 self._config, worker_registry=self._worker_registry,
                 provider_adapters=self._provider_adapters, subprocess_runner=self._subprocess_runner,
-            )
-        except ProjectRuntimeError as exc:
-            raise EngineError(str(exc)) from exc
-        try:
-            runtime.bootstrap()
-            result = asyncio.run(runtime.manager.retry_human_review_qa(
-                work_item_id, candidate_sha=candidate_sha, reason=reason, confirmed=confirm,
-            ))
+            ) as runtime:
+                runtime.bootstrap()
+                result = asyncio.run(runtime.manager.retry_human_review_qa(
+                    work_item_id, candidate_sha=candidate_sha, reason=reason, confirmed=confirm,
+                ))
             item = result.work_item
             return WorkItemSnapshot(item.work_item_id, item.status.value, item.blocked_reason)
-        except (ConfigRuntimeConflictError, ValueError, GitGovernanceError, QAError) as exc:
+        except (
+            ProjectBusyError, ProjectRuntimeError, ConfigRuntimeConflictError, ValueError, GitGovernanceError, QAError,
+        ) as exc:
             raise EngineError(str(exc)) from exc
-        finally:
-            runtime.close()
 
     def reopen_blocked_work_item(self, work_item_id: str, *, reason: str) -> WorkItemSnapshot:
         """Audited recovery of a terminal BLOCKED WorkItem: keeps its

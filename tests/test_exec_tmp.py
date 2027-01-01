@@ -370,15 +370,20 @@ def test_tmp_dir_is_configurable_and_refused_inside_the_workspace(tmp_path):
 
 def test_worker_execution_gets_a_private_tmpdir_and_leaves_no_process(tmp_path):
     record = tmp_path / "record"
+    db_path = tmp_path / "executions.sqlite3"
     fake = tmp_path / "fake-ralph"
     fake.write_text(
-        f"#!{sys.executable}\nimport sys\nsys.argv = ['x', {str(record)!r}, '0']\n" + _BACKGROUND
+        f"#!{sys.executable}\nimport os, sqlite3, sys\n"
+        f"with sqlite3.connect({str(db_path)!r}) as db:\n"
+        "    mark, = db.execute('SELECT execution_mark FROM executions').fetchone()\n"
+        "    assert mark == os.environ['RALPH_EXECUTION_MARK']\n"
+        f"sys.argv = ['x', {str(record)!r}, '0']\n" + _BACKGROUND
     )
     fake.chmod(0o755)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     engine = RalphExecutionEngine(
-        ExecutionStore(tmp_path / "executions.sqlite3"), ralph_binary=str(fake), tmp_base=tmp_path / "base",
+        ExecutionStore(db_path), ralph_binary=str(fake), tmp_base=tmp_path / "base",
     )
     worker = Worker.with_single_profile(
         worker_id="vivi", display_name="Vivi", provider="anthropic", backend="claude_code",

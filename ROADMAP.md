@@ -72,8 +72,11 @@ confirmer ou à traiter sur besoin constaté :
   si cela ne suffit pas.
 - `quota-failover` : seul le refus Codex est reconnu. Un autre backend demande
   d'abord une fixture réelle anonymisée.
-- `exec-tmp-isolation` : un processus passé dans une autre session (`setsid`)
-  n'est pas terminé, et les fichiers temporaires antérieurs ne sont pas nettoyés.
+- `exec-tmp-isolation` : sur Linux, après un arrêt brutal, le prochain `run`
+  prend le verrou exclusif du projet, arrête et signale les processus qui
+  portent encore une marque enregistrée de ses workers ou contrôles QA, y
+  compris après `setsid`. La reprise laisse en place les processus sans marque
+  enregistrée ou lisible, ainsi que les anciens fichiers temporaires.
 - Updates : la comparaison d'empreintes des modèles Ollama repose sur un
   comportement non documenté du registre.
 

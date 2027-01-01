@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -725,27 +726,24 @@ def test_sweep_never_signals_a_recycled_process_number(monkeypatch):
             marked.kill()
 
 
-def test_sweep_terminates_all_previous_execution_marks_and_spares_unmarked(tmp_path):
-    """WI-PROC-02: a run-start sweep targets every previous execution's mark,
-    not just one. Processes bearing any of the marks are terminated; an
-    unmarked foreign process survives."""
+def test_sweep_terminates_all_previous_execution_marks_and_spares_unmarked():
     mark_a = uuid.uuid4().hex
     mark_b = uuid.uuid4().hex
-    with subprocess.Popen(["sleep", "60"], env=_marked_env(mark_a), start_new_session=True) as proc_a, \
-         subprocess.Popen(["sleep", "60"], env=_marked_env(mark_b), start_new_session=True) as proc_b, \
-         subprocess.Popen(["sleep", "60"], env={}, start_new_session=True) as foreign:
-        try:
-            terminated, survivors = asyncio.run(
-                posix._sweep_marked_processes([mark_a, mark_b], 0.1),
-            )
-            terminated_pids = {int(label.split()[0]) for label in terminated}
-            assert terminated_pids == {proc_a.pid, proc_b.pid}
-            assert proc_a.poll() is not None and proc_b.poll() is not None
-            assert foreign.poll() is None
-            assert all(pid not in {proc_a.pid, proc_b.pid} for pid in
-                       {int(label.split()[0]) for label in survivors})
-        finally:
-            foreign.kill()
+    with ExitStack() as processes:
+        def sleeper(env):
+            process = subprocess.Popen(["sleep", "60"], env=env, start_new_session=True)
+            processes.callback(process.wait, timeout=5)
+            processes.callback(process.kill)
+            return process
+
+        proc_a = sleeper(_marked_env(mark_a))
+        proc_b = sleeper(_marked_env(mark_b))
+        foreign = sleeper({})
+        terminated, survivors = asyncio.run(posix._sweep_marked_processes([mark_a, mark_b], 0.1))
+        assert {int(label.split()[0]) for label in terminated} == {proc_a.pid, proc_b.pid}
+        assert not survivors
+        assert proc_a.poll() is not None and proc_b.poll() is not None
+        assert foreign.poll() is None
 
 
 class TestCrossSessionMarkedSweep:

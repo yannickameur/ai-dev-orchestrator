@@ -646,6 +646,14 @@ class ProjectStateStore:
         ).fetchall()
         return [_decode_work_item_row(row) for row in rows]
 
+    def work_item_ids_for_project(self, project_id: str) -> set[str]:
+        """WorkItem identities across all of the project's milestones."""
+        rows = self._conn.execute(
+            "SELECT work_items.work_item_id FROM work_items JOIN mvps USING (mvp_id) WHERE mvps.project_id = ?",
+            (project_id,),
+        )
+        return {row["work_item_id"] for row in rows}
+
     def refresh_readiness(self, mvp_id: str) -> list[WorkItem]:
         """Promotes PLANNED WorkItems to READY or BLOCKED based on dependencies.
 

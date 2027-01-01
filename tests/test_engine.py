@@ -15,10 +15,15 @@ import asyncio
 import hashlib
 import json
 import os
+import select
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from textwrap import dedent
@@ -1028,46 +1033,167 @@ class TestRun:
         assert result.all_terminal is True
         assert len(second_runner.calls) == 0
 
-    def test_run_sweeps_leftover_marked_processes_from_a_previous_run(self, tmp_path: Path) -> None:
-        """WI-PROC-02: engine.run() terminates same-user processes still
-        bearing a previous execution's mark at run start (after the lock,
-        before launching a worker) and never touches an unmarked process."""
-        from orchestrator.execution_store import ExecutionStore
+    def test_run_sweeps_only_this_projects_leftover_processes(self, tmp_path: Path, caplog) -> None:
+        from orchestrator.project_runtime import ProjectRuntime
 
         config_path = _write_config(tmp_path)
+        adapter = _FakeAdapter()
+        mark, foreign_mark = uuid.uuid4().hex, uuid.uuid4().hex
+
+        def verify_before_launch(cwd):
+            assert marked.poll() is not None
+            assert foreign.poll() is None
+            assert unmarked.poll() is None
+            _commit_action("feature.py", "x = 1\n", "DEV A")(cwd)
+
+        runner = _ScriptedRalphRunner([
+            {"topic": "work.completed", "mutate": verify_before_launch},
+            {"topic": "work.completed"},
+        ])
+        engine = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=runner,
+        )
+
+        with ProjectRuntime.open(ProjectConfig.load(config_path), provider_adapters={"anthropic": adapter}) as runtime:
+            runtime.bootstrap()
+            state = runtime.project_store
+            state.create_project(project_id="foreign", name="Foreign", workspace=tmp_path)
+            for project_id, mvp_id, task_id in (("demo", "mvp-old", "wi-old"), ("foreign", "mvp-other", "wi-other")):
+                state.create_mvp(mvp_id=mvp_id, project_id=project_id, objective="Previous milestone")
+                state.create_work_item(work_item_id=task_id, mvp_id=mvp_id, title="Previous work")
+
+            for task_id, execution_mark in (("wi-old", mark), ("wi-other", foreign_mark)):
+                runtime.execution_store.create(
+                    execution_id=task_id, task_id=task_id, worker_id="alice", provider="anthropic",
+                    backend="claude_code", model="sonnet", role="developer", execution_mark=execution_mark,
+                )
+            runtime.validation_store.record_execution_mark("foreign", foreign_mark)
+
+        with ExitStack() as processes:
+            def sleeper(env):
+                process = subprocess.Popen(["sleep", "60"], env=env, start_new_session=True)
+                processes.callback(process.wait, timeout=5)
+                processes.callback(process.kill)
+                return process
+
+            marked = sleeper({"RALPH_EXECUTION_MARK": mark})
+            foreign = sleeper({"RALPH_EXECUTION_MARK": foreign_mark})
+            unmarked = sleeper({})
+            engine.status()
+            engine.validate()
+            assert marked.poll() is None
+            assert engine.run().all_terminal
+            assert foreign.poll() is None
+            assert unmarked.poll() is None
+            assert "terminated 1 leftover process(es) from a previous execution of this project" in caplog.text
+            assert f"{marked.pid} sleep" in caplog.text
+
+    def test_run_refuses_while_an_older_run_holds_a_shared_lock(self, tmp_path: Path) -> None:
+        from orchestrator.delivery_reconciliation import project_lock
+
+        engine = OrchestratorEngine.open(
+            str(_write_config(tmp_path)), provider_adapters={"anthropic": _NeverCalledAdapter()},
+            subprocess_runner=_ScriptedRalphRunner([]),
+        )
+        with project_lock(tmp_path / "state", exclusive=False):
+            with pytest.raises(EngineError, match="another run or reconciliation"):
+                engine.run()
+
+    @pytest.mark.parametrize("inspection_fails", [False, True])
+    def test_run_refuses_to_launch_when_recovery_cannot_finish(self, tmp_path: Path, monkeypatch, inspection_fails):
+        from orchestrator import engine as engine_module
+        from orchestrator.project_runtime import ProjectRuntime
+
+        config_path = _write_config(tmp_path)
+        adapter = _FakeAdapter()
+        with ProjectRuntime.open(ProjectConfig.load(config_path), provider_adapters={"anthropic": adapter}) as runtime:
+            runtime.bootstrap()
+            runtime.validation_store.record_execution_mark("demo", "leftover")
+
+        async def incomplete_sweep(marks, grace):
+            assert marks == ["leftover"]
+            if inspection_fails:
+                raise OSError("/proc unavailable")
+            return [], ["42 sleep"]
+
+        monkeypatch.setattr(engine_module, "_sweep_marked_processes", incomplete_sweep)
+        engine = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=_ScriptedRalphRunner([]),
+        )
+        message = "could not inspect marked processes" if inspection_fails else "still alive after cleanup: 42 sleep"
+        with pytest.raises(EngineError, match=message):
+            engine.run()
+        assert adapter.probe_calls == 0
+
+    @pytest.mark.parametrize("mode", ["workitem", "campaign"])
+    def test_run_recovers_a_real_qa_command_after_sigkill(self, tmp_path: Path, caplog, mode: str) -> None:
+        config_path = _write_config(tmp_path)
+        state_dir = tmp_path / "state"
+        pidfile = tmp_path / "qa.pid"
+        qa_code = (
+            "import os, pathlib, sys, time\n"
+            "pidfile = pathlib.Path(sys.argv[1])\n"
+            "pending = pidfile.with_suffix('.tmp')\n"
+            "pending.write_text(str(os.getpid()), encoding='ascii')\n"
+            "pending.replace(pidfile)\n"
+            "time.sleep(30)\n"
+        )
+        controller_code = dedent("""
+            import asyncio, sys
+            from contextlib import closing
+            from pathlib import Path
+            from orchestrator.campaign import run_campaign
+            from orchestrator.delivery_reconciliation import project_lock
+            from orchestrator.project_runtime import STORE_FILENAMES
+            from orchestrator.validation import DeliveryStage, QualityGateRunner, ValidationCommand, ValidationKind, ValidationStore
+
+            state, workspace, pidfile = map(Path, sys.argv[1:4])
+            mode, qa_code = sys.argv[4:]
+            command = ValidationCommand('crash-test', ValidationKind.UNIT_TEST, (sys.executable, '-c', qa_code, str(pidfile)))
+            with project_lock(state, exclusive=True), closing(ValidationStore(state / STORE_FILENAMES['validation'])) as store:
+                if mode == 'workitem':
+                    store.set_project_commands('demo', [command])
+                    runner = QualityGateRunner(store, tmp_base=state / 'tmp')
+                    asyncio.run(runner.run_gate(project_id='demo', cwd=workspace))
+                else:
+                    asyncio.run(run_campaign(
+                        store, project_id='demo', mvp_id='mvp-1', stage=DeliveryStage.RELEASE,
+                        commands=[command], workspace=workspace, head_sha='HEAD', tmp_base=state / 'tmp',
+                    ))
+        """)
         runner = _ScriptedRalphRunner([
             {"topic": "work.completed", "mutate": _commit_action("feature.py", "x = 1\n", "DEV A")},
             {"topic": "work.completed"},
         ])
         engine = OrchestratorEngine.open(
-            str(config_path), provider_adapters={"anthropic": _FakeAdapter(available=True)},
-            subprocess_runner=runner,
+            str(config_path), provider_adapters={"anthropic": _FakeAdapter()}, subprocess_runner=runner,
         )
-
-        #: A previous execution of this project left a marked process behind.
-        db_path = tmp_path / "state" / "executions.sqlite3"
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        _fixed_now = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
-        store = ExecutionStore(db_path, clock=lambda: _fixed_now)
-        store.create(
-            execution_id="exec-old", task_id="wi-99", worker_id="alice",
-            provider="anthropic", backend="claude_code", model="sonnet", role="developer",
-            execution_mark="mark-old",
-        )
-        store.close()
-
-        marked = subprocess.Popen(
-            ["sleep", "60"], env={**os.environ, "RALPH_EXECUTION_MARK": "mark-old"}, start_new_session=True,
-        )
-        foreign = subprocess.Popen(["sleep", "60"], env={}, start_new_session=True)
-        try:
-            result = engine.run()
-            assert result.all_terminal is True
-            assert marked.poll() is not None
-            assert foreign.poll() is None
-        finally:
-            foreign.kill()
-            foreign.wait()
+        with subprocess.Popen([
+            sys.executable, "-c", controller_code, str(state_dir), str(tmp_path / "proj"), str(pidfile), mode, qa_code,
+        ]) as controller:
+            try:
+                deadline = time.monotonic() + 10
+                while not pidfile.exists():
+                    assert controller.poll() is None
+                    assert time.monotonic() < deadline, "QA command did not start"
+                    time.sleep(0.01)
+                pid = int(pidfile.read_text(encoding="ascii"))
+                fd = os.pidfd_open(pid)
+                try:
+                    poller = select.poll()
+                    poller.register(fd, select.POLLIN)
+                    controller.kill()
+                    assert controller.wait(timeout=5) == -signal.SIGKILL
+                    assert not poller.poll(0)
+                    assert engine.run().all_terminal
+                    assert poller.poll(0), "QA command survived the next run"
+                    assert f"{pid} " in caplog.text
+                finally:
+                    with suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    os.close(fd)
+            finally:
+                controller.kill()
 
     @pytest.mark.parametrize("legacy", [False, True])
     def test_refused_merge_is_readable_then_resumed_by_the_next_run(self, tmp_path: Path, monkeypatch, legacy) -> None:
@@ -2226,6 +2352,17 @@ class TestReopenFailedWorkItem:
 
 
 class TestRetryHumanReviewQAProduction:
+    def test_retry_cannot_launch_qa_while_a_run_holds_the_project_lock(self, tmp_path: Path) -> None:
+        from orchestrator.delivery_reconciliation import project_lock
+
+        engine = OrchestratorEngine.open(
+            str(_write_config(tmp_path)), provider_adapters={"anthropic": _NeverCalledAdapter()},
+            subprocess_runner=_ScriptedRalphRunner([]),
+        )
+        with project_lock(tmp_path / "state", exclusive=True):
+            with pytest.raises(EngineError, match="another run or reconciliation"):
+                engine.retry_human_review_qa("wi-1", candidate_sha="a" * 40, reason="fixed QA", confirm=True)
+
     def test_production_composition_retries_missing_executable_once(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # The legacy classifier matches GNU env's exact English diagnostic.
         monkeypatch.setenv("LANG", "C")
