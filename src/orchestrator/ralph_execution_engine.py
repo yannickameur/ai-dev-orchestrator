@@ -1360,6 +1360,7 @@ async def _default_subprocess_runner(
     observation: TimedObservation | None = None,
     extension: DeadlineExtension | None = None,
     session: SessionReport | None = None,
+    mark: str | None = None,
 ) -> tuple[int, bytes, bytes]:
     """``env`` is keyword-only with a ``None`` default so this remains a
     drop-in ``SubprocessRunner`` (3 positional args) for any caller
@@ -1401,6 +1402,8 @@ async def _default_subprocess_runner(
         extra["extension"] = extension  # refused below if no silence window is armed
     if session is not None:
         extra["session"] = session
+    if mark is not None:
+        extra["mark"] = mark  # every descendant inherits the execution mark (WI-PROC-01)
     child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     child_env.pop("AIDO_DEV_DEADLINE_DIR", None)
     try:
@@ -1695,6 +1698,7 @@ class RalphExecutionEngine:
                         else:
                             if tmp is not None:
                                 timed["session"] = tmp.session
+                                timed["mark"] = tmp.mark  # every descendant inherits the execution mark (WI-PROC-01)
                             launch = _default_subprocess_runner(
                                 args, request.workspace, request.timeout_seconds, env=env,
                                 on_output=on_output, on_heartbeat=heartbeat, **timed,

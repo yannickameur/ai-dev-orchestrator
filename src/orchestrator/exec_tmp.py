@@ -17,6 +17,8 @@ import re
 import shutil
 import stat
 import tempfile
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -57,6 +59,10 @@ class ExecutionTmp:
         self.path = Path(tempfile.mkdtemp(prefix="x", dir=base))
         created = os.lstat(self.path)
         self._identity = (created.st_dev, created.st_ino)
+        #: Unique mark of this execution, transmitted to every descendant via
+        #: the environment so processes that detached into another session can
+        #: still be found and terminated at the end of the execution (WI-PROC-01).
+        self.mark = f"{os.getpid()}-{time.time_ns()}-{uuid.uuid4().hex}"
         self._crash_dir = self.path / "crash"
         #: Who the logged notes are about: WorkItem, worker or check, run.
         self._context = f"{context}: " if context else ""
@@ -65,7 +71,14 @@ class ExecutionTmp:
         self.keep_reason: str | None = None
 
     def env(self) -> dict[str, str]:
-        return {"TMPDIR": str(self.path), "APPORT_REPORT_DIR": str(self._crash_dir)}
+        return {
+            "TMPDIR": str(self.path),
+            "APPORT_REPORT_DIR": str(self._crash_dir),
+            #: Every descendant inherits this mark; the end-of-execution sweep
+            #: terminates every same-user process that still bears it, even
+            #: outside the launched session (WI-PROC-01).
+            "RALPH_EXECUTION_MARK": self.mark,
+        }
 
     def close(self) -> tuple[str, ...]:
         """Never raises: a cleanup problem is a note, never a verdict."""

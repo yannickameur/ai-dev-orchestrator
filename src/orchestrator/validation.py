@@ -715,11 +715,13 @@ async def _default_subprocess_runner(
     then (rightly) refuse as a dirty working tree."""
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     session = None
+    mark = None
     if tmp is not None:
         env.update(tmp.env())
         session = tmp.session
+        mark = tmp.mark  # every descendant inherits the execution mark (WI-PROC-01)
     try:
-        return await run_in_new_process_group(argv, cwd, timeout, env=env, session=session)
+        return await run_in_new_process_group(argv, cwd, timeout, env=env, session=session, mark=mark)
     except asyncio.TimeoutError as exc:
         stdout, stderr = partial_output(exc)
         raise ValidationTimeoutError(

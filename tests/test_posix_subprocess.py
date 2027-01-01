@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
+import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -578,3 +581,125 @@ def test_the_command_never_waits_on_the_stdin_of_the_launcher(tmp_path):
         for fd in (saved, read_end, write_end):
             os.close(fd)
     assert (returncode, stdout.strip()) == (0, b"''")
+
+
+#: A script that spawns a grandchild in its own session, inherits the
+#: execution mark through the environment, writes the grandchild's pid to a
+#: file, then exits — the grandchild outlives the direct child and lives
+#: outside the launched session (like OpenCode's shell in another session).
+_DETACHED_GRANDCHILD = (
+    "import os, subprocess, sys\n"
+    "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+    " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+    "open(sys.argv[1], 'w').write(str(grandchild.pid))\n"
+    "sys.exit(0)\n"
+)
+
+
+def _marked_env(mark: str) -> dict[str, str]:
+    """Environment a governed execution hands to its child: its own environ
+    plus the unique execution mark."""
+    return {**os.environ, "RALPH_EXECUTION_MARK": mark}
+
+
+def _read_detached_pid(pidfile: Path) -> int:
+    return int(pidfile.read_text().strip())
+
+
+class TestCrossSessionMarkedSweep:
+    """WI-PROC-01: descendants that detached into their own session still
+    bear the mark and are terminated at the end of the execution."""
+
+    def test_detached_descendant_bearing_the_mark_is_terminated_on_normal_completion(
+        self, tmp_path: Path,
+    ) -> None:
+        mark = "wi-p1-" + uuid.uuid4().hex
+        pidfile = tmp_path / "detached.pid"
+        code, _, _ = asyncio.run(run_in_new_process_group(
+            [sys.executable, "-c", _DETACHED_GRANDCHILD, str(pidfile)], tmp_path, 10,
+            env=_marked_env(mark), mark=mark,
+        ))
+        assert code == 0
+        pid = _read_detached_pid(pidfile)
+        time.sleep(0.3)  # let signal delivery/teardown settle
+        assert not _pid_alive(pid)
+
+    def test_detached_descendant_is_terminated_on_timeout(self, tmp_path: Path) -> None:
+        mark = "wi-p1-" + uuid.uuid4().hex
+        pidfile = tmp_path / "detached.pid"
+        script = (
+            _DETACHED_GRANDCHILD.replace("import os, subprocess, sys\n", "import os, subprocess, sys, time\n")
+            .replace("sys.exit(0)", "time.sleep(30)")
+        )
+        with pytest.raises(asyncio.TimeoutError):
+            asyncio.run(run_in_new_process_group(
+                [sys.executable, "-c", script, str(pidfile)], tmp_path, 0.5,
+                env=_marked_env(mark), mark=mark,
+            ))
+        pid = _read_detached_pid(pidfile)
+        time.sleep(0.3)
+        assert not _pid_alive(pid)
+
+    def test_detached_descendant_is_terminated_on_cancellation(self, tmp_path: Path) -> None:
+        mark = "wi-p1-" + uuid.uuid4().hex
+        pidfile = tmp_path / "detached.pid"
+
+        async def _drive() -> None:
+            task = asyncio.ensure_future(run_in_new_process_group(
+                [sys.executable, "-c", _DETACHED_GRANDCHILD, str(pidfile)], tmp_path, 30,
+                env=_marked_env(mark), mark=mark,
+            ))
+            for _ in range(100):
+                if pidfile.exists():
+                    break
+                await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_drive())
+        pid = _read_detached_pid(pidfile)
+        time.sleep(0.3)
+        assert not _pid_alive(pid)
+
+    def test_foreign_process_with_a_different_mark_survives(self, tmp_path: Path) -> None:
+        """Only processes bearing this execution's mark are stopped: a process
+        carrying another mark is never touched."""
+        foreign_mark = "foreign-" + uuid.uuid4().hex
+        foreign = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={**os.environ, "RALPH_EXECUTION_MARK": foreign_mark},
+        )
+        pidfile = tmp_path / "detached.pid"
+        try:
+            mark = "wi-p1-" + uuid.uuid4().hex
+            asyncio.run(run_in_new_process_group(
+                [sys.executable, "-c", _DETACHED_GRANDCHILD, str(pidfile)], tmp_path, 10,
+                env=_marked_env(mark), mark=mark,
+            ))
+            time.sleep(0.3)
+            assert foreign.poll() is None  # still alive: another mark
+        finally:
+            foreign.kill()
+            foreign.wait()
+
+    def test_unmarked_foreign_process_survives(self, tmp_path: Path) -> None:
+        """A process without the mark is never stopped, even though it runs
+        under the same user as the execution."""
+        foreign = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        pidfile = tmp_path / "detached.pid"
+        try:
+            mark = "wi-p1-" + uuid.uuid4().hex
+            asyncio.run(run_in_new_process_group(
+                [sys.executable, "-c", _DETACHED_GRANDCHILD, str(pidfile)], tmp_path, 10,
+                env=_marked_env(mark), mark=mark,
+            ))
+            time.sleep(0.3)
+            assert foreign.poll() is None  # still alive: no mark at all
+        finally:
+            foreign.kill()
+            foreign.wait()

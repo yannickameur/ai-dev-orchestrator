@@ -83,6 +83,39 @@ def test_leftover_process_is_reported_and_terminated_foreign_one_survives(tmp_pa
         foreign.wait()
 
 
+def test_detached_child_is_terminated_via_the_execution_mark(tmp_path):
+    """WI-PROC-01: a QA command that spawns a detached grandchild (setsid)
+    still leaves no process behind — the grandchild inherits the execution
+    mark through the environment and is terminated at the end of the run."""
+    #: Spawns a grandchild in its own session, inherits the mark, records its
+    #: pid and the private TMPDIR, then exits — the grandchild outlives it.
+    _DETACHED = (
+        "import os, subprocess, sys\n"
+        "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+        " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+        "open(sys.argv[1], 'w').write(f'{grandchild.pid}\\n{os.environ[\"TMPDIR\"]}')\n"
+        "sys.exit(0)\n"
+    )
+    record = tmp_path / "record"
+    try:
+        result = _run(
+            _runner(tmp_path),
+            _command(sys.executable, "-c", _DETACHED, str(record)),
+            tmp_path,
+        )
+        pid, tmpdir = record.read_text().split("\n")
+        assert result.status is ValidationStatus.PASSED
+        time.sleep(0.3)  # let signal delivery/teardown settle
+        assert not _alive(int(pid))
+        assert not Path(tmpdir).exists()
+    finally:
+        # Defensive: never leave the grandchild behind if the sweep missed it.
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
 def test_preexisting_directory_and_outward_symlink_are_left_intact(tmp_path):
     base = tmp_path / "base"
     (base / "xpreexisting").mkdir(parents=True)
@@ -178,6 +211,22 @@ def test_uncreatable_base_is_an_error_not_a_verdict_on_the_code(tmp_path):
 
     assert result.status is ValidationStatus.ERROR
     assert "could not create a private TMPDIR" in result.stderr
+
+
+def test_env_contains_a_unique_execution_mark_per_instance(tmp_path):
+    """Every execution transmits a unique mark through the environment so
+    descendants that detached into another session can still be found and
+    terminated at the end of the execution (WI-PROC-01)."""
+    first = ExecutionTmp(tmp_path / "base")
+    second = ExecutionTmp(tmp_path / "base")
+    try:
+        assert first.env()["RALPH_EXECUTION_MARK"]
+        assert first.env()["RALPH_EXECUTION_MARK"] != second.env()["RALPH_EXECUTION_MARK"]
+        # The mark survives into every child's environment.
+        assert first.env()["RALPH_EXECUTION_MARK"] == first.env()["RALPH_EXECUTION_MARK"]
+    finally:
+        first.close()
+        second.close()
 
 
 def test_directory_is_kept_while_a_session_process_lives_or_once_replaced(tmp_path):

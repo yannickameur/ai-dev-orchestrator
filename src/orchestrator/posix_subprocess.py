@@ -227,6 +227,7 @@ async def run_in_new_process_group(
     observation: TimedObservation | None = None,
     extension: DeadlineExtension | None = None,
     session: SessionReport | None = None,
+    mark: str | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Runs ``argv`` in its own POSIX session/process group
     (``start_new_session=True``) so the whole group — not just the
@@ -386,12 +387,27 @@ async def run_in_new_process_group(
             if session is not None:
                 session.leftovers.extend(leftovers)
             await _terminate_process_group(process)
+        # Descendants that detached into their own session (setsid) are not in
+        # the launched session but still inherit the mark: sweep every same-user
+        # process that bears it, at the end of any execution (normal, timeout,
+        # inactivity, cancellation), and terminate them the same way.
+        if mark is not None:
+            terminated = await _sweep_marked_processes(mark, GRACE_PERIOD_SECONDS)
+            if session is not None:
+                session.leftovers.extend(terminated)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         if isinstance(exc, SubprocessInactivityError):
             exc.produced_output = output_activity[0] != started
         # The pipes are still read while the session ends, so that what it
         # wrote, including on SIGTERM, is not lost.
         await _terminate_process_group(process)
+        if mark is not None:
+            try:
+                terminated = await _sweep_marked_processes(mark, GRACE_PERIOD_SECONDS)
+                if session is not None:
+                    session.leftovers.extend(terminated)
+            except Exception:  # never mask the timeout or the cancellation
+                logger.warning("marked-process sweep failed; ignored")
         await asyncio.wait({communication}, timeout=_PARTIAL_DRAIN_SECONDS)
         communication.cancel()
         await asyncio.gather(communication, return_exceptions=True)
@@ -495,6 +511,95 @@ async def _communicate_observed(
 #: Poll interval while waiting for every member of the launched session
 #: to exit during termination.
 _TERMINATION_POLL_SECONDS = 0.05
+
+#: Environment variable carrying the unique mark of one governed execution,
+#: inherited by every descendant so processes that detached into their own
+#: session (setsid) can still be found and terminated at the end of the
+#: execution (WI-PROC-01).
+EXECUTION_MARK_ENV = "RALPH_EXECUTION_MARK"
+
+
+def _alive(pid: int) -> bool:
+    """True when ``pid`` is a live (non-zombie) process."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            stat = handle.read().decode(errors="replace")
+    except OSError:
+        return False
+    state = stat[stat.rfind(")") + 2:]
+    return bool(state) and state[:1] != "Z"
+
+
+def _same_user(pid: int) -> bool:
+    try:
+        return os.stat(f"/proc/{pid}").st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def _environ_contains(environ: bytes, name: str, value: str) -> bool:
+    needle = (name + "=" + value).encode()
+    return any(var == needle for var in environ.split(b"\x00"))
+
+
+def _marked_processes(mark: str) -> list[int]:
+    """Live same-user processes whose environment bears ``mark`` exactly.
+
+    Processes of other users, zombies, our own process, and processes with an
+    unreadable environment are never returned: they must never be stopped, and
+    a recycled PID is never killed by number alone.
+    """
+    pids: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid() or not _alive(pid) or not _same_user(pid):
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as handle:
+                environ = handle.read()
+        except OSError:
+            continue  # unreadable environment: never stopped
+        if _environ_contains(environ, EXECUTION_MARK_ENV, mark):
+            pids.append(pid)
+    return pids
+
+
+async def _await_exit(pids: list[int], grace: float) -> list[int]:
+    """Wait up to ``grace`` seconds for every pid to exit; return survivors."""
+    remaining = list(pids)
+    deadline = time.monotonic() + grace
+    while remaining and time.monotonic() < deadline:
+        remaining = [pid for pid in remaining if _alive(pid)]
+        if remaining:
+            await asyncio.sleep(0.05)
+    return remaining
+
+
+async def _sweep_marked_processes(mark: str, grace: float) -> list[str]:
+    """SIGTERM then SIGKILL every same-user process bearing ``mark``, even
+    outside the launched session, wait for the effective end, and return the
+    labels of the processes that were signaled."""
+    pids = _marked_processes(mark)
+    labeled = [_process_label(pid) for pid in pids]
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    survivors = await _await_exit(pids, grace)
+    for pid in survivors:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    await _await_exit(survivors, grace)
+    return labeled
 
 
 def _session_members(sid: int) -> list[int]:
