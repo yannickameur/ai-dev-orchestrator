@@ -715,7 +715,7 @@ def test_sweep_never_signals_a_recycled_process_number(monkeypatch):
 
                     monkeypatch.setattr(posix, "_process_label", recycle)
                     monkeypatch.setattr(os, "kill", kill_by_number)
-                    asyncio.run(posix._sweep_marked_processes(mark, 0.1))
+                    asyncio.run(posix._sweep_marked_processes([mark], 0.1))
                     assert marked.poll() == -signal.SIGKILL
                     assert misdirected == []
                     assert _pid_alive(foreign.pid) and foreign.poll() is None
@@ -723,6 +723,29 @@ def test_sweep_never_signals_a_recycled_process_number(monkeypatch):
                     foreign.kill()
         finally:
             marked.kill()
+
+
+def test_sweep_terminates_all_previous_execution_marks_and_spares_unmarked(tmp_path):
+    """WI-PROC-02: a run-start sweep targets every previous execution's mark,
+    not just one. Processes bearing any of the marks are terminated; an
+    unmarked foreign process survives."""
+    mark_a = uuid.uuid4().hex
+    mark_b = uuid.uuid4().hex
+    with subprocess.Popen(["sleep", "60"], env=_marked_env(mark_a), start_new_session=True) as proc_a, \
+         subprocess.Popen(["sleep", "60"], env=_marked_env(mark_b), start_new_session=True) as proc_b, \
+         subprocess.Popen(["sleep", "60"], env={}, start_new_session=True) as foreign:
+        try:
+            terminated, survivors = asyncio.run(
+                posix._sweep_marked_processes([mark_a, mark_b], 0.1),
+            )
+            terminated_pids = {int(label.split()[0]) for label in terminated}
+            assert terminated_pids == {proc_a.pid, proc_b.pid}
+            assert proc_a.poll() is not None and proc_b.poll() is not None
+            assert foreign.poll() is None
+            assert all(pid not in {proc_a.pid, proc_b.pid} for pid in
+                       {int(label.split()[0]) for label in survivors})
+        finally:
+            foreign.kill()
 
 
 class TestCrossSessionMarkedSweep:

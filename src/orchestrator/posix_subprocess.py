@@ -417,7 +417,7 @@ async def _finish_process(
 ) -> None:
     try:
         if mark is not None:
-            terminated, survivors = await _sweep_marked_processes(mark, GRACE_PERIOD_SECONDS)
+            terminated, survivors = await _sweep_marked_processes([mark], GRACE_PERIOD_SECONDS)
             if session is not None:
                 session.leftovers.extend(terminated)
                 session.survivors.extend(survivors)
@@ -578,9 +578,15 @@ def _has_execution_mark(pid: int, needle: bytes) -> bool:
         return False
 
 
-async def _sweep_marked_processes(mark: str, grace: float) -> tuple[list[str], list[str]]:
-    """Use pidfds for both signals and for observing the actual exits."""
-    needle = os.fsencode(f"{EXECUTION_MARK_ENV}={mark}")
+async def _sweep_marked_processes(marks: Iterable[str], grace: float) -> tuple[list[str], list[str]]:
+    """Use pidfds for both signals and for observing the actual exits.
+
+    Terminates every same-user process whose environment bears any of
+    ``marks`` (a past execution's ``RALPH_EXECUTION_MARK``), including
+    processes that detached into their own session. A process without a
+    readable matching mark, or a recycled PID, is never signaled.
+    """
+    needles = [os.fsencode(f"{EXECUTION_MARK_ENV}={mark}") for mark in dict.fromkeys(marks)]
     poller = select.poll()
     targets: dict[int, tuple[int, str]] = {}
     kill_after: dict[int, float] = {}
@@ -594,6 +600,21 @@ async def _sweep_marked_processes(mark: str, grace: float) -> tuple[list[str], l
         except (ProcessLookupError, PermissionError):
             return
         signaled.add(fd)
+
+    def _has_any_mark(pid: int) -> bool:
+        try:
+            with open(f"/proc/{pid}/status", "rb") as handle:
+                uid = str(os.geteuid()).encode()
+                if not any(line.split()[1:3] == [uid, uid] for line in handle if line.startswith(b"Uid:")):
+                    return False
+        except OSError:
+            return False
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as handle:
+                env = handle.read().split(b"\x00")
+        except OSError:
+            return False
+        return any(needle in env for needle in needles)
 
     def discover() -> None:
         known = {pid for pid, _ in targets.values()}
@@ -610,7 +631,7 @@ async def _sweep_marked_processes(mark: str, grace: float) -> tuple[list[str], l
             try:
                 # Pin the identity before inspecting /proc. If the PID is
                 # reused during inspection, the fd still refers to the dead process.
-                if _has_execution_mark(pid, needle):
+                if _has_any_mark(pid):
                     targets[fd] = pid, _process_label(pid)
                     poller.register(fd, select.POLLIN)
                     send(fd, signal.SIGTERM)
@@ -637,7 +658,7 @@ async def _sweep_marked_processes(mark: str, grace: float) -> tuple[list[str], l
             for fd, due in list(kill_after.items()):
                 if now >= due:
                     del kill_after[fd]
-                    if _has_execution_mark(targets[fd][0], needle):
+                    if _has_any_mark(targets[fd][0]):
                         send(fd, signal.SIGKILL)
             if not targets or now >= deadline:
                 break

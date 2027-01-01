@@ -1627,6 +1627,7 @@ class RalphExecutionEngine:
             git_sha_before=git_sha_before,
             started_at=self._clock(),
             permission_mode=effective_mode.value if effective_mode is not None else None,
+            execution_mark=tmp.mark if tmp is not None else None,
         )
 
         runtime_dir = Path(tempfile.mkdtemp(prefix=f"ralph-exec-{request.execution_id}-"))

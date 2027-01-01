@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import logging
 import sqlite3
 import threading
 from dataclasses import dataclass, replace
@@ -95,6 +96,7 @@ from orchestrator.project_state import (
 from orchestrator.quota_manager import ProviderProbeError, QuotaManager, QuotaPolicy
 from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.ralph_execution_engine import RalphExecutionEngineError, validate_launchable_profiles
+from orchestrator.posix_subprocess import GRACE_PERIOD_SECONDS, _sweep_marked_processes
 from orchestrator.release import ReleaseGateStatus, ReleaseStore
 from orchestrator.release_manager import ReleaseManager
 from orchestrator.validation import DeliveryStage, ValidationStore
@@ -104,6 +106,8 @@ from orchestrator.updates import (
 from orchestrator.updates import check_updates as _check_updates
 from orchestrator.worker_health import WorkerHealth, WorkerPauseState, WorkerReactivationError
 from orchestrator.worker_registry import UnknownWorkerError, WorkerRegistry, WorkerRegistryError
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_CYCLES = 50
 RELEASE_FILENAME = "releases.sqlite3"
@@ -833,6 +837,33 @@ class OrchestratorEngine:
         except ProjectBusyError as exc:
             raise EngineError(str(exc)) from exc
 
+    def _sweep_leftover_marked_processes(self, runtime: ProjectRuntime) -> None:
+        """WI-PROC-02: at run start, once the project lock is obtained and
+        before any worker is launched, terminate and report same-user
+        processes still bearing the execution mark of a previous execution
+        of this project.
+
+        The execution store is per-project, so another project's marks are
+        never seen; at run start no run of this invocation is active yet, so
+        no active-run process is touched; only processes whose environment
+        bears a recorded mark are ever signaled. `status()`/`validate()` do
+        not call this, so they never stop anything.
+        """
+        marks = runtime.execution_store.list_execution_marks()
+        if not marks:
+            return
+        terminated, survivors = asyncio.run(_sweep_marked_processes(marks, GRACE_PERIOD_SECONDS))
+        if terminated:
+            logger.warning(
+                "WI-PROC-02: terminated %d leftover process(es) from a previous execution of this project: %s",
+                len(terminated), ", ".join(terminated[:10]),
+            )
+        if survivors:
+            logger.warning(
+                "WI-PROC-02: %d marked process(es) still alive after cleanup: %s",
+                len(survivors), ", ".join(survivors[:10]),
+            )
+
     def _run_locked(
         self, *, max_cycles: int, on_event: Callable[[EngineEvent], None] | None,
         interrupt: threading.Event | None,
@@ -852,6 +883,7 @@ class OrchestratorEngine:
                 runtime.bootstrap()
             except ConfigRuntimeConflictError as exc:
                 raise EngineError(str(exc)) from exc
+            self._sweep_leftover_marked_processes(runtime)
             try:
                 return self._drive(runtime, max_cycles=max_cycles, on_event=on_event, interrupt=interrupt)
             except GitGovernanceError as exc:

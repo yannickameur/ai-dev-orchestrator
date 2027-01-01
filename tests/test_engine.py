@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -1026,6 +1027,47 @@ class TestRun:
         assert result.cycles_run == 1
         assert result.all_terminal is True
         assert len(second_runner.calls) == 0
+
+    def test_run_sweeps_leftover_marked_processes_from_a_previous_run(self, tmp_path: Path) -> None:
+        """WI-PROC-02: engine.run() terminates same-user processes still
+        bearing a previous execution's mark at run start (after the lock,
+        before launching a worker) and never touches an unmarked process."""
+        from orchestrator.execution_store import ExecutionStore
+
+        config_path = _write_config(tmp_path)
+        runner = _ScriptedRalphRunner([
+            {"topic": "work.completed", "mutate": _commit_action("feature.py", "x = 1\n", "DEV A")},
+            {"topic": "work.completed"},
+        ])
+        engine = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": _FakeAdapter(available=True)},
+            subprocess_runner=runner,
+        )
+
+        #: A previous execution of this project left a marked process behind.
+        db_path = tmp_path / "state" / "executions.sqlite3"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        _fixed_now = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+        store = ExecutionStore(db_path, clock=lambda: _fixed_now)
+        store.create(
+            execution_id="exec-old", task_id="wi-99", worker_id="alice",
+            provider="anthropic", backend="claude_code", model="sonnet", role="developer",
+            execution_mark="mark-old",
+        )
+        store.close()
+
+        marked = subprocess.Popen(
+            ["sleep", "60"], env={**os.environ, "RALPH_EXECUTION_MARK": "mark-old"}, start_new_session=True,
+        )
+        foreign = subprocess.Popen(["sleep", "60"], env={}, start_new_session=True)
+        try:
+            result = engine.run()
+            assert result.all_terminal is True
+            assert marked.poll() is not None
+            assert foreign.poll() is None
+        finally:
+            foreign.kill()
+            foreign.wait()
 
     @pytest.mark.parametrize("legacy", [False, True])
     def test_refused_merge_is_readable_then_resumed_by_the_next_run(self, tmp_path: Path, monkeypatch, legacy) -> None:

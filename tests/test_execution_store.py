@@ -106,6 +106,36 @@ class TestCreateAndRead:
         assert fetched.role == "reviewer"
         assert fetched == record
 
+    def test_execution_mark_defaults_to_none(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        record = _create_running(store)
+        assert record.execution_mark is None
+        assert store.get("exec-001").execution_mark is None
+
+    def test_execution_mark_is_persisted_and_read_back(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        record = _create_running(store, execution_mark="mark-alpha")
+        assert record.execution_mark == "mark-alpha"
+        fetched = store.get("exec-001")
+        assert fetched.execution_mark == "mark-alpha"
+        assert fetched == record
+
+    def test_execution_mark_survives_reopening_the_store(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "executions.sqlite3"
+        store = ExecutionStore(db_path, clock=lambda: UTC_NOW)
+        _create_running(store, execution_mark="mark-beta")
+        store.close()
+
+        reopened = ExecutionStore(db_path, clock=lambda: UTC_NOW)
+        assert reopened.get("exec-001").execution_mark == "mark-beta"
+
+    def test_list_execution_marks_returns_only_recorded_marks(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        _create_running(store, execution_mark="mark-a")
+        _create_running(store, execution_id="exec-002", execution_mark=None)
+        _create_running(store, execution_id="exec-003", execution_mark="mark-b")
+        assert store.list_execution_marks() == ["mark-a", "mark-b"]
+
     def test_unknown_execution_raises(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
         with pytest.raises(UnknownExecutionError):
