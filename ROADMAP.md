@@ -260,6 +260,21 @@ Acceptance criteria:
 - Les processus d'un autre projet, d'un `run` encore actif ou sans marque ne sont jamais touchés. `status` et `validate` n'arrêtent rien.
 - `docs/PROJECT_CONFIG.md` (Private TMPDIR) et la limite `exec-tmp-isolation` de cette roadmap décrivent le nouveau comportement et ce qui reste hors de portée.
 
+#### WI-TESTS-03 — Les tests n'utilisent pas les réglages Git du poste
+
+Dependencies: WI-PROC-02
+Capabilities: development
+Instruction scope: backend
+
+Acceptance criteria:
+
+- Tous les dépôts Git créés par la suite de tests ignorent la configuration Git globale et système du poste, y compris dans les sous-processus lancés par les tests : ni ses hooks, ni son identité, ni ses alias ne s'y appliquent.
+- Un test place un hook global témoin qui échoue et constate qu'un commit dans un dépôt de test réussit sans l'exécuter. Il échoue sans la correction.
+- Le réglage est posé une seule fois, dans la préparation commune des tests, et l'environnement d'origine est rétabli à la fin.
+- Un test qui vérifie le comportement d'un hook ou d'une identité le configure lui-même dans son dépôt.
+- Le code du moteur, les hooks du poste, ceux du projet et les contrôles d'identité des vrais commits ne changent pas.
+- Aucun test n'est supprimé, ignoré ni allégé.
+
 ### QA
 
 #### QA-ENGINE — Full offline engine suite
