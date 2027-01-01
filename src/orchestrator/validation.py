@@ -699,10 +699,8 @@ async def _default_subprocess_runner(
     argv: Sequence[str], cwd: Path, timeout: float, *, tmp: ExecutionTmp | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Delegates to ``orchestrator.posix_subprocess.run_in_new_process_group``
-    (P18-03): the configured validation command (``pytest``/``ruff``/
-    ``npm``/...) — and any worker process it spawns, staying in the same
-    POSIX process group — is terminated as a whole on a real timeout or
-    an external cancellation (Ctrl+C), never just the direct child PID.
+    for the validation command and cleanup of its marked descendants,
+    including those that detach from its session.
     A real timeout is translated into this module's own
     ``ValidationTimeoutError``; an external cancellation
     (``asyncio.CancelledError``) is never caught here — it propagates

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -97,6 +98,12 @@ sys.exit(1)
 #: Like Ralph: one ``codex exec`` per iteration, whatever the previous one did.
 _FAKE_RALPH = """#!{python}
 import subprocess, time
+from pathlib import Path
+root = Path({root!r})
+if (root / "mode").read_text() == "refused":
+    child = subprocess.Popen(["sleep", "60"], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (root / "child.pid").write_text(str(child.pid))
 for _ in range(5):
     subprocess.run(["codex", "exec", "do it"], stdin=subprocess.DEVNULL, capture_output=True)
     time.sleep(0.3)
@@ -117,7 +124,22 @@ def fake_cli(tmp_path: Path, monkeypatch) -> Path:
         program.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
-    return tmp_path
+    try:
+        yield tmp_path
+    finally:
+        pidfile = tmp_path / "child.pid"
+        if pidfile.exists():
+            try:
+                fd = os.pidfd_open(int(pidfile.read_text()))
+            except ProcessLookupError:
+                pass
+            else:
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(fd)
 
 
 def _execute(root: Path, mode: str):
@@ -125,7 +147,7 @@ def _execute(root: Path, mode: str):
     workspace = root / "workspace"
     workspace.mkdir()
     store = ExecutionStore(root / "executions.sqlite3")
-    engine = RalphExecutionEngine(store, ralph_binary=str(root / "bin" / "fake-ralph"))
+    engine = RalphExecutionEngine(store, ralph_binary=str(root / "bin" / "fake-ralph"), tmp_base=root / "tmp")
     worker = Worker.with_single_profile(
         worker_id="victor", display_name="Victor", provider="openai", backend="codex",
         model="m", capabilities=frozenset({"developer"}),
@@ -148,6 +170,15 @@ class TestExecutionStopsAtTheFirstRefusal:
         assert result.record.status is ExecutionStatus.INTERRUPTED
         assert result.record.provider == "openai"
         assert (fake_cli / "codex.calls").read_text() == "x\n"
+        pid = (fake_cli / "child.pid").read_text()
+        stat = Path(f"/proc/{pid}/stat")
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except FileNotFoundError:
+            pass
+        else:
+            assert fields[0] == "Z"
+        assert any(f"{pid} sleep" in note for note in result.cleanup_notes)
         assert elapsed < 15
 
     def test_a_message_quoted_by_the_agent_triggers_nothing(self, fake_cli: Path) -> None:

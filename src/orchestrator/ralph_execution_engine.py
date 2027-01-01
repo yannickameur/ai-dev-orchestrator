@@ -1373,11 +1373,9 @@ async def _default_subprocess_runner(
     receives this extra ``env`` — it stays a plain 3-arg callable).
 
     Delegates the actual launch/wait/cleanup to
-    ``orchestrator.posix_subprocess.run_in_new_process_group`` (P18-03):
-    ``ralph`` — and any provider CLI it launches as a real child, staying
-    in the same POSIX process group — is terminated as a whole on a real
-    timeout or an external cancellation (Ctrl+C), never just the direct
-    ``ralph`` PID. A real timeout is translated into this module's own
+    ``orchestrator.posix_subprocess.run_in_new_process_group`` for Ralph
+    and cleanup of its marked descendants, including those that detach
+    from its session. A real timeout is translated into this module's own
     ``RalphTimeoutError``; an external cancellation
     (``asyncio.CancelledError``) is never caught here — it propagates
     unchanged to ``RalphExecutionEngine.execute``, which finalizes the
@@ -1652,6 +1650,8 @@ class RalphExecutionEngine:
                         if tmp is not None:
                             env.update(tmp.env())
                         timed = {"observation": request.observation} if request.observation is not None else {}
+                        if tmp is not None:
+                            timed.update(session=tmp.session, mark=tmp.mark)
                         if bridge is not None:
                             env["PATH"] = bridge.path_value()
                         on_output = observer
@@ -1696,9 +1696,6 @@ class RalphExecutionEngine:
                             except OSError as exc:
                                 raise LocalAdmissionError("inference supervisor could not start") from exc
                         else:
-                            if tmp is not None:
-                                timed["session"] = tmp.session
-                                timed["mark"] = tmp.mark  # every descendant inherits the execution mark (WI-PROC-01)
                             launch = _default_subprocess_runner(
                                 args, request.workspace, request.timeout_seconds, env=env,
                                 on_output=on_output, on_heartbeat=heartbeat, **timed,
@@ -1769,10 +1766,8 @@ class RalphExecutionEngine:
                 except asyncio.CancelledError:
                     # P18-03: an external cancellation (real Ctrl+C, via
                     # asyncio.run()'s own cancellation pass) — the
-                    # subprocess's whole process group is already
-                    # terminated by `_default_subprocess_runner`/
-                    # `run_in_new_process_group` before this exception
-                    # ever reaches here. Finalize exactly like a timeout
+                    # subprocess cleanup has already run before this
+                    # exception reaches here. Finalize exactly like a timeout
                     # (never RUNNING, never a fabricated SUCCEEDED) but
                     # re-raise — never return an ExecutionResult: the
                     # caller (MVPManager) must see the real cancellation

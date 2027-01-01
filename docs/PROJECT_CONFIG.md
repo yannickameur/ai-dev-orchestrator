@@ -364,13 +364,15 @@ on disk rather than a memory-backed `/tmp`). A command that sets `TMPDIR`
 itself, for example `["env", "TMPDIR=/srv/scratch", "make", "test"]`, keeps
 its value.
 
-When it ends, processes still alive in the session the engine launched are
-reported and terminated, so a build daemon started by a command does not
-outlive it. The private directory is then removed. It is kept, and reported,
-when a session process survives or it cannot be removed. The engine never
-purges, ages out or pattern-deletes anything, and symlinks are not followed.
-A cleanup problem is logged, appended to the command's stderr or emitted as
-`execution.cleanup`; it never changes a verdict.
+Each execution passes a unique environment mark to its descendants. On Linux,
+cleanup checks for that mark on processes run by the same user, including
+processes launched in another session or through systemd with the mark.
+Cleanup uses process descriptors to send SIGTERM and then SIGKILL after a
+bounded wait. This protects against PID reuse. A missing mark or unreadable
+environment prevents signaling. The private directory is kept when a process
+survives or cleanup cannot be verified. Cleanup reports appear in the log,
+the command's stderr or the `execution.cleanup` event. The execution verdict
+is preserved.
 
 A Python script that fails under Ubuntu's crash hook (Apport) does not raise a
 desktop alert: `APPORT_REPORT_DIR` points into the private directory, and each
@@ -378,10 +380,9 @@ report becomes one warning through the same channels, for example
 `WI-1, Victor, execution 2fa6…: script crashed at 2026-12-31T11:45:34+01:00: /var/tmp/check.py line 39: AssertionError: …`.
 A crash of a compiled program is still handled by the system.
 
-Limits: a process that moved to another session (`setsid`) is neither seen nor
-terminated, and a tool that ignores `TMPDIR` writes where it likes. Unix socket
-paths are limited to about 107 bytes: set a short `execution.tmp_dir` if a tool
-creating sockets under `TMPDIR` fails on a long state path.
+A tool can write outside `TMPDIR`. Unix socket paths are limited to about
+107 bytes. Set a short `execution.tmp_dir` if a tool creating sockets under
+`TMPDIR` fails on a long state path.
 
 ## DEV time budget
 

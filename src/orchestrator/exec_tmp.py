@@ -1,8 +1,8 @@
 """One private ``TMPDIR`` per governed execution (QA command or worker).
 
 The engine removes only the directory it created itself, and only once no
-process of the launched session is alive. Nothing else is ever scanned, aged
-out or deleted; anything that cannot be removed is kept and reported.
+process of the launched session or marked descendant is known to be alive.
+Anything that cannot be removed is kept and reported.
 
 A throwaway script that fails makes Ubuntu's Python crash hook (Apport) write a
 report to ``/var/crash``, which pops up a desktop alert. ``APPORT_REPORT_DIR``
@@ -17,12 +17,11 @@ import re
 import shutil
 import stat
 import tempfile
-import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
-from orchestrator.posix_subprocess import SessionReport
+from orchestrator.posix_subprocess import EXECUTION_MARK_ENV, SessionReport
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +61,7 @@ class ExecutionTmp:
         #: Unique mark of this execution, transmitted to every descendant via
         #: the environment so processes that detached into another session can
         #: still be found and terminated at the end of the execution (WI-PROC-01).
-        self.mark = f"{os.getpid()}-{time.time_ns()}-{uuid.uuid4().hex}"
+        self.mark = uuid.uuid4().hex
         self._crash_dir = self.path / "crash"
         #: Who the logged notes are about: WorkItem, worker or check, run.
         self._context = f"{context}: " if context else ""
@@ -77,7 +76,7 @@ class ExecutionTmp:
             #: Every descendant inherits this mark; the end-of-execution sweep
             #: terminates every same-user process that still bears it, even
             #: outside the launched session (WI-PROC-01).
-            "RALPH_EXECUTION_MARK": self.mark,
+            EXECUTION_MARK_ENV: self.mark,
         }
 
     def close(self) -> tuple[str, ...]:
@@ -85,10 +84,15 @@ class ExecutionTmp:
         notes = self._crash_notes()
         if self.session.leftovers:
             notes.append(
-                f"terminated {len(self.session.leftovers)} process(es) left in the session: "
+                f"terminated {len(self.session.leftovers)} process(es) left by the execution: "
                 + ", ".join(self.session.leftovers[:10])
             )
-        problem = self.keep_reason or self._remove()
+        if self.session.survivors:
+            notes.append(
+                f"{len(self.session.survivors)} marked process(es) still alive after cleanup: "
+                + ", ".join(self.session.survivors[:10])
+            )
+        problem = self.keep_reason or self.session.cleanup_error or self._remove()
         if problem is not None:
             notes.append(f"TMPDIR kept at {self.path}: {problem}")
         for note in notes:
@@ -103,6 +107,8 @@ class ExecutionTmp:
             return [f"crash reports could not be read ({type(exc).__name__})"]
 
     def _remove(self) -> str | None:
+        if self.session.survivors:
+            return "marked processes are still alive"
         if self.session.alive():
             return "processes of the session are still alive"
         try:

@@ -9,12 +9,16 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from orchestrator import local_inference, posix_subprocess
+from orchestrator.execution_policy import ExecutionPermissionMode
 from orchestrator.exec_tmp import ExecutionTmp
 from orchestrator.execution_store import ExecutionStore
+from orchestrator.local_inference import LocalAdmission, LocalInferenceSupervisor
 from orchestrator.project_config import InvalidProjectConfigError, ProjectConfig
 from orchestrator.ralph_execution_engine import ExecutionRequest, RalphExecutionEngine
 from orchestrator.validation import (
@@ -24,7 +28,7 @@ from orchestrator.validation import (
     ValidationStatus,
     ValidationStore,
 )
-from orchestrator.worker_selector import Worker
+from orchestrator.worker_selector import LocalQualification, Worker, WorkerResponsibility
 
 #: Starts a detached-output background child, records its pid and TMPDIR, then exits.
 _BACKGROUND = (
@@ -77,13 +81,14 @@ def test_leftover_process_is_reported_and_terminated_foreign_one_survives(tmp_pa
         assert foreign.poll() is None
         assert Path(tmpdir).parent == tmp_path / "base"
         assert not Path(tmpdir).exists()
-        assert f"terminated 1 process(es) left in the session: {pid} " in result.stderr
+        assert f"terminated 1 process(es) left by the execution: {pid} " in result.stderr
     finally:
         foreign.kill()
         foreign.wait()
 
 
-def test_detached_child_is_terminated_via_the_execution_mark(tmp_path):
+@pytest.mark.parametrize("resists", [False, True])
+def test_detached_child_is_terminated_via_the_execution_mark(tmp_path, monkeypatch, resists):
     """WI-PROC-01: a QA command that spawns a detached grandchild (setsid)
     still leaves no process behind — the grandchild inherits the execution
     mark through the environment and is terminated at the end of the run."""
@@ -92,28 +97,42 @@ def test_detached_child_is_terminated_via_the_execution_mark(tmp_path):
     _DETACHED = (
         "import os, subprocess, sys\n"
         "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
-        " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+        " stdin=subprocess.DEVNULL, start_new_session=True)\n"
         "open(sys.argv[1], 'w').write(f'{grandchild.pid}\\n{os.environ[\"TMPDIR\"]}')\n"
+        "print('command finished')\n"
         "sys.exit(0)\n"
     )
     record = tmp_path / "record"
+    if resists:
+        def deny_signal(*args):
+            raise PermissionError
+
+        monkeypatch.setattr(posix_subprocess, "GRACE_PERIOD_SECONDS", 0.1)
+        monkeypatch.setattr(signal, "pidfd_send_signal", deny_signal)
     try:
         result = _run(
             _runner(tmp_path),
-            _command(sys.executable, "-c", _DETACHED, str(record)),
+            _command(sys.executable, "-c", _DETACHED, str(record), timeout=1.5),
             tmp_path,
         )
         pid, tmpdir = record.read_text().split("\n")
         assert result.status is ValidationStatus.PASSED
-        time.sleep(0.3)  # let signal delivery/teardown settle
-        assert not _alive(int(pid))
-        assert not Path(tmpdir).exists()
+        assert result.stdout == "command finished\n"
+        if resists:
+            assert _alive(int(pid))
+            assert f"still alive after cleanup: {pid} " in result.stderr
+            assert f"TMPDIR kept at {tmpdir}" in result.stderr
+            assert Path(tmpdir).exists()
+        else:
+            assert not _alive(int(pid))
+            assert f"left by the execution: {pid} " in result.stderr
+            assert not Path(tmpdir).exists()
     finally:
         # Defensive: never leave the grandchild behind if the sweep missed it.
-        try:
-            os.kill(int(pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        if record.exists():
+            pid = int(record.read_text().splitlines()[0])
+            if _alive(pid):
+                os.kill(pid, signal.SIGKILL)
 
 
 def test_preexisting_directory_and_outward_symlink_are_left_intact(tmp_path):
@@ -147,6 +166,23 @@ def test_timeout_removes_the_private_directory(tmp_path):
 
     assert result.status is ValidationStatus.TIMEOUT
     assert list((tmp_path / "base").iterdir()) == []
+
+
+def test_unavailable_process_scan_is_reported_without_changing_the_qa_result(tmp_path, monkeypatch):
+    original_listdir = os.listdir
+
+    def listdir(path):
+        if path == "/proc":
+            raise PermissionError
+        return original_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    result = _run(_runner(tmp_path), _command(sys.executable, "-c", "print('OK')"), tmp_path)
+
+    assert result.status is ValidationStatus.PASSED
+    assert result.stdout == "OK\n"
+    [kept] = list((tmp_path / "base").iterdir())
+    assert f"TMPDIR kept at {kept}: process cleanup failed (PermissionError)" in result.stderr
 
 
 def test_cancellation_removes_the_private_directory_and_ends_the_session(tmp_path):
@@ -229,6 +265,64 @@ def test_env_contains_a_unique_execution_mark_per_instance(tmp_path):
         second.close()
 
 
+def test_supervised_local_worker_cleans_marked_processes_outside_the_launcher_session(tmp_path, monkeypatch):
+    instructions = tmp_path / "instructions"
+    instructions.touch()
+    (tmp_path / "config.toml").write_text(f'model_instructions_file = "{instructions}"\n')
+    binary = Path(sys.executable)
+    supervisor = LocalInferenceSupervisor(
+        runtime_id="test", model_store=tmp_path, ollama=binary, ollama_sha256="pin",
+        codex=binary, codex_sha256="pin", codex_home=tmp_path, codex_config_sha256="pin",
+        codex_instructions_sha256="pin", ralph_sha256="pin", context_window=1024, gpu=False, reserve_bytes=1,
+    )
+    monkeypatch.setattr(LocalInferenceSupervisor, "_check", lambda *_: (tmp_path, b"{}", 10))
+    monkeypatch.setattr(local_inference, "_sha", lambda _: "pin")
+    monkeypatch.setattr(local_inference, "_control", lambda *_: None)
+    record = tmp_path / "process"
+    launcher = tmp_path / "systemd-run"
+    launcher.write_text(
+        f"#!{binary}\n"
+        "import os, sys, subprocess\nfrom pathlib import Path\n"
+        "env = {'PATH': os.defpath}\n"
+        "env.update(arg.removeprefix('--setenv=').split('=', 1)"
+        "           for arg in sys.argv if arg.startswith('--setenv='))\n"
+        "assert os.environ['RALPH_EXECUTION_MARK'] == env['RALPH_EXECUTION_MARK']\n"
+        "child = subprocess.Popen(['sleep', '60'], env=env, start_new_session=True,"
+        " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"Path({str(record)!r}).write_text(str(child.pid))\n"
+        "Path(sys.argv[-1]).with_name('supervision-complete').write_text('0')\n"
+    )
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    worker = Worker.with_single_profile(
+        worker_id="local", display_name="Local", provider="ollama", backend="codex",
+        model="qwen3.5:9b", capabilities={"developer"},
+    )
+    role = WorkerResponsibility.DEV
+    qualification = LocalQualification("test", "0" * 64, "test", frozenset({role}), frozenset(), frozenset(), 1024, 8, 5)
+    profile = replace(worker.profile(), local_qualification=qualification)
+    admission = LocalAdmission(supervisor, profile, "wi-1", role)
+    worker = replace(worker, profiles=(profile,), local_admission=admission)
+    engine = RalphExecutionEngine(
+        ExecutionStore(tmp_path / "executions.sqlite3"), ralph_binary=str(binary),
+        permission_mode=ExecutionPermissionMode.STANDARD, tmp_base=tmp_path / "base",
+        local_supervisor=supervisor,
+    )
+    try:
+        result = asyncio.run(engine.execute(ExecutionRequest(
+            execution_id="exec-1", task_id="wi-1", worker=worker, role="developer", workspace=tmp_path,
+            instructions="Test.", initial_event_topic="work.start", model=profile.model,
+            success_topics=frozenset({"work.completed"}), failure_topics=frozenset({"work.failed"}),
+            timeout_seconds=5, local_responsibility=role,
+        )))
+        pid = int(record.read_text())
+        assert not _alive(pid)
+        assert any(f"left by the execution: {pid} " in note for note in result.cleanup_notes)
+    finally:
+        if record.exists() and _alive(pid := int(record.read_text())):
+            os.kill(pid, signal.SIGKILL)
+
+
 def test_directory_is_kept_while_a_session_process_lives_or_once_replaced(tmp_path):
     tmp = ExecutionTmp(tmp_path / "base")
     survivor = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
@@ -303,7 +397,7 @@ def test_worker_execution_gets_a_private_tmpdir_and_leaves_no_process(tmp_path):
     assert not Path(tmpdir).exists()
     assert not _alive(int(pid))
     [note] = result.cleanup_notes
-    assert note.startswith(f"terminated 1 process(es) left in the session: {pid} ")
+    assert note.startswith(f"terminated 1 process(es) left by the execution: {pid} ")
 
 
 #: Writes the report Ubuntu's Python crash hook writes for a failing script.

@@ -12,6 +12,8 @@ no Windows support is claimed anywhere in this project.
 from __future__ import annotations
 
 import asyncio
+import builtins
+import io
 import os
 import signal
 import subprocess
@@ -22,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from orchestrator import posix_subprocess as posix
 from orchestrator.posix_subprocess import SubprocessInactivityError, run_in_new_process_group, partial_output
 
 # A shell that backgrounds a real child (`sleep`), records its PID, then
@@ -547,7 +550,8 @@ class TestActivityProbe:
 
 
 class TestPartialOutput:
-    def test_a_timeout_carries_what_was_written_including_on_sigterm(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("marked", [False, True])
+    def test_a_timeout_carries_what_was_written_including_on_sigterm(self, tmp_path: Path, marked) -> None:
         script = (
             "import signal, sys, time\n"
             "def stop(*_):\n"
@@ -560,7 +564,8 @@ class TestPartialOutput:
             "time.sleep(60)\n"
         )
         with pytest.raises(asyncio.TimeoutError) as caught:
-            asyncio.run(run_in_new_process_group([sys.executable, "-c", script], tmp_path, 1.0))
+            mark = uuid.uuid4().hex if marked else None
+            asyncio.run(run_in_new_process_group([sys.executable, "-c", script], tmp_path, 1.0, mark=mark))
         stdout, stderr = partial_output(caught.value)
         assert stdout == b"started\nno newlinestopping\n"
         assert stderr == b"warning\n"
@@ -606,99 +611,252 @@ def _read_detached_pid(pidfile: Path) -> int:
     return int(pidfile.read_text().strip())
 
 
+def _pid_running(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    return stat[stat.rfind(")") + 2] != "Z"
+
+
+@pytest.fixture
+def detached_pidfile(tmp_path):
+    pidfile = tmp_path / "detached.pid"
+    try:
+        yield pidfile
+    finally:
+        if pidfile.exists():
+            lines = pidfile.read_text().splitlines()
+            for line in lines:
+                try:
+                    fd = os.pidfd_open(int(line))
+                except ProcessLookupError:
+                    continue
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(fd)
+
+
+def test_monitoring_exception_does_not_leave_marked_processes(tmp_path, monkeypatch, detached_pidfile):
+    mark = uuid.uuid4().hex
+    script = _DETACHED_GRANDCHILD.replace(
+        "str(grandchild.pid)", "f'{os.getpid()}\\n{grandchild.pid}'",
+    ).replace("sys.exit(0)", "import time; time.sleep(10)")
+
+    async def broken_monitor(*args):
+        async with asyncio.timeout(3):
+            while not detached_pidfile.exists() or not detached_pidfile.read_text():
+                await asyncio.sleep(0.01)
+        raise RuntimeError("pipe monitor failed")
+
+    monkeypatch.setattr(posix, "_communicate_observed", broken_monitor)
+    with pytest.raises(RuntimeError, match="pipe monitor failed"):
+        asyncio.run(run_in_new_process_group(
+            [sys.executable, "-c", script, str(detached_pidfile)], tmp_path, 5,
+            env=_marked_env(mark), mark=mark,
+        ))
+    parent, child = map(int, detached_pidfile.read_text().splitlines())
+    assert not _pid_running(parent)
+    assert not _pid_running(child)
+
+
+@pytest.mark.parametrize("ineligible", ["unmarked", "unreadable", "other_user"])
+def test_same_session_cleanup_requires_a_readable_matching_mark(tmp_path, monkeypatch, detached_pidfile, ineligible):
+    mark = uuid.uuid4().hex
+    pidfile = detached_pidfile
+    script = _DETACHED_GRANDCHILD.replace("start_new_session=True", "env=" + (
+        "{k: v for k, v in os.environ.items() if k != 'RALPH_EXECUTION_MARK'}"
+        if ineligible == "unmarked" else "os.environ"
+    ))
+    original_open = builtins.open
+
+    def open_environ(path, *args, **kwargs):
+        if pidfile.exists():
+            proc = f"/proc/{_read_detached_pid(pidfile)}"
+            if ineligible == "unreadable" and path == f"{proc}/environ":
+                raise PermissionError
+            if ineligible == "other_user" and path == f"{proc}/status":
+                uid = os.geteuid() + 1
+                return io.BytesIO(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n".encode())
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", open_environ)
+    asyncio.run(run_in_new_process_group(
+        [sys.executable, "-c", script, str(pidfile)], tmp_path, 5,
+        env=_marked_env(mark), mark=mark,
+    ))
+    assert _pid_running(_read_detached_pid(pidfile))
+
+
+def test_sweep_never_signals_a_recycled_process_number(monkeypatch):
+    mark = uuid.uuid4().hex
+    with subprocess.Popen(["sleep", "60"], env=_marked_env(mark), start_new_session=True) as marked:
+        try:
+            with subprocess.Popen(["sleep", "60"], env={}, start_new_session=True) as foreign:
+                try:
+                    original_label = posix._process_label
+                    original_kill = os.kill
+                    misdirected = []
+
+                    def recycle(pid):
+                        if pid == marked.pid and marked.poll() is None:
+                            marked.kill()
+                            marked.wait(timeout=5)
+                        return original_label(pid)
+
+                    def kill_by_number(pid, sig):
+                        if pid == marked.pid and marked.returncode is not None:
+                            misdirected.append((foreign.pid, sig))
+                        else:
+                            original_kill(pid, sig)
+
+                    monkeypatch.setattr(posix, "_process_label", recycle)
+                    monkeypatch.setattr(os, "kill", kill_by_number)
+                    asyncio.run(posix._sweep_marked_processes(mark, 0.1))
+                    assert marked.poll() == -signal.SIGKILL
+                    assert misdirected == []
+                    assert _pid_alive(foreign.pid) and foreign.poll() is None
+                finally:
+                    foreign.kill()
+        finally:
+            marked.kill()
+
+
 class TestCrossSessionMarkedSweep:
     """WI-PROC-01: descendants that detached into their own session still
     bear the mark and are terminated at the end of the execution."""
 
     def test_detached_descendant_bearing_the_mark_is_terminated_on_normal_completion(
-        self, tmp_path: Path,
+        self, tmp_path: Path, detached_pidfile,
     ) -> None:
         mark = "wi-p1-" + uuid.uuid4().hex
-        pidfile = tmp_path / "detached.pid"
+        pidfile = detached_pidfile
         code, _, _ = asyncio.run(run_in_new_process_group(
             [sys.executable, "-c", _DETACHED_GRANDCHILD, str(pidfile)], tmp_path, 10,
             env=_marked_env(mark), mark=mark,
         ))
         assert code == 0
         pid = _read_detached_pid(pidfile)
-        time.sleep(0.3)  # let signal delivery/teardown settle
-        assert not _pid_alive(pid)
+        assert not _pid_running(pid)
 
-    def test_detached_descendant_is_terminated_on_timeout(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("inactive", [False, True])
+    def test_detached_descendant_is_terminated_on_timeout(self, tmp_path: Path, detached_pidfile, inactive) -> None:
         mark = "wi-p1-" + uuid.uuid4().hex
-        pidfile = tmp_path / "detached.pid"
+        pidfile = detached_pidfile
         script = (
             _DETACHED_GRANDCHILD.replace("import os, subprocess, sys\n", "import os, subprocess, sys, time\n")
             .replace("sys.exit(0)", "time.sleep(30)")
         )
-        with pytest.raises(asyncio.TimeoutError):
+        error = SubprocessInactivityError if inactive else asyncio.TimeoutError
+        with pytest.raises(error) as caught:
             asyncio.run(run_in_new_process_group(
-                [sys.executable, "-c", script, str(pidfile)], tmp_path, 0.5,
+                [sys.executable, "-c", script, str(pidfile)], tmp_path, 5 if inactive else 0.5,
+                inactivity_timeout=0.5 if inactive else None,
                 env=_marked_env(mark), mark=mark,
             ))
+        assert type(caught.value) is error
         pid = _read_detached_pid(pidfile)
-        time.sleep(0.3)
-        assert not _pid_alive(pid)
+        assert not _pid_running(pid)
 
-    def test_detached_descendant_is_terminated_on_cancellation(self, tmp_path: Path) -> None:
+    def test_detached_descendant_is_terminated_on_repeated_cancellation(
+        self, tmp_path: Path, detached_pidfile, monkeypatch,
+    ) -> None:
+        monkeypatch.setattr(posix, "GRACE_PERIOD_SECONDS", 0.4)
         mark = "wi-p1-" + uuid.uuid4().hex
-        pidfile = tmp_path / "detached.pid"
+        pidfile = detached_pidfile
+        term_file = tmp_path / "term"
+        late_term_file = tmp_path / "late-term"
+        late_child = (
+            "import signal, sys, time\n"
+            "def on_term(*_):\n"
+            "    time.sleep(0.1)\n"
+            f"    open({str(late_term_file)!r}, 'w').close()\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})\n"
+            "time.sleep(60)\n"
+        )
+        child = (
+            "import signal, subprocess, sys, time\n"
+            "def on_term(*_):\n"
+            "    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n"
+            f"    late = subprocess.Popen([sys.executable, '-c', {late_child!r}], start_new_session=True)\n"
+            f"    with open({str(pidfile)!r}, 'a') as pids: pids.write(f'\\n{{late.pid}}')\n"
+            f"    open({str(term_file)!r}, 'w').close()\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})\n"
+            "time.sleep(60)\n"
+        )
+        script = _DETACHED_GRANDCHILD.replace(
+            "'import time; time.sleep(60)'", repr(child),
+        ).replace(
+            "import os, subprocess, sys\n",
+            "import os, signal, subprocess, sys\nsignal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n",
+        )
 
         async def _drive() -> None:
             task = asyncio.ensure_future(run_in_new_process_group(
-                [sys.executable, "-c", _DETACHED_GRANDCHILD, str(pidfile)], tmp_path, 30,
+                [sys.executable, "-c", script, str(pidfile)], tmp_path, 10,
                 env=_marked_env(mark), mark=mark,
             ))
-            for _ in range(100):
-                if pidfile.exists():
-                    break
-                await asyncio.sleep(0.02)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            try:
+                async with asyncio.timeout(3):
+                    while not term_file.exists():
+                        await asyncio.sleep(0.01)
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
 
         asyncio.run(_drive())
-        pid = _read_detached_pid(pidfile)
-        time.sleep(0.3)
-        assert not _pid_alive(pid)
+        child_pid, late_pid = map(int, pidfile.read_text().splitlines())
+        assert not _pid_running(child_pid)
+        assert not _pid_running(late_pid)
+        assert late_term_file.exists()
 
-    def test_foreign_process_with_a_different_mark_survives(self, tmp_path: Path) -> None:
+    def test_foreign_process_with_a_different_mark_survives(self, tmp_path: Path, detached_pidfile) -> None:
         """Only processes bearing this execution's mark are stopped: a process
         carrying another mark is never touched."""
-        foreign_mark = "foreign-" + uuid.uuid4().hex
+        mark = "wi-p1-" + uuid.uuid4().hex
+        foreign_mark = f"{mark}-different"
         foreign = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env={**os.environ, "RALPH_EXECUTION_MARK": foreign_mark},
         )
-        pidfile = tmp_path / "detached.pid"
+        pidfile = detached_pidfile
         try:
-            mark = "wi-p1-" + uuid.uuid4().hex
             asyncio.run(run_in_new_process_group(
                 [sys.executable, "-c", _DETACHED_GRANDCHILD, str(pidfile)], tmp_path, 10,
                 env=_marked_env(mark), mark=mark,
             ))
-            time.sleep(0.3)
             assert foreign.poll() is None  # still alive: another mark
         finally:
             foreign.kill()
             foreign.wait()
 
-    def test_unmarked_foreign_process_survives(self, tmp_path: Path) -> None:
+    def test_unmarked_foreign_process_survives(self, tmp_path: Path, detached_pidfile) -> None:
         """A process without the mark is never stopped, even though it runs
         under the same user as the execution."""
         foreign = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        pidfile = tmp_path / "detached.pid"
+        pidfile = detached_pidfile
         try:
             mark = "wi-p1-" + uuid.uuid4().hex
             asyncio.run(run_in_new_process_group(
                 [sys.executable, "-c", _DETACHED_GRANDCHILD, str(pidfile)], tmp_path, 10,
                 env=_marked_env(mark), mark=mark,
             ))
-            time.sleep(0.3)
             assert foreign.poll() is None  # still alive: no mark at all
         finally:
             foreign.kill()

@@ -34,6 +34,7 @@ import asyncio
 import codecs
 import logging
 import os
+import select
 import signal
 import threading
 import time
@@ -87,8 +88,10 @@ class SessionReport:
     """What ``run_in_new_process_group`` observed about the session it launched."""
 
     sid: int | None = None
-    #: ``"pid name"`` of each process still alive after the command finished.
+    #: ``"pid name"`` of processes terminated during marked cleanup.
     leftovers: list[str] = field(default_factory=list)
+    survivors: list[str] = field(default_factory=list)
+    cleanup_error: str | None = None
 
     def alive(self) -> list[int]:
         return [] if self.sid is None else _session_members(self.sid)
@@ -251,16 +254,9 @@ async def run_in_new_process_group(
     ``stdout``/``stderr`` are the complete captures, identical to the
     no-callback path.
 
-    Once the command has finished, whatever it left running in its session is
-    reported (``session.leftovers``) and terminated the same way.
-
-    Known limitation, not hidden: this terminates every process that
-    stayed in the launched session, including descendants that moved
-    into their own process group (as ``ralph`` and provider CLIs do). A
-    descendant that detaches into a new session (``setsid``) is outside
-    it and outside this project's control — ``ralph``/a provider CLI are
-    external binaries already treated as such elsewhere in this
-    codebase.
+    In a marked execution, cleanup only signals same-user processes with a
+    readable matching mark, including processes that left the session.
+    Unmarked callers retain session-based cleanup.
 
     Four notions are kept apart here, never merged:
 
@@ -287,26 +283,31 @@ async def run_in_new_process_group(
         raise ValueError("probe_interval must be positive")
     if extension is not None and inactivity_timeout is None:
         raise ValueError("extension requires inactivity_timeout")
-    process = await asyncio.create_subprocess_exec(
-        *argv, cwd=str(cwd), env=dict(env) if env is not None else None,
-        stdin=asyncio.subprocess.DEVNULL,  # `codex exec` waits for the end of an inherited one
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    if session is not None:
-        session.sid = process.pid
+    process = communication = completion = failure = None
     captured = (bytearray(), bytearray())
-    started = time.monotonic()
-    output_activity = [started]
-    communication = asyncio.create_task(_communicate_observed(
-        process, captured, on_output, on_heartbeat, heartbeat_interval, output_activity,
-    ))
+    child_env = dict(env) if env is not None else None
+    if mark is not None:
+        child_env = {**(os.environ if child_env is None else child_env), EXECUTION_MARK_ENV: mark}
     try:
+        process = await asyncio.create_subprocess_exec(
+            *argv, cwd=str(cwd), env=child_env,
+            stdin=asyncio.subprocess.DEVNULL,  # `codex exec` waits for the end of an inherited one
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        if session is not None:
+            session.sid = process.pid
+        started = time.monotonic()
+        output_activity = [started]
+        communication = asyncio.create_task(_communicate_observed(
+            process, captured, on_output, on_heartbeat, heartbeat_interval, output_activity,
+        ))
+        completion = communication if mark is None else asyncio.create_task(_wait_for_leader(process, communication))
         if inactivity_timeout is None:
-            done, _ = await asyncio.wait({communication}, timeout=timeout)
+            done, _ = await asyncio.wait({completion}, timeout=timeout)
             if not done:
                 raise asyncio.TimeoutError
-            stdout, stderr = communication.result()
+            completion.result()
         else:
             deadline = started + timeout
             probe_state = _ProbeState(activity_probe) if activity_probe is not None else None
@@ -317,6 +318,9 @@ async def run_in_new_process_group(
             checkpoint = max(started, deadline - extension.seconds) if extension is not None else None
             while True:
                 now = time.monotonic()
+                if mark is not None and completion.done():
+                    completion.result()
+                    break
                 if (
                     probe_state is not None and now >= next_probe
                     and now < min(deadline, output_activity[0] + inactivity_timeout)
@@ -334,7 +338,7 @@ async def run_in_new_process_group(
                     await _check_progress(extension, output_activity[0] + inactivity_timeout - now)
                     continue  # re-read the clock: the check takes time
                 if now >= deadline:
-                    if extension is not None and not communication.done() and process.returncode is None:
+                    if extension is not None and not completion.done() and process.returncode is None:
                         if now >= output_activity[0] + inactivity_timeout:
                             raise SubprocessInactivityError
                         reason = "max_extensions"
@@ -344,10 +348,10 @@ async def run_in_new_process_group(
                                 extension, output_activity[0] + inactivity_timeout - now,
                             )
                             # The check took time: re-read the process, then the clock.
-                            if process.returncode is not None and not communication.done():
-                                await asyncio.wait({communication}, timeout=1.0)
-                            if communication.done():  # finished meanwhile: keep its result
-                                stdout, stderr = communication.result()
+                            if process.returncode is not None and not completion.done():
+                                await asyncio.wait({completion}, timeout=1.0)
+                            if completion.done():  # finished meanwhile: keep its result
+                                completion.result()
                                 break
                             now = time.monotonic()
                             if now >= output_activity[0] + inactivity_timeout:
@@ -362,8 +366,8 @@ async def run_in_new_process_group(
                     raise asyncio.TimeoutError
                 if now >= output_activity[0] + inactivity_timeout:
                     raise SubprocessInactivityError
-                if communication.done():
-                    stdout, stderr = communication.result()
+                if completion.done():
+                    completion.result()
                     break
                 wake = min(deadline, output_activity[0] + inactivity_timeout)
                 if checkpoint is not None:
@@ -378,42 +382,85 @@ async def run_in_new_process_group(
                 if probe_state is not None:
                     wake = min(wake, next_probe)
                 try:
-                    await asyncio.wait_for(asyncio.shield(communication), max(wake - now, 0.001))
+                    await asyncio.wait_for(asyncio.shield(completion), max(wake - now, 0.001))
                 except asyncio.TimeoutError:
                     continue
-        if not await _session_ended(process, process.pid, _LEFTOVER_GRACE_SECONDS):
-            leftovers = [_process_label(pid) for pid in _session_members(process.pid)]
-            logger.warning("terminating %d process(es) left in the session", len(leftovers))
-            if session is not None:
-                session.leftovers.extend(leftovers)
-            await _terminate_process_group(process)
-        # Descendants that detached into their own session (setsid) are not in
-        # the launched session but still inherit the mark: sweep every same-user
-        # process that bears it, at the end of any execution (normal, timeout,
-        # inactivity, cancellation), and terminate them the same way.
+    except BaseException as exc:
+        failure = exc
+        if isinstance(exc, SubprocessInactivityError) and communication is not None:
+            exc.produced_output = output_activity[0] != started
+        raise
+    finally:
+        cleanup = asyncio.create_task(_finish_process(
+            process, communication, completion, mark, session, failed=failure is not None,
+        ))
+        cancelled = None
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        interrupted = cancelled or failure
+        if isinstance(interrupted, (asyncio.TimeoutError, asyncio.CancelledError)):
+            interrupted.partial_output = (bytes(captured[0]), bytes(captured[1]))
+        if cancelled is not None:
+            raise cancelled
+    stdout, stderr = (
+        (bytes(captured[0]), bytes(captured[1])) if communication.cancelled() else communication.result()
+    )
+    return process.returncode, stdout, stderr
+
+
+async def _finish_process(
+    process: asyncio.subprocess.Process | None, communication: asyncio.Task | None, completion: asyncio.Task | None,
+    mark: str | None, session: SessionReport | None, *, failed: bool,
+) -> None:
+    try:
         if mark is not None:
-            terminated = await _sweep_marked_processes(mark, GRACE_PERIOD_SECONDS)
+            terminated, survivors = await _sweep_marked_processes(mark, GRACE_PERIOD_SECONDS)
             if session is not None:
                 session.leftovers.extend(terminated)
-    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-        if isinstance(exc, SubprocessInactivityError):
-            exc.produced_output = output_activity[0] != started
-        # The pipes are still read while the session ends, so that what it
-        # wrote, including on SIGTERM, is not lost.
-        await _terminate_process_group(process)
-        if mark is not None:
-            try:
-                terminated = await _sweep_marked_processes(mark, GRACE_PERIOD_SECONDS)
+                session.survivors.extend(survivors)
+        elif process is not None:
+            if failed:
+                await _terminate_process_group(process)
+            elif not await _session_ended(process, process.pid, _LEFTOVER_GRACE_SECONDS):
+                leftovers = [_process_label(pid) for pid in _session_members(process.pid)]
+                logger.warning("terminating %d process(es) left in the session", len(leftovers))
                 if session is not None:
-                    session.leftovers.extend(terminated)
-            except Exception:  # never mask the timeout or the cancellation
-                logger.warning("marked-process sweep failed; ignored")
-        await asyncio.wait({communication}, timeout=_PARTIAL_DRAIN_SECONDS)
-        communication.cancel()
-        await asyncio.gather(communication, return_exceptions=True)
-        exc.partial_output = (bytes(captured[0]), bytes(captured[1]))
-        raise
-    return process.returncode, stdout, stderr
+                    session.leftovers.extend(leftovers)
+                await _terminate_process_group(process)
+    except Exception as exc:
+        # Cleanup problems are evidence, not the command's outcome.
+        problem = f"process cleanup failed ({type(exc).__name__})"
+        if session is not None:
+            session.cleanup_error = problem
+        else:
+            logger.warning("%s", problem)
+    finally:
+        if completion is not None and completion is not communication:
+            completion.cancel()
+            await asyncio.gather(completion, return_exceptions=True)
+        if process is not None and communication is not None:
+            # Keep draining during TERM/KILL. Close the read ends if an
+            # unsignalable descendant still holds the write ends open.
+            done, _ = await asyncio.wait({communication}, timeout=_PARTIAL_DRAIN_SECONDS)
+            if not done:
+                for stream in (1, 2):
+                    process._transport.get_pipe_transport(stream).close()
+                await asyncio.wait({communication}, timeout=_TERMINATION_POLL_SECONDS)
+                communication.cancel()
+            await asyncio.gather(communication, return_exceptions=True)
+
+
+async def _wait_for_leader(
+    process: asyncio.subprocess.Process, communication: asyncio.Task,
+) -> None:
+    # Process.wait() can wait on inherited pipes even after the leader exits.
+    while process.returncode is None and not communication.done():
+        await asyncio.wait({communication}, timeout=_TERMINATION_POLL_SECONDS)
+    if communication.done():
+        communication.result()
 
 
 def _notify(on_output: OutputObserver | None, stream: str, text: str) -> None:
@@ -519,87 +566,86 @@ _TERMINATION_POLL_SECONDS = 0.05
 EXECUTION_MARK_ENV = "RALPH_EXECUTION_MARK"
 
 
-def _alive(pid: int) -> bool:
-    """True when ``pid`` is a live (non-zombie) process."""
+def _has_execution_mark(pid: int, needle: bytes) -> bool:
     try:
-        with open(f"/proc/{pid}/stat", "rb") as handle:
-            stat = handle.read().decode(errors="replace")
-    except OSError:
-        return False
-    state = stat[stat.rfind(")") + 2:]
-    return bool(state) and state[:1] != "Z"
-
-
-def _same_user(pid: int) -> bool:
-    try:
-        return os.stat(f"/proc/{pid}").st_uid == os.getuid()
+        with open(f"/proc/{pid}/status", "rb") as handle:
+            uid = str(os.geteuid()).encode()
+            if not any(line.split()[1:3] == [uid, uid] for line in handle if line.startswith(b"Uid:")):
+                return False
+        with open(f"/proc/{pid}/environ", "rb") as handle:
+            return needle in handle.read().split(b"\x00")
     except OSError:
         return False
 
 
-def _environ_contains(environ: bytes, name: str, value: str) -> bool:
-    needle = (name + "=" + value).encode()
-    return any(var == needle for var in environ.split(b"\x00"))
+async def _sweep_marked_processes(mark: str, grace: float) -> tuple[list[str], list[str]]:
+    """Use pidfds for both signals and for observing the actual exits."""
+    needle = os.fsencode(f"{EXECUTION_MARK_ENV}={mark}")
+    poller = select.poll()
+    targets: dict[int, tuple[int, str]] = {}
+    kill_after: dict[int, float] = {}
+    signaled: set[int] = set()
+    terminated: list[str] = []
+    deadline = time.monotonic() + 3 * grace  # bound cleanup even if TERM handlers keep forking
 
+    def send(fd: int, sig: int) -> None:
+        try:
+            signal.pidfd_send_signal(fd, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        signaled.add(fd)
 
-def _marked_processes(mark: str) -> list[int]:
-    """Live same-user processes whose environment bears ``mark`` exactly.
+    def discover() -> None:
+        known = {pid for pid, _ in targets.values()}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == os.getpid() or pid in known:
+                continue
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            try:
+                # Pin the identity before inspecting /proc. If the PID is
+                # reused during inspection, the fd still refers to the dead process.
+                if _has_execution_mark(pid, needle):
+                    targets[fd] = pid, _process_label(pid)
+                    poller.register(fd, select.POLLIN)
+                    send(fd, signal.SIGTERM)
+                    kill_after[fd] = min(time.monotonic() + grace, deadline - grace)
+            finally:
+                if fd not in targets:
+                    os.close(fd)
 
-    Processes of other users, zombies, our own process, and processes with an
-    unreadable environment are never returned: they must never be stopped, and
-    a recycled PID is never killed by number alone.
-    """
-    pids: list[int] = []
     try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return pids
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid == os.getpid() or not _alive(pid) or not _same_user(pid):
-            continue
-        try:
-            with open(f"/proc/{pid}/environ", "rb") as handle:
-                environ = handle.read()
-        except OSError:
-            continue  # unreadable environment: never stopped
-        if _environ_contains(environ, EXECUTION_MARK_ENV, mark):
-            pids.append(pid)
-    return pids
-
-
-async def _await_exit(pids: list[int], grace: float) -> list[int]:
-    """Wait up to ``grace`` seconds for every pid to exit; return survivors."""
-    remaining = list(pids)
-    deadline = time.monotonic() + grace
-    while remaining and time.monotonic() < deadline:
-        remaining = [pid for pid in remaining if _alive(pid)]
-        if remaining:
-            await asyncio.sleep(0.05)
-    return remaining
-
-
-async def _sweep_marked_processes(mark: str, grace: float) -> list[str]:
-    """SIGTERM then SIGKILL every same-user process bearing ``mark``, even
-    outside the launched session, wait for the effective end, and return the
-    labels of the processes that were signaled."""
-    pids = _marked_processes(mark)
-    labeled = [_process_label(pid) for pid in pids]
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    survivors = await _await_exit(pids, grace)
-    for pid in survivors:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    await _await_exit(survivors, grace)
-    return labeled
+        discover()
+        while targets:
+            exited = poller.poll(0)
+            for fd, _ in exited:
+                _, label = targets.pop(fd)
+                kill_after.pop(fd, None)
+                poller.unregister(fd)
+                os.close(fd)
+                if fd in signaled:
+                    terminated.append(label)
+                    signaled.remove(fd)
+            if exited:
+                discover()  # a process may have forked while handling TERM
+            now = time.monotonic()
+            for fd, due in list(kill_after.items()):
+                if now >= due:
+                    del kill_after[fd]
+                    if _has_execution_mark(targets[fd][0], needle):
+                        send(fd, signal.SIGKILL)
+            if not targets or now >= deadline:
+                break
+            await asyncio.sleep(_TERMINATION_POLL_SECONDS)
+        return terminated, [label for _, label in targets.values()]
+    finally:
+        for fd in targets:
+            os.close(fd)
 
 
 def _session_members(sid: int) -> list[int]:
