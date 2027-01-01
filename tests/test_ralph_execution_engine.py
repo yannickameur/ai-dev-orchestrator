@@ -1572,10 +1572,11 @@ class TestScopedWorkerGitIdentity:
         # real, observed WI-M1.1-01 failure mode) still lands on the
         # worker's identity, because it is read from local config.
         self._init_repo(tmp_path)
+        git_env = {key: os.environ[key] for key in ("PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
         with scoped_worker_git_identity(tmp_path, _victor()):
             subprocess.run(
                 ["git", "commit", "-q", "--allow-empty", "-m", "no special env"],
-                cwd=tmp_path, check=True, env={"PATH": os.environ.get("PATH", "")},
+                cwd=tmp_path, check=True, env=git_env,
             )
         author = subprocess.run(
             ["git", "log", "-1", "--format=%an <%ae>"], cwd=tmp_path, capture_output=True, text=True, check=True,
@@ -1812,13 +1813,6 @@ class TestWorkerCommitIdentityAudit:
     ``sha_before..sha_after`` not attributed to the expected worker on
     both author and committer."""
 
-    @pytest.fixture(autouse=True)
-    def isolate_fixture_identity(self, monkeypatch):
-        # A worker legitimately inherits these variables. These tests
-        # create commits with their own identities via git -c/--author.
-        for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
-            monkeypatch.delenv(key, raising=False)
-
     def _init_repo(self, path: Path) -> str:
         subprocess.run(["git", "init", "-q"], cwd=path, check=True)
         subprocess.run(
@@ -2007,15 +2001,13 @@ def main():
     events_path.write_text('{"topic": "work.completed", "ts": "2026-09-12T15:00:00+00:00"}\\n')
 
     mode = "__MODE__"
+    git_env = {key: os.environ[key] for key in ("PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
     if mode == "stripped-env":
         # Simulates the real, observed defect: a nested shell-tool `git
-        # commit` that inherits NO GIT_AUTHOR_*/GIT_COMMITTER_* env at all
-        # -- only PATH, exactly like a sandboxed coding-agent Bash tool
-        # that does not forward custom parent env vars.
-        stripped_env = {"PATH": os.environ.get("PATH", "")}
+        # commit` that inherits NO GIT_AUTHOR_*/GIT_COMMITTER_* env.
         subprocess.run(
             ["git", "commit", "-q", "--allow-empty", "-m", "nested work"],
-            cwd=str(cwd), env=stripped_env, check=True,
+            cwd=str(cwd), env=git_env, check=True,
         )
     elif mode == "adversarial-identity":
         # Simulates a nested commit that explicitly overrides identity via
@@ -2025,7 +2017,7 @@ def main():
         subprocess.run(
             ["git", "-c", "user.name=yannickameur", "-c", "user.email=yannick.ameur@gmail.com",
              "commit", "-q", "--allow-empty", "-m", "nested work, wrong identity"],
-            cwd=str(cwd), env={"PATH": os.environ.get("PATH", "")}, check=True,
+            cwd=str(cwd), env=git_env, check=True,
         )
     return 0
 
