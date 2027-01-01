@@ -142,6 +142,30 @@ class TestQAEvidenceStoreComposition:
 
 
 class TestOpenAndClose:
+    @pytest.mark.parametrize("fail_open", [False, True])
+    def test_worker_health_connection_is_closed(self, tmp_path, monkeypatch, fail_open):
+        from orchestrator import project_runtime
+        from orchestrator.worker_health import WorkerHealth
+
+        config = _write_project(tmp_path)
+        health = WorkerHealth(tmp_path / "health.sqlite", clock=lambda: UTC_T0)
+        try:
+            monkeypatch.setattr(project_runtime, "WorkerHealth", lambda **kwargs: health)
+            adapters = {"anthropic": _FakeAdapter()}
+            if fail_open:
+                def fail(**kwargs):
+                    raise RuntimeError("could not create quality gate runner")
+
+                monkeypatch.setattr(project_runtime, "InternalQAEngine", fail)
+                with pytest.raises(RuntimeError, match="could not create quality gate runner"):
+                    ProjectRuntime.open(config, clock=lambda: UTC_T0, provider_adapters=adapters)
+            else:
+                with ProjectRuntime.open(config, clock=lambda: UTC_T0, provider_adapters=adapters):
+                    assert health._conn is not None
+            assert health._conn is None
+        finally:
+            health.close()
+
     def test_open_creates_state_dir(self, tmp_path: Path) -> None:
         config = _write_project(tmp_path, state_dir="state")
         with ProjectRuntime.open(config, clock=lambda: UTC_T0, provider_adapters={"anthropic": _FakeAdapter()}) as rt:

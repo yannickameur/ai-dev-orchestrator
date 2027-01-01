@@ -31,6 +31,29 @@ After that retry is consumed, the same action admits exactly one more confirmed,
 
 `evaluate_qa_verdict` mirrors `git_governance.compute_merge_eligibility`'s shape exactly: it takes `run`/`result` plus a handful of caller-supplied boolean facts (`unauthorized_protected_change`, `read_only_violation`, `read_only_unprovable`) and never queries a store or the filesystem itself.
 
+## DEV B Role — Independent Code Review Then Product Review
+
+`WorkerSelector` selects DEV B independently of DEV A's worker and model. Provider diversity follows the existing selection policy. The native Ralph prompt asks DEV B to complete two steps in the same execution.
+
+1. **Code review** — starting from the approved criteria and the diff at DEV A's HEAD SHA:
+   - Independently verifies callers, tests, contracts, and trust boundaries
+   - Verifies DEV A's conclusions by re-checking them
+   - Looks for regressions and tests that would pass despite a defect
+   - Verifies every added function/rule has a test that would fail without the covering code
+   - Fixes proven defects in scope: writes the failing test first, then fixes, then re-runs checks
+   - Commits fixes with the governed Git identity
+
+2. **Product review** — using the product through its real entry points:
+   - Verifies each acceptance criterion, errors, and regressions on what changed and what depends on it
+   - Fixes proven defects in TDD (failing test first, then fix, then re-run)
+   - Reports a result **per criterion**: `verified`, `fixed`, or `not verified` with the reason
+   - A `not verified` criterion is **never** presented as compliant
+   - A defect DEV B cannot fix is signaled via the existing `work.failed` event
+
+DEV B receives this instruction with or without `Instruction scope:`, including on resume. A scoped WorkItem also gives DEV B the optional `resources/roles/qa/AGENTS.md` from the governed Git base.
+
+After DEV B completes, the engine runs the project's configured QA commands and computes the verdict for the reviewed SHA. [Role guides](MULTI_ROLE_GUIDANCE.md) [Instruction inventory](../src/orchestrator/instruction_inventory.py)
+
 ## QA Phases
 
 `QAPhase.TEST_AUTHORING`: kept as a contract enum value only — legacy from the removed `GOVERNED_FULL` pipeline's isolated QA Test Authoring step (see `ROADMAP.md`'s dated removal entry). WorkItem Flow's QA call only ever uses `QAPhase.FINAL_VERIFICATION`; no current code path reaches `TEST_AUTHORING`.

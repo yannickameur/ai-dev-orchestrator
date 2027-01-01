@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import json
 import math
 import re
-import threading
 import urllib.request
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
+from orchestrator.providers._blocking_probe import run_blocking_probe
 from orchestrator.providers.adapter import ProviderAdapter
 from orchestrator.providers.contracts import (
     InferenceCapacity,
@@ -30,26 +29,7 @@ def _sync_get(url: str, timeout: float) -> tuple[int, bytes]:
 
 
 async def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
-    # asyncio.to_thread leaves a non-daemon executor thread behind on cancellation;
-    # asyncio.run then waits for that thread, defeating the probe deadline.
-    result: concurrent.futures.Future[tuple[int, bytes]] = concurrent.futures.Future()
-
-    def read() -> None:
-        try:
-            value = _sync_get(url, timeout)
-        except Exception as exc:
-            try:
-                result.set_exception(exc)
-            except concurrent.futures.InvalidStateError:
-                pass  # The timed-out probe cancelled its future.
-        else:
-            try:
-                result.set_result(value)
-            except concurrent.futures.InvalidStateError:
-                pass  # The timed-out probe cancelled its future.
-
-    threading.Thread(target=read, daemon=True).start()
-    return await asyncio.wrap_future(result)
+    return await run_blocking_probe(lambda: _sync_get(url, timeout))
 
 
 OLLAMA_BACKEND = "codex"

@@ -353,6 +353,14 @@ _TEST_DRIVEN_RULES = (
     "configuration are outside this rule: no artificial test for them."
 )
 
+_TEST_HYGIENE_RULES = (
+    "Each test must pass alone, in the suite, and in a different order. "
+    "Set up each test's own state and share no mutable state across tests. "
+    "Register cleanup immediately when opening or starting a resource (database, file, stream, timer or process) "
+    "or changing global state. Ensure cleanup runs even if setup or the test fails. "
+    "Bound every wait and avoid arbitrary sleeps. Reuse the project's test helpers."
+)
+
 _COMPLETION_INSTRUCTIONS = (
     "When your assigned phase is complete, emit:\n"
     f'ralph emit "{SUCCESS_TOPIC}" "done"\n'
@@ -444,6 +452,7 @@ def _build_dev_instructions(
         f"{triage_block}"
         "Satisfy the criteria. Reuse existing components; keep changes within this task.\n\n"
         f"{_TEST_DRIVEN_RULES}\n\n"
+        f"{_TEST_HYGIENE_RULES}\n\n"
         f"{_WORKER_EXECUTION_RULES}\n\n"
         f"{_COMMIT_GOVERNANCE_REMINDER}\n\n"
         f"{_COMPLETION_INSTRUCTIONS}"
@@ -453,9 +462,9 @@ def _build_dev_instructions(
 def _build_dev_b_instructions(
     work_item: WorkItem, *, dev_a_worker_id: str, resume_context: str | None = None,
 ) -> str:
-    """DEV B's corrective review — deliberately NOT read-only: fix evident
-    issues directly rather than only listing suggestions, and commit the
-    fix."""
+    """DEV B's corrective review — two steps in one execution: code review,
+    then product review through the product's real entry points; fix evident
+    issues directly rather than only listing suggestions, and commit the fix."""
     criteria = "\n".join(f"- {c}" for c in work_item.acceptance_criteria) or "- (none specified)"
     resume_block = f"{resume_context}\n\n" if resume_context else ""
     return (
@@ -463,15 +472,38 @@ def _build_dev_b_instructions(
         f"({dev_a_worker_id}) for: {work_item.title}\n\n"
         f"Acceptance criteria:\n{criteria}\n\n"
         f"{resume_block}"
-        "Review the committed diff and relevant code/tests against these criteria. "
+        "Two steps in the same execution:\n"
+        "1. Code review: examine the committed diff and associated code/tests against these criteria. "
         "Check that each added function or rule has a test that would fail without the code it covers. "
-        "Fix real defects directly, test affected behavior and commit corrections. "
+        "Fix real defects directly, test affected behavior and commit corrections.\n"
+        "2. Product review: use the product through its real entry points. "
+        "Verify each acceptance criterion, the errors and the regressions on what changed and what depends on it. "
+        "Fix proven defects in TDD.\n\n"
+        "Your report gives a result per criterion: verified, fixed, or not verified with the reason. "
+        "An unverified criterion is never presented as compliant. "
+        "A defect you cannot fix is signaled by the existing failure event.\n\n"
         "Reuse existing components; KISS/YAGNI, no unrelated refactors. Give a concise verdict.\n\n"
         f"{_TEST_DRIVEN_RULES}\n\n"
+        f"{_TEST_HYGIENE_RULES}\n"
+        "Check the tests in the diff against these rules and fix confirmed defects. "
+        "Change a protected test only with the required approval.\n\n"
         f"{_WORKER_EXECUTION_RULES}\n\n"
         f"{_COMMIT_GOVERNANCE_REMINDER}\n\n"
         f"{_COMPLETION_INSTRUCTIONS}"
     )
+
+
+_QA_GUIDE_PATH = "resources/roles/qa/AGENTS.md"
+
+
+def _scoped_guide_paths(scope: str, phase: str) -> list[str]:
+    role = "review" if phase == "dev_b" else "dev"
+    paths = ["AGENTS.md", f"resources/roles/{role}/AGENTS.md"]
+    if scope == "frontend":
+        paths.extend(("resources/roles/ux/AGENTS.md", "resources/roles/ui/AGENTS.md"))
+    if phase == "dev_b":
+        paths.append(_QA_GUIDE_PATH)
+    return paths
 
 
 @dataclass(frozen=True, slots=True)
@@ -611,20 +643,18 @@ class MVPManager:
             return ""
         if self._git_governance_service is None or base_sha is None:
             raise MVPManagerError(f"{work_item.work_item_id}: scoped instructions require a governed Git base SHA")
-        role = "review" if phase == "dev_b" else "dev"
-        paths = ["AGENTS.md", f"resources/roles/{role}/AGENTS.md"]
-        if work_item.instruction_scope == "frontend":
-            paths.extend(("resources/roles/ux/AGENTS.md", "resources/roles/ui/AGENTS.md"))
         guides = []
-        for path in paths:
+        for path in _scoped_guide_paths(work_item.instruction_scope, phase):
             try:
                 blob = self._git_governance_service.read_file_at(workspace, ref=base_sha, path=path)
                 if blob is None:
+                    if path == _QA_GUIDE_PATH:
+                        continue
                     raise ValueError("missing from committed base")
                 content = blob.decode("utf-8")
             except (GitCommandError, NotAGitRepositoryError, OSError, UnicodeError, ValueError) as exc:
                 raise MVPManagerError(
-                    f"{work_item.work_item_id}: cannot load required {phase} guide {path!r} "
+                    f"{work_item.work_item_id}: cannot load {phase} guide {path!r} "
                     f"at governed base {base_sha}: {exc}"
                 ) from exc
             guides.append(f"{path}:\n{content.rstrip()}")
@@ -922,7 +952,7 @@ class MVPManager:
                 delivery["failures"] += 1
                 # Exception type only: its message may echo output text.
                 delivery["last_error"] = type(exc).__name__[:_MAX_DELIVERY_ERROR_CHARS]
-                logger.warning("%s delivery failed; ignored", kind, exc_info=True)
+                logger.warning("%s delivery failed (%s); ignored", kind, delivery["last_error"])
 
         timeout_seconds = self._timeout_seconds
         qualification = profile.local_qualification if worker.provider == "ollama" else None
@@ -990,6 +1020,28 @@ class MVPManager:
                 ))
                 on_event(EngineEvent(kind="run.interrupted", **common))
             raise
+        if result.record.status is ExecutionStatus.SUCCEEDED:
+            self._worker_selector.record_success(
+                worker.worker_id, result.record.provider, result.record.model,
+            )
+        else:
+            cause = classify_stop(result)
+            health_work_item_id = f"{project.project_id}/{work_item.work_item_id}"
+            pause_state = self._worker_selector.record_failure(
+                worker.worker_id, health_work_item_id, cause,
+                produced_output=result.produced_output,
+            )
+            if pause_state is not None and on_event is not None:
+                deliver("worker.paused", {
+                    "worker": worker.worker_id,
+                    "work_item": health_work_item_id,
+                    "cause": cause.value,
+                    "tier": pause_state.tier,
+                    "until": (
+                        pause_state.pause_until.isoformat()
+                        if pause_state.pause_until is not None else None
+                    ),
+                })
         if result.quota_refusal is not None:
             reset_at = await self._worker_selector.record_quota_refusal(worker.provider)
             if on_event is not None:
@@ -1258,7 +1310,7 @@ class MVPManager:
         except NoEligibleWorkerError as exc:
             return self._requeue_or_give_up(
                 project_id=project.project_id, mvp_id=mvp_id, work_item=work_item,
-                due=due, diagnostics=exc.diagnostics,
+                due=due, selection_error=exc,
             )
 
         base_sha = handoff.git_sha_after
@@ -1909,7 +1961,7 @@ class MVPManager:
         except NoEligibleWorkerError as exc:
             return self._requeue_or_give_up(
                 project_id=mvp.project_id, mvp_id=mvp_id, work_item=work_item,
-                due=due, diagnostics=exc.diagnostics,
+                due=due, selection_error=exc,
             )
 
         self._wait_coordinator.resolve(due.wait_id, resolution=f"resumed with worker {dev_worker.worker_id!r}")
@@ -2592,7 +2644,7 @@ class MVPManager:
 
     def _requeue_or_give_up(
         self, *, project_id: str, mvp_id: str, work_item: WorkItem, due: WaitRecord,
-        diagnostics: tuple[ProviderSelectionDiagnostic, ...],
+        selection_error: NoEligibleWorkerError,
     ) -> WorkItemRunResult:
         """A due wait's re-probe still found no eligible worker/reviewer.
 
@@ -2605,7 +2657,7 @@ class MVPManager:
         """
         new_wait = self._wait_coordinator.record_wait(
             project_id=project_id, mvp_id=mvp_id, work_item_id=work_item.work_item_id,
-            phase=due.phase, diagnostics=diagnostics,
+            phase=due.phase, diagnostics=selection_error.diagnostics,
             source_execution_id=due.source_execution_id, source_handoff_id=due.source_handoff_id,
         )
         if new_wait is not None:
@@ -2616,7 +2668,8 @@ class MVPManager:
 
         self._wait_coordinator.resolve(due.wait_id, resolution="gave up: no reliable reset known anymore")
         blocked = self._project_state_store.mark_work_item_blocked(
-            work_item.work_item_id, reason="no eligible worker and no reliable reset known"
+            work_item.work_item_id,
+            reason=str(selection_error) if selection_error.paused else "no eligible worker and no reliable reset known",
         )
         return WorkItemRunResult(work_item=blocked, handoff=None)
 

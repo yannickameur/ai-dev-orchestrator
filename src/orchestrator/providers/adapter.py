@@ -54,6 +54,6 @@ class ProviderAdapter(abc.ABC):
     async def ping(self, model: str) -> bool:
         """Does ``model`` answer right now? Asked just before handing it work.
 
-        Only a provider whose ``probe()`` never contacts the service overrides
-        this; for the others the probe already is the sign of life."""
+        Override this when ``probe()`` alone cannot establish that the model
+        is available."""
         return True

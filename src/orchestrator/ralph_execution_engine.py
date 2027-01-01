@@ -222,6 +222,10 @@ class RalphTimeoutError(RalphExecutionEngineError):
 class RalphInactivityError(RalphTimeoutError):
     """The worker stopped producing subprocess output."""
 
+    def __init__(self, message: str, *, produced_output: bool | None = None) -> None:
+        super().__init__(message)
+        self.produced_output = produced_output
+
 
 class RalphEventParseError(RalphExecutionEngineError):
     """Raised when a Ralph events JSONL line is invalid or missing required fields."""
@@ -612,6 +616,8 @@ class ExecutionResult:
     #: What ending this execution took: leftover processes terminated, private
     #: ``TMPDIR`` kept. Observational only.
     cleanup_notes: tuple[str, ...] = ()
+    #: Whether an inactivity stop was preceded by output or a verified activity signal.
+    produced_output: bool | None = None
 
 
 def parse_ralph_events(lines: Sequence[str]) -> list[RalphEvent]:
@@ -1354,6 +1360,7 @@ async def _default_subprocess_runner(
     observation: TimedObservation | None = None,
     extension: DeadlineExtension | None = None,
     session: SessionReport | None = None,
+    mark: str | None = None,
 ) -> tuple[int, bytes, bytes]:
     """``env`` is keyword-only with a ``None`` default so this remains a
     drop-in ``SubprocessRunner`` (3 positional args) for any caller
@@ -1366,11 +1373,9 @@ async def _default_subprocess_runner(
     receives this extra ``env`` — it stays a plain 3-arg callable).
 
     Delegates the actual launch/wait/cleanup to
-    ``orchestrator.posix_subprocess.run_in_new_process_group`` (P18-03):
-    ``ralph`` — and any provider CLI it launches as a real child, staying
-    in the same POSIX process group — is terminated as a whole on a real
-    timeout or an external cancellation (Ctrl+C), never just the direct
-    ``ralph`` PID. A real timeout is translated into this module's own
+    ``orchestrator.posix_subprocess.run_in_new_process_group`` for Ralph
+    and cleanup of its marked descendants, including those that detach
+    from its session. A real timeout is translated into this module's own
     ``RalphTimeoutError``; an external cancellation
     (``asyncio.CancelledError``) is never caught here — it propagates
     unchanged to ``RalphExecutionEngine.execute``, which finalizes the
@@ -1395,6 +1400,8 @@ async def _default_subprocess_runner(
         extra["extension"] = extension  # refused below if no silence window is armed
     if session is not None:
         extra["session"] = session
+    if mark is not None:
+        extra["mark"] = mark  # every descendant inherits the execution mark (WI-PROC-01)
     child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     child_env.pop("AIDO_DEV_DEADLINE_DIR", None)
     try:
@@ -1404,7 +1411,9 @@ async def _default_subprocess_runner(
             inactivity_timeout=window if armed else None, **extra,
         )
     except SubprocessInactivityError as exc:
-        raise RalphInactivityError(f"ralph produced no output for {window:g}s") from exc
+        raise RalphInactivityError(
+            f"ralph produced no output for {window:g}s", produced_output=exc.produced_output,
+        ) from exc
     except asyncio.TimeoutError:
         note = f" (initial budget, up to {extension.max_count} extensions)" if extension is not None else ""
         raise RalphTimeoutError(f"ralph run timed out after {timeout}s{note}")
@@ -1618,6 +1627,7 @@ class RalphExecutionEngine:
             git_sha_before=git_sha_before,
             started_at=self._clock(),
             permission_mode=effective_mode.value if effective_mode is not None else None,
+            execution_mark=tmp.mark if tmp is not None else None,
         )
 
         runtime_dir = Path(tempfile.mkdtemp(prefix=f"ralph-exec-{request.execution_id}-"))
@@ -1641,6 +1651,8 @@ class RalphExecutionEngine:
                         if tmp is not None:
                             env.update(tmp.env())
                         timed = {"observation": request.observation} if request.observation is not None else {}
+                        if tmp is not None:
+                            timed.update(session=tmp.session, mark=tmp.mark)
                         if bridge is not None:
                             env["PATH"] = bridge.path_value()
                         on_output = observer
@@ -1685,8 +1697,6 @@ class RalphExecutionEngine:
                             except OSError as exc:
                                 raise LocalAdmissionError("inference supervisor could not start") from exc
                         else:
-                            if tmp is not None:
-                                timed["session"] = tmp.session
                             launch = _default_subprocess_runner(
                                 args, request.workspace, request.timeout_seconds, env=env,
                                 on_output=on_output, on_heartbeat=heartbeat, **timed,
@@ -1751,15 +1761,14 @@ class RalphExecutionEngine:
                     return ExecutionResult(
                         record=updated, untracked_changes=untracked_changes,
                         interruption_reason="inactivity" if isinstance(exc, RalphInactivityError) else "timeout",
+                        produced_output=exc.produced_output if isinstance(exc, RalphInactivityError) else None,
                         deadline_extensions=deadline.extensions, deadline_stop_reason=deadline.stop_reason,
                     )
                 except asyncio.CancelledError:
                     # P18-03: an external cancellation (real Ctrl+C, via
                     # asyncio.run()'s own cancellation pass) — the
-                    # subprocess's whole process group is already
-                    # terminated by `_default_subprocess_runner`/
-                    # `run_in_new_process_group` before this exception
-                    # ever reaches here. Finalize exactly like a timeout
+                    # subprocess cleanup has already run before this
+                    # exception reaches here. Finalize exactly like a timeout
                     # (never RUNNING, never a fabricated SUCCEEDED) but
                     # re-raise — never return an ExecutionResult: the
                     # caller (MVPManager) must see the real cancellation

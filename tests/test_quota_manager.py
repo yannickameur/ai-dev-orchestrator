@@ -292,6 +292,121 @@ class TestErrorHandling:
             asyncio.run(manager.refresh("anthropic"))
 
 
+class _PingAdapter(ProviderAdapter):
+    """Adapter that scripts ``ping`` outcomes and records every model pinged."""
+
+    def __init__(self, outcomes: list[bool] | None = None) -> None:
+        self._outcomes = list(outcomes) if outcomes is not None else [True]
+        self.pinged: list[str] = []
+
+    async def probe(self) -> ProviderState:
+        return _state()
+
+    async def ping(self, model: str) -> bool:
+        self.pinged.append(model)
+        if self._outcomes:
+            return self._outcomes.pop(0)
+        return True
+
+
+class TestAnswersSignOfLife:
+    """``answers()``: positive ping cached 10 minutes, negative never cached."""
+
+    def _manager(self, adapter: ProviderAdapter, *, clock=None) -> QuotaManager:
+        return QuotaManager({"nvidia": adapter}, _policy(), clock=clock or (lambda: UTC_NOW))
+
+    def test_positive_ping_is_cached_for_ten_minutes_no_re_ping(self) -> None:
+        adapter = _PingAdapter([True])
+        manager = self._manager(adapter)
+
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+
+        assert adapter.pinged == ["nemotron"]
+
+    def test_positive_ping_is_re_pinged_after_the_ten_minute_window(self) -> None:
+        clock = FakeClock(UTC_NOW)
+        adapter = _PingAdapter([True, True])
+        manager = self._manager(adapter, clock=clock)
+
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+        assert adapter.pinged == ["nemotron"]
+
+        clock.advance(timedelta(minutes=9, seconds=59))
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+        assert adapter.pinged == ["nemotron"]
+
+        clock.advance(timedelta(seconds=1))
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+        assert adapter.pinged == ["nemotron", "nemotron"]
+
+    def test_positive_ping_window_starts_when_the_model_answers(self, monkeypatch) -> None:
+        clock = FakeClock(UTC_NOW)
+        adapter = _PingAdapter([True])
+        manager = self._manager(adapter, clock=clock)
+        ping = adapter.ping
+
+        async def delayed_ping(model: str) -> bool:
+            clock.advance(timedelta(seconds=30))
+            return await ping(model)
+
+        monkeypatch.setattr(adapter, "ping", delayed_ping)
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+        clock.advance(timedelta(minutes=9, seconds=59))
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+        assert adapter.pinged == ["nemotron"]
+
+    def test_negative_ping_is_never_cached_always_re_pinged(self) -> None:
+        adapter = _PingAdapter([False, False, False])
+        manager = self._manager(adapter)
+
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is False
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is False
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is False
+
+        assert adapter.pinged == ["nemotron", "nemotron", "nemotron"]
+
+    def test_record_success_refreshes_positive_without_a_ping(self) -> None:
+        adapter = _PingAdapter([True])
+        clock = FakeClock(UTC_NOW)
+        manager = self._manager(adapter, clock=clock)
+
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+        assert adapter.pinged == ["nemotron"]
+
+        # A successful run on the same model refreshes liveness.
+        clock.advance(timedelta(seconds=1))
+        manager.record_success("nvidia", "nemotron")
+        clock.advance(timedelta(minutes=9, seconds=59))
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+        assert adapter.pinged == ["nemotron"]
+
+    def test_negative_then_success_is_not_re_pinged(self) -> None:
+        adapter = _PingAdapter([False, True])
+        manager = self._manager(adapter)
+
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is False
+        assert adapter.pinged == ["nemotron"]
+
+        manager.record_success("nvidia", "nemotron")
+        assert asyncio.run(manager.answers("nvidia", "nemotron")) is True
+        # record_success refreshed liveness without a real provider call.
+        assert adapter.pinged == ["nemotron"]
+
+    def test_answers_are_independent_per_provider_and_model(self) -> None:
+        nvidia = _PingAdapter()
+        openai = _PingAdapter()
+        manager = QuotaManager({"nvidia": nvidia, "openai": openai}, _policy(), clock=lambda: UTC_NOW)
+
+        assert asyncio.run(manager.answers("nvidia", "model-a")) is True
+        assert asyncio.run(manager.answers("nvidia", "model-b")) is True
+        assert asyncio.run(manager.answers("openai", "model-a")) is True
+
+        assert asyncio.run(manager.answers("nvidia", "model-a")) is True
+        assert nvidia.pinged == ["model-a", "model-b"]
+        assert openai.pinged == ["model-a"]
+
+
 class TestClockAndPolicyValidation:
     def test_naive_clock_value_is_rejected(self) -> None:
         naive_clock = lambda: datetime(2026, 9, 12, 15, 0)  # noqa: E731

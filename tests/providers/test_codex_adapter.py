@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,6 +31,7 @@ from orchestrator.providers.codex_adapter import (
     CodexProcessError,
     CodexProtocolError,
     _await_response,
+    _models_from_model_list,
     _run_with_timeout,
     parse_rate_limits_result,
 )
@@ -302,12 +305,31 @@ class _FakeProcess:
         self.returncode = self._returncode_after_eof
         return self.returncode
 
+    async def communicate(self) -> None:
+        self.stdin.close()
+        await self.wait()
+
     def kill(self) -> None:
         self.killed = True
 
 
 def _line(obj: dict) -> bytes:
     return (json.dumps(obj) + "\n").encode("utf-8")
+
+
+@pytest.fixture
+def fake_app_server(monkeypatch):
+    def install(lines: list[bytes]) -> _FakeProcess:
+        process = _FakeProcess(lines=lines, returncode_after_eof=0)
+
+        async def spawn(*args, **kwargs):
+            assert args == ("codex", "app-server")
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        return process
+
+    return install
 
 
 class TestAwaitResponse:
@@ -396,6 +418,24 @@ class TestRunWithTimeout:
         assert process.killed is False
 
 
+def test_probe_sends_only_rate_limits_request_after_initialize(fake_app_server) -> None:
+    process = fake_app_server([
+        _line({"id": 1, "result": {}}),
+        _line({"id": 2, "result": _read_fixture("codex_rate_limits_allowed.json")}),
+    ])
+
+    state = asyncio.run(CodexAdapter(clock=lambda: UTC_NOW).probe())
+
+    assert state.availability.available is True
+    assert {window.window_type for window in state.quota_windows} == {"primary_5h", "secondary_7d"}
+    requests = [json.loads(line) for line in process.stdin.written]
+    assert [request["method"] for request in requests] == [
+        "initialize", "initialized", "account/rateLimits/read",
+    ]
+    assert requests[2] == {"id": 2, "method": "account/rateLimits/read", "params": None}
+    assert process.stdin.is_closing()
+
+
 class TestAdapterProbeWithInjectedTransport:
     def test_probe_returns_provider_state_on_success(self) -> None:
         fixture = _read_fixture("codex_rate_limits_allowed.json")
@@ -452,3 +492,209 @@ class TestAdapterProbeWithInjectedTransport:
             "client_version": "0.1.0",
             "timeout_seconds": 12.0,
         }
+
+
+class TestModelsFromModelList:
+    def test_extracts_models_from_data(self) -> None:
+        result = {
+            "data": [
+                {"model": "qwen3.5:9b", "other": 1},
+                {"model": "gpt-5"},
+                {"not_a_model": "x"},
+            ]
+        }
+        assert _models_from_model_list(result) == frozenset({"qwen3.5:9b", "gpt-5"})
+
+    def test_missing_data_yields_empty(self) -> None:
+        assert _models_from_model_list({}) == frozenset()
+
+    def test_non_list_data_yields_empty(self) -> None:
+        assert _models_from_model_list({"data": "nope"}) == frozenset()
+        assert _models_from_model_list({"data": None}) == frozenset()
+        assert _models_from_model_list({"data": 42}) == frozenset()
+
+    def test_ignores_entries_without_string_model(self) -> None:
+        result = {"data": [None, {}, {"model": ""}, {"model": " "}, {"model": 7}, {"model": "kept"}]}
+        assert _models_from_model_list(result) == frozenset({"kept"})
+
+
+class TestPingModelList:
+    @pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5"])
+    def test_ping_checks_all_pages_in_same_process(self, fake_app_server, model) -> None:
+        process = fake_app_server([
+            _line({"id": 1, "result": {}}),
+            _line({"id": 2, "result": {"data": [{"model": "gpt-5-mini"}], "nextCursor": "next-page"}}),
+            _line({"id": 3, "result": {"data": [{"model": "gpt-5"}], "nextCursor": None}}),
+        ])
+
+        assert asyncio.run(CodexAdapter().ping(model)) is True
+        assert [json.loads(line) for line in process.stdin.written[2:]] == [
+            {"id": 2, "method": "model/list", "params": {}},
+            {"id": 3, "method": "model/list", "params": {"cursor": "next-page"}},
+        ]
+        assert process.returncode == 0
+
+    @pytest.mark.parametrize("cursor", [42, "next-page"])
+    def test_ping_rejects_invalid_or_repeated_cursor(self, fake_app_server, cursor) -> None:
+        process = fake_app_server([
+            _line({"id": 1, "result": {}}),
+            _line({"id": 2, "result": {"data": [], "nextCursor": "next-page"}}),
+            _line({"id": 3, "result": {"data": [{"model": "gpt-5"}], "nextCursor": cursor}}),
+        ])
+
+        assert asyncio.run(CodexAdapter().ping("gpt-5")) is False
+        assert len(process.stdin.written) == 4
+        assert process.stdin.is_closing()
+
+    @pytest.mark.parametrize("listed_model", ["gpt-5", "gpt-5-mini"])
+    def test_ping_sends_model_list_request(self, fake_app_server, listed_model) -> None:
+        process = fake_app_server([
+            _line({"id": 1, "result": {}}),
+            _line({"id": 2, "result": {"data": [{"id": "gpt-5", "model": listed_model}]}}),
+        ])
+
+        assert asyncio.run(CodexAdapter().ping("gpt-5")) is (listed_model == "gpt-5")
+        assert [json.loads(line) for line in process.stdin.written] == [
+            {
+                "id": 1,
+                "method": "initialize",
+                "params": {"clientInfo": {"name": "ai-dev-orchestrator", "version": "0.1.0"}},
+            },
+            {"method": "initialized"},
+            {"id": 2, "method": "model/list", "params": {}},
+        ]
+        assert process.stdin.is_closing()
+        assert process.returncode == 0
+
+    @pytest.mark.parametrize(
+        ("script_tail", "exit_code", "exchange_timeout", "overall_timeout"),
+        [
+            ("import time; time.sleep(60)", -signal.SIGKILL, 0.1, 3.0),
+            ('print("{invalid", flush=True); sys.stdin.buffer.read()', 0, 1.0, 3.0),
+            ('print("{invalid", flush=True); import time; time.sleep(60)', -signal.SIGKILL, 1.0, 8.0),
+        ],
+        ids=["timeout", "malformed-json", "ignores-eof"],
+    )
+    def test_ping_reaps_process_with_unread_stderr(
+        self, monkeypatch, script_tail, exit_code, exchange_timeout, overall_timeout
+    ) -> None:
+        create_subprocess = asyncio.create_subprocess_exec
+
+        async def run_ping() -> None:
+            process = None
+
+            async def spawn(*args, **kwargs):
+                nonlocal process
+                process = await create_subprocess(
+                    sys.executable,
+                    "-c",
+                    "import sys, time; sys.stderr.buffer.write(b'x' * 4096); "
+                    "sys.stderr.flush(); " + script_tail,
+                    limit=1024,
+                    **kwargs,
+                )
+                await process.stderr.readexactly(1)
+                return process
+
+            monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+            try:
+                ping = CodexAdapter(timeout_seconds=exchange_timeout).ping("gpt-5")
+                assert await asyncio.wait_for(ping, timeout=overall_timeout) is False
+                assert process is not None
+                assert process.returncode == exit_code
+            finally:
+                if process is not None:
+                    if process.returncode is None:
+                        process.kill()
+                    await process.communicate()
+
+        asyncio.run(run_ping())
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            _line({"id": 2, "result": None}),
+            b'{"id":2,"result":{"data":[{"model":"gpt-5","other":"\xff"}]}}\n',
+        ],
+        ids=["non-object", "invalid-utf8"],
+    )
+    def test_ping_rejects_unreadable_result_and_closes_process(self, fake_app_server, reply) -> None:
+        process = fake_app_server([_line({"id": 1, "result": {}}), reply])
+
+        assert asyncio.run(CodexAdapter().ping("gpt-5")) is False
+        assert process.stdin.is_closing()
+        assert process.returncode == 0
+
+    def _adapter(self, transport) -> CodexAdapter:
+        return CodexAdapter(
+            codex_binary="codex",
+            client_name="ai-dev-orchestrator",
+            client_version="0.1.0",
+            transport=transport,
+            clock=lambda: UTC_NOW,
+        )
+
+    def test_ping_true_when_model_in_list(self) -> None:
+        captured = {}
+
+        async def fake_transport(**kwargs):
+            captured.update(kwargs)
+            return {"data": [{"model": "qwen3.5:9b"}, {"model": "gpt-5"}]}
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is True
+
+        assert captured["method"] == "model/list"
+        assert captured["params"] == {}
+        assert captured["timeout_seconds"] == 30.0
+        assert captured["codex_binary"] == "codex"
+
+    def test_ping_false_when_model_absent(self) -> None:
+        async def fake_transport(**kwargs):
+            return {"data": [{"model": "gpt-5"}]}
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_false_on_process_error(self) -> None:
+        async def fake_transport(**kwargs):
+            raise CodexProcessError(1, "not logged in")
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_false_on_timeout(self) -> None:
+        async def fake_transport(**kwargs):
+            raise CodexProbeTimeout("timed out")
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_false_on_protocol_error(self) -> None:
+        async def fake_transport(**kwargs):
+            raise CodexProtocolError("garbage")
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_false_on_unexpected_exception(self) -> None:
+        async def fake_transport(**kwargs):
+            raise OSError("codex binary not found")
+
+        adapter = self._adapter(fake_transport)
+
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False
+
+    def test_ping_never_raises(self) -> None:
+        async def boom(**kwargs):
+            raise RuntimeError("anything")
+
+        adapter = self._adapter(boom)
+
+        # No exception may propagate: negative ping instead.
+        assert asyncio.run(adapter.ping("qwen3.5:9b")) is False

@@ -287,7 +287,7 @@ class FakeEstimatorAndDevSelector:
         self._worker = worker
         self.requests: list[WorkerSelectionRequest] = []
 
-    async def select(self, request: WorkerSelectionRequest) -> Worker:
+    async def select(self, request: WorkerSelectionRequest, *, profile_for=Worker.profile) -> Worker:
         self.requests.append(request)
         return self._worker
 
@@ -323,6 +323,40 @@ def _run(coro):
 
 
 class TestAdaptiveExecutionSelectorService:
+    def test_select_checks_the_resolved_model_and_skips_it_when_silent(self, tmp_path: Path) -> None:
+        pinged = []
+
+        class Adapter(ProviderAdapter):
+            async def probe(self) -> ProviderState:
+                return ProviderState("anthropic", ProviderAvailability(True, UTC_NOW), UTC_NOW)
+
+            async def ping(self, model: str) -> bool:
+                assert model not in pinged
+                pinged.append(model)
+                return model != "silent"
+
+        workers = [
+            _worker("first", (
+                _profile("default", QualityTier.SIMPLE, model="default"),
+                _profile("deep", QualityTier.COMPLEX, model="silent"),
+            ), priority=2),
+            _worker("backup", (_profile("deep", QualityTier.COMPLEX, model="backup"),)),
+        ]
+        quota = QuotaManager({"anthropic": Adapter()}, QuotaPolicy(timedelta(minutes=2)), clock=lambda: UTC_NOW)
+        store = AdaptiveExecutionDecisionStore(tmp_path / "decisions.sqlite3")
+        try:
+            service = AdaptiveExecutionSelector(
+                store, FakeRecommendationService(_recommendation()), WorkerSelector(workers, quota),
+            )
+            selection = _run(service.select(
+                estimation_request=_estimation_request(tmp_path), required_capabilities=frozenset({"development"}),
+            ))
+        finally:
+            store.close()
+
+        assert pinged == ["silent", "backup"]
+        assert selection.decision.model == "backup"
+
     def test_select_persists_and_returns_decision(self, tmp_path: Path) -> None:
         store = AdaptiveExecutionDecisionStore(tmp_path / "decisions.sqlite3", clock=lambda: UTC_NOW)
         worker = _worker("victor", (_profile("deep", QualityTier.COMPLEX, cost_rank=30),), provider="openai", backend="codex")

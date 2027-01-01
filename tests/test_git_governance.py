@@ -1736,3 +1736,69 @@ class TestPreExistingUntrackedFileDetection:
         # Find the snapshot event
         snapshot_event = next(e for e in events if e[0] == "untracked_snapshot_captured")
         assert "pre_existing.txt" in snapshot_event[1]
+
+
+# --- Git config isolation ------------------------------------------------------
+
+
+@pytest.fixture
+def host_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    return home / ".gitconfig"
+
+
+class TestGitConfigIsolation:
+    def test_global_failing_hook_does_not_affect_test_repo_commit(
+        self, tmp_path: Path, host_git_config: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repo = _init_repo(tmp_path)
+        hooks = tmp_path / "hooks"
+        hooks.mkdir()
+        hook = hooks / "pre-commit"
+        hook.write_text("#!/bin/sh\necho 'host pre-commit ran' >&2\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        _run_git(repo, "config", "--file", str(host_git_config), "core.hooksPath", str(hooks))
+        (repo / "test_file.txt").write_text("test content\n", encoding="utf-8")
+        _run_git(repo, "add", "test_file.txt")
+
+        command = ["git", "commit", "-m", "test commit"]
+        with monkeypatch.context() as host:
+            host.delenv("GIT_CONFIG_GLOBAL", raising=False)
+            blocked = subprocess.run(command, cwd=repo, capture_output=True, text=True, timeout=10)
+        assert blocked.returncode == 1
+        assert "host pre-commit ran" in blocked.stderr
+
+        committed = _run_git(repo, *command[1:])
+        assert "host pre-commit ran" not in committed.stderr
+        assert _run_git(repo, "log", "-1", "--format=%s").stdout.strip() == "test commit"
+
+    def test_global_identity_does_not_leak_into_test_repo(
+        self, tmp_path: Path, host_git_config: Path,
+    ) -> None:
+        _run_git(tmp_path, "config", "--file", str(host_git_config), "user.name", "Host User")
+        _run_git(tmp_path, "config", "--file", str(host_git_config), "user.email", "host@example.invalid")
+        repo = _init_repo(tmp_path)
+
+        assert _run_git(repo, "config", "--get-all", "user.name").stdout.splitlines() == ["Test"]
+        assert _run_git(repo, "config", "--get-all", "user.email").stdout.splitlines() == ["test@example.com"]
+        assert _run_git(repo, "log", "-1", "--format=%an <%ae>%n%cn <%ce>").stdout.splitlines() == [
+            "Test <test@example.com>",
+            "Test <test@example.com>",
+        ]
+
+    def test_host_alias_does_not_affect_test_repo(
+        self, tmp_path: Path, host_git_config: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repo = _init_repo(tmp_path)
+        _run_git(repo, "config", "--file", str(host_git_config), "alias.testalias", "status")
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(host_git_config))
+        monkeypatch.setenv("LC_ALL", "C")
+
+        result = subprocess.run(
+            ["git", "testalias"], cwd=repo, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 1
+        assert "'testalias' is not a git command" in result.stderr

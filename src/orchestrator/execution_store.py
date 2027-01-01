@@ -114,7 +114,7 @@ _ALLOWED_TRANSITIONS: dict[ExecutionStatus, frozenset[ExecutionStatus]] = {
 
 _OPTIONAL_STR_FIELDS = (
     "reasoning_effort", "provider_session_id", "ralph_loop_id",
-    "git_sha_before", "git_sha_after", "permission_mode",
+    "git_sha_before", "git_sha_after", "permission_mode", "execution_mark",
 )
 
 
@@ -139,6 +139,7 @@ class ExecutionRecord:
     git_sha_before: str | None = None
     git_sha_after: str | None = None
     permission_mode: str | None = None
+    execution_mark: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("execution_id", "task_id", "worker_id", "provider", "backend", "model", "role"):
@@ -203,7 +204,7 @@ _COLUMNS = (
     "execution_id", "task_id", "worker_id", "provider", "backend", "model", "role",
     "reasoning_effort", "started_at", "finished_at", "status", "exit_code",
     "provider_session_id", "ralph_loop_id", "git_sha_before", "git_sha_after",
-    "permission_mode",
+    "permission_mode", "execution_mark",
 )
 
 _CREATE_TABLE_SQL = f"""
@@ -224,7 +225,8 @@ CREATE TABLE IF NOT EXISTS executions (
     ralph_loop_id TEXT,
     git_sha_before TEXT,
     git_sha_after TEXT,
-    permission_mode TEXT
+    permission_mode TEXT,
+    execution_mark TEXT
 )
 """
 
@@ -249,7 +251,7 @@ def _encode_insert(record: ExecutionRecord) -> tuple:
         None if record.finished_at is None else record.finished_at.isoformat(),
         record.status.value, record.exit_code, record.provider_session_id,
         record.ralph_loop_id, record.git_sha_before, record.git_sha_after,
-        record.permission_mode,
+        record.permission_mode, record.execution_mark,
     )
 
 
@@ -279,6 +281,7 @@ def _decode_row(row: sqlite3.Row) -> ExecutionRecord:
             # as unknown/None rather than raising, matching a historical
             # row that never recorded a permission mode).
             permission_mode=row["permission_mode"] if "permission_mode" in row_keys else None,
+            execution_mark=row["execution_mark"] if "execution_mark" in row_keys else None,
         )
     except (ValueError, TypeError) as exc:
         raise CorruptExecutionRecordError(execution_id, str(exc)) from exc
@@ -308,6 +311,7 @@ class ExecutionStore:
             with self._conn:
                 self._conn.execute(_CREATE_TABLE_SQL)
                 self._ensure_permission_mode_column()
+                self._ensure_execution_mark_column()
 
     def _ensure_permission_mode_column(self) -> None:
         """Idempotent migration for a v0.1.1-era database created before
@@ -318,6 +322,14 @@ class ExecutionStore:
         existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(executions)")}
         if "permission_mode" not in existing:
             self._conn.execute("ALTER TABLE executions ADD COLUMN permission_mode TEXT")
+
+    def _ensure_execution_mark_column(self) -> None:
+        """Idempotent migration for a database created before
+        ``execution_mark`` existed (WI-PROC-02). Adds the column the first
+        time it is missing; a no-op afterwards."""
+        existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(executions)")}
+        if "execution_mark" not in existing:
+            self._conn.execute("ALTER TABLE executions ADD COLUMN execution_mark TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -338,6 +350,7 @@ class ExecutionStore:
         git_sha_before: str | None = None,
         started_at: datetime | None = None,
         permission_mode: str | None = None,
+        execution_mark: str | None = None,
     ) -> ExecutionRecord:
         """Create a new execution, recorded as RUNNING from the start.
 
@@ -345,6 +358,11 @@ class ExecutionStore:
         caller's ``ExecutionPermissionMode.value`` (P12) — this module
         never imports ``orchestrator.execution_policy`` itself, it only
         stores/returns exactly what it is given, honestly.
+
+        ``execution_mark`` (WI-PROC-02) is the unique execution mark handed
+        to this execution's descendants via ``RALPH_EXECUTION_MARK``; it is
+        persisted so a later run can sweep any process that outlived a
+        brutally interrupted previous execution of this project.
         """
         record = ExecutionRecord(
             execution_id=execution_id,
@@ -361,6 +379,7 @@ class ExecutionStore:
             ralph_loop_id=ralph_loop_id,
             git_sha_before=git_sha_before,
             permission_mode=permission_mode,
+            execution_mark=execution_mark,
         )
         try:
             with self._conn:
@@ -395,6 +414,13 @@ class ExecutionStore:
             "SELECT * FROM executions WHERE task_id = ? ORDER BY started_at ASC", (task_id,)
         ).fetchall()
         return [_decode_row(row) for row in rows]
+
+    def list_execution_marks(self, task_ids: set[str]) -> list[str]:
+        """Persisted marks for the caller's WorkItems, oldest first."""
+        rows = self._conn.execute(
+            "SELECT task_id, execution_mark FROM executions WHERE execution_mark IS NOT NULL ORDER BY started_at ASC"
+        )
+        return [row["execution_mark"] for row in rows if row["task_id"] in task_ids]
 
     def mark_succeeded(
         self,

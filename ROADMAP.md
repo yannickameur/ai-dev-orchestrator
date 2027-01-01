@@ -16,6 +16,7 @@ conservent l'historique.
 | 0.2.27 | 0.2.17 | Entrée standard des workers et des contrôles toujours fermée : Codex ne reste plus bloqué au démarrage selon la façon de lancer AIDO | Publié (release GitHub) |
 | 0.2.28 | 0.2.18 | Toute reprise (revue, attente de quota, QA seule) se place d'abord sur la branche du WorkItem ; `reopen` accepte un lot resté en cours après une exécution refusée ; approbation d'un changement exact de test protégé ; ping du modèle NVIDIA avant de lui confier un travail | Publié (release GitHub) |
 | 0.2.29 | 0.2.18 | Un script jetable qui échoue ne déclenche plus d'alerte de plantage Ubuntu : le moteur journalise un avertissement (WorkItem, worker ou contrôle, heure, cause) | Publié (release GitHub) |
+| 0.2.30 | 0.2.18 | DEV B revoit le code puis le produit ; signe de vie léger de chaque modèle avant de lui confier un travail (Claude, Codex, NVIDIA) ; pause d'un worker après des pannes répétées et remise en service par l'API ; aucun processus oublié après une exécution ou un arrêt brutal ; tests isolés des réglages Git du poste | Publié (release GitHub) |
 
 La paire 0.2.25 / 0.2.16 contient les trois lignes précédentes.
 
@@ -52,13 +53,13 @@ conservée et transmise au DEV FIX, repli après un
 
 ## Lots proposés
 
-`worker-health` est activé. L'activation d'un lot demande la validation du PO, le passage du
+`worker-health` est livré en 0.2.30 ; reste à faire dans AIDO Code : afficher les pauses et remettre un worker en service. L'activation d'un lot demande la validation du PO, le passage du
 lot en `## Current milestone`, puis `Status: APPROVED`.
 
 | Priorité | Lot | Nature | Dépôts | Dépend de |
 |---|---|---|---|---|
-| P1 | `worker-health` — revue du produit par DEV B, processus oubliés, tests qui se nettoient, signe de vie léger et pause des workers en panne | code | moteur, puis AIDO Code | aucune |
-| P1 | M6 `aido doctor` — diagnostic de santé | code | moteur, puis AIDO Code | `worker-health` |
+| P1 | Pauses des workers — affichage et remise en service | code | AIDO Code | aucune |
+| P1 | M6 `aido doctor` — diagnostic de santé | code | moteur, puis AIDO Code | aucune |
 | P2 | `phase-metrics` — durée et consommation par phase | code | moteur, puis AIDO Code | aucune |
 
 `qa-evidence`, `quota-failover`, `exec-tmp-isolation`, `ui-acceptance` et
@@ -72,8 +73,11 @@ confirmer ou à traiter sur besoin constaté :
   si cela ne suffit pas.
 - `quota-failover` : seul le refus Codex est reconnu. Un autre backend demande
   d'abord une fixture réelle anonymisée.
-- `exec-tmp-isolation` : un processus passé dans une autre session (`setsid`)
-  n'est pas terminé, et les fichiers temporaires antérieurs ne sont pas nettoyés.
+- `exec-tmp-isolation` : sur Linux, après un arrêt brutal, le prochain `run`
+  prend le verrou exclusif du projet, arrête et signale les processus qui
+  portent encore une marque enregistrée de ses workers ou contrôles QA, y
+  compris après `setsid`. La reprise laisse en place les processus sans marque
+  enregistrée ou lisible, ainsi que les anciens fichiers temporaires.
 - Updates : la comparaison d'empreintes des modèles Ollama repose sur un
   comportement non documenté du registre.
 
@@ -256,6 +260,21 @@ Acceptance criteria:
 - Si AIDO a été tué, le `run` suivant du même projet, une fois son verrou obtenu, termine et signale les processus marqués par une exécution antérieure de ce projet, avant de lancer un worker.
 - Les processus d'un autre projet, d'un `run` encore actif ou sans marque ne sont jamais touchés. `status` et `validate` n'arrêtent rien.
 - `docs/PROJECT_CONFIG.md` (Private TMPDIR) et la limite `exec-tmp-isolation` de cette roadmap décrivent le nouveau comportement et ce qui reste hors de portée.
+
+#### WI-TESTS-03 — Les tests n'utilisent pas les réglages Git du poste
+
+Dependencies: WI-PROC-02
+Capabilities: development
+Instruction scope: backend
+
+Acceptance criteria:
+
+- Tous les dépôts Git créés par la suite de tests ignorent la configuration Git globale et système du poste, y compris dans les sous-processus lancés par les tests : ni ses hooks, ni son identité, ni ses alias ne s'y appliquent.
+- Un test place un hook global témoin qui échoue et constate qu'un commit dans un dépôt de test réussit sans l'exécuter. Il échoue sans la correction.
+- Le réglage est posé une seule fois, dans la préparation commune des tests, et l'environnement d'origine est rétabli à la fin.
+- Un test qui vérifie le comportement d'un hook ou d'une identité le configure lui-même dans son dépôt.
+- Le code du moteur, les hooks du poste, ceux du projet et les contrôles d'identité des vrais commits ne changent pas.
+- Aucun test n'est supprimé, ignoré ni allégé.
 
 ### QA
 

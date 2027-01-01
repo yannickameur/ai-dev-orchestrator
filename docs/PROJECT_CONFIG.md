@@ -239,7 +239,8 @@ same three parts, in this order:
    before any state change or worker launch, so the operator shortens them.
 2. **Scoped role guides**, only when the WorkItem declares an `instruction_scope`.
 3. **The phase task**: WorkItem title and acceptance criteria, resume context, and
-   the engine's fixed execution, commit and completion rules.
+   the engine's fixed rules for TDD, test isolation and cleanup, execution, commits, and completion.
+   DEV B also checks the tests in the diff and follows the protected-test approval procedure.
 
 Permissions, independent review, SHA-bound QA and Git governance are enforced by the
 engine's code, not by this text.
@@ -320,12 +321,23 @@ different `worker_id` from the author. When no eligible preferred worker
 remains, selection falls back to the existing cloud pool. A hard
 `require_distinct_provider_for_review` policy still takes precedence.
 
-**Sign of life.** Just before handing work to the chosen worker, the selector
-asks its provider whether the model answers. If it does not, every worker on
-that model is skipped for this selection and the next eligible one is tried.
-With none left, the refusal names the provider with `no_answer`. Claude and
-Codex are not pinged: their availability probe already contacts the service
-and reads the remaining quota.
+**Sign of life.** Before assigning a developer or reviewer, the selector
+uses the chosen model for any model-specific ping. A positive ping is valid
+for ten minutes from the response, within the current run. Workers using the
+same provider and model share that result. A successful execution starts a
+new ten-minute window for the provider and model it used. At expiry, the
+selector pings again.
+
+A negative ping skips workers on that provider and model for the current
+selection. If no eligible worker remains, the refusal identifies the silent
+provider with `no_answer`. The next selection retries the ping for an eligible
+worker, so it can return as soon as the model answers, for example after an API
+key is renewed.
+
+Codex checks the app-server `model/list` response without inference. Claude
+sends a lightweight request to the selected model. Ollama checks the installed
+model inventory without loading a model or running inference. Mistral Vibe and
+Gravity rely on their provider availability probes.
 
 ### NVIDIA workers through OpenCode
 
@@ -335,9 +347,12 @@ and reads the remaining quota.
 translation of the `standard` mode. A disabled example is in
 `config/workers.yaml`.
 
-- The probe only checks that the command and the key are present; no quota is
-  observable. The ping is therefore a real one-word request (about 2 s,
-  60 s at most), sent before each selection of such a worker.
+- The readiness probe checks for the command and API key. When NVIDIA model
+  liveness needs a new ping under the ten-minute rule above, AIDO sends a
+  direct HTTPS request with `max_tokens: 1`, using the registry model ID with
+  its first `nvidia/` prefix removed. The ping succeeds when NVIDIA returns
+  HTTP 200 with a choice within 60 seconds. The API key is sent in the
+  authorization header, and redirects are refused.
 - Two workers on the same model never review each other. Declare a second model
   to get an independent NVIDIA reviewer.
 
@@ -349,13 +364,23 @@ on disk rather than a memory-backed `/tmp`). A command that sets `TMPDIR`
 itself, for example `["env", "TMPDIR=/srv/scratch", "make", "test"]`, keeps
 its value.
 
-When it ends, processes still alive in the session the engine launched are
-reported and terminated, so a build daemon started by a command does not
-outlive it. The private directory is then removed. It is kept, and reported,
-when a session process survives or it cannot be removed. The engine never
-purges, ages out or pattern-deletes anything, and symlinks are not followed.
-A cleanup problem is logged, appended to the command's stderr or emitted as
-`execution.cleanup`; it never changes a verdict.
+Each execution passes a unique environment mark to its descendants. On Linux,
+cleanup checks for that mark on processes run by the same user, including
+processes launched in another session or through systemd with the mark.
+Cleanup uses process descriptors to send SIGTERM and then SIGKILL after a
+bounded wait. This protects against PID reuse. A missing mark or unreadable
+environment prevents signaling. The private directory is kept when a process
+survives or cleanup cannot be verified. Cleanup reports appear in the log,
+the command's stderr or the `execution.cleanup` event. The execution verdict
+is preserved.
+
+After an abrupt AIDO stop, the next `aido run` takes the exclusive project
+lock and uses the recorded worker and QA marks for that project to stop and
+report leftover processes before launching a worker. If the Linux process
+scan fails or a marked process survives, the run stops with a diagnostic.
+`aido status` and `aido validate` leave processes alone. Recovery needs an
+intact state database and a matching, readable mark. It leaves temporary
+directories from interrupted executions on disk.
 
 A Python script that fails under Ubuntu's crash hook (Apport) does not raise a
 desktop alert: `APPORT_REPORT_DIR` points into the private directory, and each
@@ -363,10 +388,9 @@ report becomes one warning through the same channels, for example
 `WI-1, Victor, execution 2fa6…: script crashed at 2026-12-31T11:45:34+01:00: /var/tmp/check.py line 39: AssertionError: …`.
 A crash of a compiled program is still handled by the system.
 
-Limits: a process that moved to another session (`setsid`) is neither seen nor
-terminated, and a tool that ignores `TMPDIR` writes where it likes. Unix socket
-paths are limited to about 107 bytes: set a short `execution.tmp_dir` if a tool
-creating sockets under `TMPDIR` fails on a long state path.
+A tool can write outside `TMPDIR`. Unix socket paths are limited to about
+107 bytes. Set a short `execution.tmp_dir` if a tool creating sockets under
+`TMPDIR` fails on a long state path.
 
 ## DEV time budget
 
@@ -425,7 +449,7 @@ comes back:
 | Quota unknown | available, no usable window | eligible, treated as neutral, never as unlimited |
 | Quota exhausted | the provider reports it | not eligible; with a provider-reported reset the WorkItem becomes `WAITING` until then |
 | Provider unavailable | probe error, missing CLI/credentials (`provider_error`, `auth_error`) | not eligible; no deadline is invented |
-| Technical failure of a worker | a failed execution | recovery prefers another worker for that WorkItem; the worker stays enabled |
+| Technical failure of a worker | a failed execution | recovery prefers another worker for that WorkItem; repeated failures can pause the worker |
 
 When an exhausted provider reports several windows, the wait ends at the reset
 of the window that is exhausted (the last one if several are), not at the
@@ -433,6 +457,49 @@ earliest reset of any window. With no reset reported there is no wait: `aido
 run` stops with an error naming each provider's state, the WorkItem stays
 `READY` (or `BLOCKED` with the same cause for DEV B) and the next run selects
 again. A due wait is re-checked against the live probe before it resumes.
+
+### Worker pauses (WI-SANTE-05 / WI-SANTE-06 / WI-SANTE-07)
+
+A worker that repeatedly fails is paused so it is never silently assigned new
+work. Only two causes count as failures: a technical error
+(`technical_error`) or an inactivity stop (`inactivity`) with neither output
+nor verified worker activity since launch. A quota exhaustion, a manual stop,
+a timeout, a frozen test, or a motivated work refusal never count and never
+reset the counter.
+
+Three failures on three distinct WorkItems, without a success between them,
+put the worker in a 1-hour pause. Several failures on the same WorkItem count
+once. WorkItem IDs are qualified by project. A success resets the counter
+and tier to zero at any tier.
+
+| Tier | Pause duration | Escalation trigger |
+| --- | --- | --- |
+| 1 | 1 hour | 3 distinct failed WorkItems |
+| 2 | 24 hours | 1 new failure after the pause is served |
+| 3 | 7 days | 1 new failure after the 24 h pause is served |
+| 4 | out of service (no end date) | 1 new failure after the 7-day pause is served |
+
+An operator may manually reactivate a worker with a mandatory reason, which
+resets the counter and tier to zero. The pause state is persisted in a shared
+SQLite database (`~/.local/state/ai-dev-orchestrator/worker_health.sqlite`)
+surviving restarts and common to all of the user's projects. It holds the
+worker, the tier, the pause end, the counted WorkItems and causes — never a
+worker's output. An unreadable database never stops AIDO: no worker is
+considered paused and a warning is logged.
+
+A paused or out-of-service worker is never selected for development or
+review; the work passes to the next eligible worker. When every eligible
+worker is paused, the refusal names each worker, its cause, and the end of
+its pause. Every pause produces a log warning and a public `worker.paused`
+event (worker, WorkItem, cause, tier, end of pause).
+
+`OrchestratorEngine.workers()` and `status().workers` expose the pause flag,
+tier, last counted failure cause, and ISO 8601 end time for each configured
+worker. The `out_of_service` flag identifies an indefinite pause. Both calls
+read the shared state without creating it, including before project
+initialization. `reactivate_worker(worker_id, reason=...)` requires a
+non-blank reason and raises `EngineError` for an unknown or active worker,
+or when the reset cannot be persisted.
 
 ### Independent review
 

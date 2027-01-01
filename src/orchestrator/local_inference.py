@@ -174,6 +174,8 @@ class LocalInferenceSupervisor:
             return False
 
     async def run(self, admission: LocalAdmission, args, workspace: Path, timeout: float, env, run, runtime: Path, **observers):
+        from orchestrator.posix_subprocess import EXECUTION_MARK_ENV
+
         profile = admission.profile
         qualification = profile.local_qualification
         if qualification is None or admission.responsibility not in qualification.responsibilities:
@@ -232,8 +234,10 @@ class LocalInferenceSupervisor:
             "-p", "NoNewPrivileges=yes", "-p", "ReadOnlyPaths=/sys/fs/cgroup",
             "-p", f"InaccessiblePaths=/run/user/{os.getuid()}/bus",
             "-p", "ReadOnlyPaths=" + " ".join(map(str, (store, self.model_store, *pins))),
-            sys.executable, str(Path(__file__).resolve()), str(spec),
         ]
+        if EXECUTION_MARK_ENV in env:
+            argv.append(f"--setenv={EXECUTION_MARK_ENV}={env[EXECUTION_MARK_ENV]}")
+        argv.extend((sys.executable, str(Path(__file__).resolve()), str(spec)))
         try:
             unit_status, stdout, stderr = await run(argv, workspace, deadline, **observers)
             if unit_status != 0:

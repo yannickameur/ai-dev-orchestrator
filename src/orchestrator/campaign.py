@@ -214,7 +214,7 @@ async def run_campaign(
         if on_command is not None:
             on_command(command.validation_id, None)
         try:
-            result = await runner.run_command(run_id, command, Path(workspace))
+            result = await runner.run_command(run_id, command, Path(workspace), project_id=project_id)
         except asyncio.CancelledError as exc:
             interrupted = runner.interrupted_result(run_id, command, exc, started_at=started_at)
             persist(run_id, command, replace(interrupted, git_sha=head_sha))

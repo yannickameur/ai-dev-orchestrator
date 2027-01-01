@@ -28,6 +28,8 @@ from orchestrator.providers.contracts import (
     UnavailabilityReason,
 )
 from orchestrator.quota_manager import QuotaManager, QuotaPolicy
+from orchestrator.stop_cause import StopCause
+from orchestrator.worker_health import WorkerHealth
 from orchestrator.worker_selector import (
     ExecutionProfile,
     NoEligibleWorkerError,
@@ -1051,3 +1053,191 @@ class TestMistralProviderIntegration:
         source = inspect.getsource(worker_selector_module)
         for needle in ("mistral", "vibe", "milo", "juno"):
             assert needle not in source.lower()
+
+
+class TestWorkerHealthIntegration:
+    """WI-SANTE-06: paused workers are never selected, failures/successes
+    feed WorkerHealth, and all-paused refusals name each paused worker."""
+
+    class _Clock:
+        """Mutable clock for advancing time between failures."""
+
+        def __init__(self, now: datetime) -> None:
+            self.now = now
+
+        def __call__(self) -> datetime:
+            return self.now
+
+    @pytest.fixture
+    def health_and_clock(self, tmp_path):
+        clock = self._Clock(UTC_NOW)
+        health = WorkerHealth(tmp_path / "worker_health.sqlite", clock=clock)
+        try:
+            yield health, clock
+        finally:
+            health.close()
+
+    def _selector_with_health(
+        self,
+        health_and_clock,
+        workers: list[Worker],
+        *, policy: WorkerSelectionPolicy | None = None,
+    ) -> tuple[WorkerSelector, WorkerHealth, QuotaManager]:
+        health, clock = health_and_clock
+        manager = QuotaManager(
+            {"anthropic": FakeAdapter(_state("anthropic"))},
+            QuotaPolicy(state_ttl=timedelta(seconds=3600)), clock=clock,
+        )
+        selector = WorkerSelector(workers, manager, policy, clock=clock, worker_health=health)
+        return selector, health, manager
+
+    # ------------------------------------------------------------------
+    # paused workers are skipped
+    # ------------------------------------------------------------------
+
+    def test_paused_worker_is_skipped_in_favor_of_eligible_one(self, health_and_clock) -> None:
+        alice = _alice()
+        bob = _alice(worker_id="bob_dev_01", display_name="Bob", priority=50)
+        selector, health, _ = self._selector_with_health(health_and_clock, [alice, bob])
+
+        # Pause Alice (tier 1 after 3 distinct failures on 3 work items)
+        health.record_failure("claude_dev_01", "wi-1", StopCause.TECHNICAL_ERROR)
+        health.record_failure("claude_dev_01", "wi-2", StopCause.INACTIVITY, produced_output=False)
+        health.record_failure("claude_dev_01", "wi-3", StopCause.TECHNICAL_ERROR)
+        assert health.pause_state("claude_dev_01").paused is True
+
+        chosen = asyncio.run(
+            selector.select(WorkerSelectionRequest(required_capabilities=frozenset({"developer"})))
+        )
+        assert chosen.worker_id == "bob_dev_01"  # Alice paused, Bob selected
+
+    def test_worker_paused_during_liveness_probe_is_skipped(self, health_and_clock, monkeypatch) -> None:
+        alice = _alice()
+        bob = _alice(worker_id="bob_dev_01", priority=50)
+        selector, health, manager = self._selector_with_health(health_and_clock, [alice, bob])
+        answers = manager.answers
+
+        async def pause_before_answer(provider, model):
+            for item in ("wi-1", "wi-2", "wi-3"):
+                health.record_failure(alice.worker_id, item, StopCause.TECHNICAL_ERROR)
+            return await answers(provider, model)
+
+        monkeypatch.setattr(manager, "answers", pause_before_answer)
+        chosen = asyncio.run(
+            selector.select(WorkerSelectionRequest(required_capabilities=frozenset({"developer"})))
+        )
+        assert chosen.worker_id == bob.worker_id
+
+    def test_all_eligible_paused_refusal_names_each_worker(self, health_and_clock) -> None:
+        alice = _alice()
+        bob = _alice(worker_id="bob_dev_01", display_name="Bob", provider="openai", backend="codex",
+                     model="gpt-5.6-terra")
+        selector, health, _ = self._selector_with_health(health_and_clock, [alice, bob])
+
+        # Pause both workers
+        for wid in ("claude_dev_01", "bob_dev_01"):
+            health.record_failure(wid, "wi-1", StopCause.TECHNICAL_ERROR)
+            health.record_failure(wid, "wi-2", StopCause.INACTIVITY, produced_output=False)
+        health.record_failure("claude_dev_01", "wi-3", StopCause.TECHNICAL_ERROR)
+        health.record_failure("bob_dev_01", "wi-3", StopCause.INACTIVITY, produced_output=False)
+
+        with pytest.raises(NoEligibleWorkerError) as raised:
+            asyncio.run(
+                selector.select(WorkerSelectionRequest(required_capabilities=frozenset({"developer"})))
+            )
+        message = str(raised.value)
+        until = (UTC_NOW + timedelta(hours=1)).isoformat()
+        assert f"claude_dev_01 (technical_error, palier 1, jusqu'au {until})" in message
+        assert f"bob_dev_01 (inactivity, palier 1, jusqu'au {until})" in message
+
+    def test_out_of_service_worker_is_named_in_refusal(self, health_and_clock) -> None:
+        alice = _alice()
+        _, clock = health_and_clock
+        selector, health, _ = self._selector_with_health(health_and_clock, [alice])
+
+        # Drive Alice to out of service (tier 4)
+        for item in ("wi-1", "wi-2", "wi-3"):
+            health.record_failure("claude_dev_01", item, StopCause.TECHNICAL_ERROR)
+        clock.now = UTC_NOW + timedelta(hours=1, seconds=1)
+        health.record_failure("claude_dev_01", "wi-4", StopCause.TECHNICAL_ERROR)  # tier 2
+        clock.now = UTC_NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1)
+        health.record_failure("claude_dev_01", "wi-5", StopCause.TECHNICAL_ERROR)  # tier 3
+        clock.now = (
+            UTC_NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1) + timedelta(days=7, seconds=1)
+        )
+        health.record_failure("claude_dev_01", "wi-6", StopCause.TECHNICAL_ERROR)  # tier 4
+
+        with pytest.raises(NoEligibleWorkerError) as raised:
+            asyncio.run(
+                selector.select(WorkerSelectionRequest(required_capabilities=frozenset({"developer"})))
+            )
+        assert "claude_dev_01 (technical_error, palier 4, hors service sans date de fin)" in str(raised.value)
+
+    def test_strict_review_names_its_paused_independent_worker(self, health_and_clock) -> None:
+        author = _alice()
+        same_provider = _alice(worker_id="same_provider", model="opus")
+        reviewer = _victor()
+        selector, health, _ = self._selector_with_health(
+            health_and_clock, [author, same_provider, reviewer],
+            policy=WorkerSelectionPolicy(require_distinct_provider_for_review=True),
+        )
+        for item in ("wi-1", "wi-2", "wi-3"):
+            health.record_failure(reviewer.worker_id, item, StopCause.TECHNICAL_ERROR)
+
+        request = WorkerSelectionRequest(
+            required_capabilities=frozenset({"developer"}), author_worker_id=author.worker_id,
+        )
+        with pytest.raises(NoEligibleWorkerError) as error:
+            asyncio.run(selector.select(request))
+        assert f"{reviewer.worker_id} (technical_error, palier 1" in str(error.value)
+
+    # ------------------------------------------------------------------
+    # record_success / record_failure feed WorkerHealth
+    # ------------------------------------------------------------------
+
+    def test_record_success_resets_pause_counter(self, health_and_clock) -> None:
+        alice = _alice()
+        selector, health, _ = self._selector_with_health(health_and_clock, [alice])
+
+        # Pause Alice, then record a success
+        health.record_failure("claude_dev_01", "wi-1", StopCause.TECHNICAL_ERROR)
+        health.record_failure("claude_dev_01", "wi-2", StopCause.INACTIVITY, produced_output=False)
+        health.record_failure("claude_dev_01", "wi-3", StopCause.TECHNICAL_ERROR)
+        assert health.pause_state("claude_dev_01").paused is True
+
+        selector.record_success("claude_dev_01", "anthropic", "sonnet")
+        assert health.pause_state("claude_dev_01").tier == 0
+        assert health.pause_state("claude_dev_01").paused is False
+
+    def test_record_failure_returns_pause_when_triggered(self, health_and_clock) -> None:
+        alice = _alice()
+        selector, health, _ = self._selector_with_health(health_and_clock, [alice])
+
+        # First two failures: no pause yet
+        assert selector.record_failure("claude_dev_01", "wi-1", StopCause.TECHNICAL_ERROR) is None
+        assert selector.record_failure("claude_dev_01", "wi-2", StopCause.INACTIVITY, produced_output=False) is None
+        # Third distinct failure: pause triggered
+        pause = selector.record_failure("claude_dev_01", "wi-3", StopCause.TECHNICAL_ERROR)
+        assert pause is not None and pause.paused
+        assert pause == health.pause_state("claude_dev_01")
+
+    def test_non_counting_cause_does_not_record(self, health_and_clock) -> None:
+        alice = _alice()
+        selector, health, _ = self._selector_with_health(health_and_clock, [alice])
+
+        assert selector.record_failure("claude_dev_01", "wi-1", StopCause.QUOTA_REFUSED) is None
+        assert selector.record_failure("claude_dev_01", "wi-2", StopCause.MAX_ITERATIONS) is None
+        assert selector.record_failure("claude_dev_01", "wi-3", StopCause.TIMEOUT) is None
+        assert health.pause_state("claude_dev_01").failed_work_items == ()
+
+    def test_no_health_wired_is_no_op(self) -> None:
+        alice = _alice()
+        clock = self._Clock(UTC_NOW)
+        manager = QuotaManager(
+            {"anthropic": FakeAdapter(_state("anthropic"))},
+            QuotaPolicy(state_ttl=timedelta(seconds=3600)), clock=clock,
+        )
+        selector = WorkerSelector([alice], manager, clock=clock)  # no worker_health
+
+        assert selector.record_failure("claude_dev_01", "wi-1", StopCause.TECHNICAL_ERROR) is None
+        selector.record_success("claude_dev_01", "anthropic", "sonnet")  # no error, just quota_manager

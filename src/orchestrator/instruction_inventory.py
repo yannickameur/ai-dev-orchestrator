@@ -30,6 +30,7 @@ from orchestrator.mvp_manager import (
     _build_mvp_context_block,
     _build_dev_instructions,
     _build_dev_b_instructions,
+    _scoped_guide_paths,
     _MAX_MVP_OBJECTIVE_CHARS,
     _MAX_MVP_CRITERIA_CHARS,
 )
@@ -400,7 +401,7 @@ def inventory_aido_prompt_sources(
             loading_condition=LoadingCondition.ALWAYS,
             status=SourceStatus.INJECTED,
             phase=phase,
-            description="Corrective review framing, WorkItem title, criteria, resume, execution rules, commit governance, completion",
+            description="Code then product review, per-criterion results, resume, execution rules, commit governance, completion",
         ))
     
     return sources
@@ -421,12 +422,7 @@ def inventory_scoped_guides(
         return []
     
     sources = []
-    role = "review" if phase == "dev_b" else "dev"
-    paths = ["AGENTS.md", f"resources/roles/{role}/AGENTS.md"]
-    if work_item.instruction_scope == "frontend":
-        paths.extend(("resources/roles/ux/AGENTS.md", "resources/roles/ui/AGENTS.md"))
-    
-    for path in paths:
+    for path in _scoped_guide_paths(work_item.instruction_scope, phase):
         try:
             blob = git_governance.read_file_at(str(workspace), ref=base_sha, path=path)
             if blob is None:

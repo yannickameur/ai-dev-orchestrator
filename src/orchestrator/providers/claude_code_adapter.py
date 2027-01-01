@@ -6,9 +6,10 @@ parses the resulting JSONL stream, and normalizes it into a
 probes state: it never becomes an execution engine (see
 ``orchestrator.providers.adapter.ProviderAdapter``).
 
-Reference command (see the Ralph spike (Git history)):
+Reference command for the quota probe:
 
-    claude -p --model haiku --output-format stream-json --verbose "<prompt>"
+    claude -p --model haiku --tools "" --system-prompt "Reply OK." \\
+      --strict-mcp-config --setting-sources "" --output-format stream-json --verbose "OK"
 
 Design notes:
 
@@ -77,7 +78,8 @@ from orchestrator.providers.contracts import (
 PROVIDER_NAME = "anthropic"
 SOURCE = "claude_stream_json"
 DEFAULT_MODEL = "haiku"
-DEFAULT_PROBE_PROMPT = "Réponds uniquement STATUS_OK"
+DEFAULT_PROBE_PROMPT = "OK"
+DEFAULT_SYSTEM_PROMPT = "Reply OK."
 DEFAULT_TIMEOUT_SECONDS = 60.0
 
 SubprocessRunner = Callable[[Sequence[str], float], Awaitable[tuple[int, bytes, bytes]]]
@@ -133,6 +135,7 @@ class ClaudeCodeAdapter(ProviderAdapter):
         *,
         model: str = DEFAULT_MODEL,
         prompt: str = DEFAULT_PROBE_PROMPT,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         claude_binary: str = "claude",
         subprocess_runner: SubprocessRunner | None = None,
@@ -149,9 +152,13 @@ class ClaudeCodeAdapter(ProviderAdapter):
         It is ignored when an explicit ``subprocess_runner`` is supplied,
         since a caller providing its own runner already owns the
         environment a probe subprocess sees.
+
+        ``system_prompt`` is the short system instruction sent with every
+        probe and ping (default ``"Reply OK."``).
         """
         self._model = model
         self._prompt = prompt
+        self._system_prompt = system_prompt
         self._timeout_seconds = timeout_seconds
         self._claude_binary = claude_binary
         self._provider_name = provider_name
@@ -164,23 +171,61 @@ class ClaudeCodeAdapter(ProviderAdapter):
             self._run_subprocess = _default_subprocess_runner
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
-    async def probe(self) -> ProviderState:
+    async def _run_lightweight_request(self, model: str) -> tuple[int, bytes, bytes]:
         args = [
             self._claude_binary,
             "-p",
             "--model",
-            self._model,
+            model,
+            "--tools",
+            "",
+            "--system-prompt",
+            self._system_prompt,
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
             "--output-format",
             "stream-json",
             "--verbose",
             self._prompt,
         ]
-        exit_code, stdout, stderr = await self._run_subprocess(args, self._timeout_seconds)
+        return await self._run_subprocess(args, self._timeout_seconds)
+
+    async def probe(self) -> ProviderState:
+        exit_code, stdout, stderr = await self._run_lightweight_request(self._model)
         observed_at = self._clock()
         if exit_code != 0:
             raise ClaudeProcessError(exit_code, stderr.decode("utf-8", errors="replace"))
         lines = stdout.decode("utf-8", errors="replace").splitlines()
         return parse_claude_stream(lines, observed_at=observed_at, provider=self._provider_name)
+
+    async def ping(self, model: str) -> bool:
+        """One live sign of life of ``model``: a light request to that model.
+
+        Sends the same lightweight request as the probe (no tools, no MCP
+        servers, no user settings, short system instruction) to ``model``
+        rather than the probe's own model. Positive only if an error-free
+        result returns. An unknown model, an error, or a timeout exceeded
+        gives a negative ping — never an exception.
+        """
+        try:
+            exit_code, stdout, _stderr = await self._run_lightweight_request(model)
+        except Exception:
+            # Subprocess failure (launch, kill, timeout) → not answering.
+            return False
+        if exit_code != 0:
+            # Non-zero exit (e.g. unknown model) → not answering.
+            return False
+        try:
+            lines = stdout.decode("utf-8", errors="replace").splitlines()
+            events = _parse_json_lines(lines)
+        except Exception:
+            # Unreadable/invalid stream → not answering.
+            return False
+        result_events = [event for event in events if event.get("type") == "result"]
+        if not result_events:
+            return False
+        return result_events[-1].get("is_error") is False
 
 
 def parse_claude_stream(
@@ -232,9 +277,12 @@ def _parse_json_lines(lines: Sequence[str]) -> list[dict]:
         if not stripped:
             continue
         try:
-            events.append(json.loads(stripped))
+            event = json.loads(stripped)
         except json.JSONDecodeError as exc:
             raise ClaudeStreamParseError(f"invalid JSON line in Claude stream: {exc}") from exc
+        if not isinstance(event, dict):
+            raise ClaudeStreamParseError("expected a JSON object in Claude stream")
+        events.append(event)
     return events
 
 

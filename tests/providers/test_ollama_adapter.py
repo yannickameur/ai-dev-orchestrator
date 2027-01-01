@@ -152,7 +152,10 @@ def test_loaded_inventory_cannot_make_missing_model_eligible() -> None:
     ("registry.local:11434/team/model", "registry.local:11434/team/model:latest"),
 ])
 def test_bare_model_and_latest_tag_are_equivalent(required: str, listed: str) -> None:
+    urls = []
+
     async def get(url: str, timeout: float):
+        urls.append(url)
         models = [{"name": listed}] if url.endswith("/api/tags") else []
         return 200, json.dumps({"models": models}).encode()
 
@@ -161,6 +164,7 @@ def test_bare_model_and_latest_tag_are_equivalent(required: str, listed: str) ->
         WorkerSelectionRequest(required_capabilities={"development"})
     ))
     assert selected is worker
+    assert sorted(url.rsplit("/", 1)[-1] for url in urls) == ["ps", "tags"]
 
 
 def test_failed_local_probe_does_not_block_cloud_selection() -> None:

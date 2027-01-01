@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-import tempfile
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -24,7 +24,7 @@ from orchestrator.instruction_inventory import (
     export_inventory_json,
 )
 from orchestrator.project_state import MVP, WorkItem, WorkItemStatus, MVPStatus
-from orchestrator.git_governance import GitGovernanceService, GitWorkItemStore, GitGovernancePolicy
+from orchestrator.git_governance import GitGovernanceService
 from orchestrator.worker_selector import Worker, ExecutionProfile, QualityTier
 
 
@@ -148,6 +148,27 @@ class TestInventoryScopedGuides:
         wi = self._make_work_item(scope="backend")
         sources = inventory_scoped_guides(wi, Path("/tmp"), "abc123", "dev_a", None)
         assert sources == []
+
+    @pytest.mark.parametrize("phase", ["dev_a", "dev_b", "dev_fix"])
+    def test_scoped_inventory_reports_qa_guide_only_for_dev_b(self, tmp_path: Path, phase: str) -> None:
+        qa_path = "resources/roles/qa/AGENTS.md"
+        content = "# Recette\n"
+        git_governance = Mock(spec=GitGovernanceService)
+        git_governance.read_file_at.return_value = content.encode()
+
+        wi = self._make_work_item(scope="backend")
+        sources = inventory_scoped_guides(wi, tmp_path, "abc123", phase, git_governance)
+
+        qa_sources = [source for source in sources if source.path == qa_path]
+        assert len(qa_sources) == (1 if phase == "dev_b" else 0)
+        if phase == "dev_b":
+            [source] = qa_sources
+            git_governance.read_file_at.assert_any_call(str(tmp_path), ref="abc123", path=qa_path)
+            assert source.status == SourceStatus.INJECTED
+            assert source.phase == phase
+            assert source.size_chars == len(content)
+            assert source.content_hash == _hash_content(content)
+            assert source.loading_condition == LoadingCondition.CONDITIONAL_SCOPE
 
 
 class TestInventoryRalphInjections:

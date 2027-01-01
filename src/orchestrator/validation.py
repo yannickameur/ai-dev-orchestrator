@@ -454,6 +454,11 @@ CREATE TABLE IF NOT EXISTS validation_run_manifests (
     manifest_json TEXT NOT NULL,
     recorded_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS validation_execution_marks (
+    project_id TEXT NOT NULL,
+    mark TEXT NOT NULL,
+    PRIMARY KEY (project_id, mark)
+);
 """
 
 
@@ -496,6 +501,17 @@ class ValidationStore:
 
     def close(self) -> None:
         self._conn.close()
+
+    def record_execution_mark(self, project_id: str, mark: str) -> None:
+        """Commit the mark before the command can launch."""
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO validation_execution_marks (project_id, mark) VALUES (?, ?)", (project_id, mark),
+            )
+
+    def list_execution_marks(self, project_id: str) -> list[str]:
+        rows = self._conn.execute("SELECT mark FROM validation_execution_marks WHERE project_id = ?", (project_id,))
+        return [row["mark"] for row in rows]
 
     def set_project_commands(self, project_id: str, commands: Sequence[ValidationCommand]) -> None:
         """Replaces the full configured validation set for a project."""
@@ -699,10 +715,8 @@ async def _default_subprocess_runner(
     argv: Sequence[str], cwd: Path, timeout: float, *, tmp: ExecutionTmp | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Delegates to ``orchestrator.posix_subprocess.run_in_new_process_group``
-    (P18-03): the configured validation command (``pytest``/``ruff``/
-    ``npm``/...) — and any worker process it spawns, staying in the same
-    POSIX process group — is terminated as a whole on a real timeout or
-    an external cancellation (Ctrl+C), never just the direct child PID.
+    for the validation command and cleanup of its marked descendants,
+    including those that detach from its session.
     A real timeout is translated into this module's own
     ``ValidationTimeoutError``; an external cancellation
     (``asyncio.CancelledError``) is never caught here — it propagates
@@ -715,11 +729,13 @@ async def _default_subprocess_runner(
     then (rightly) refuse as a dirty working tree."""
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     session = None
+    mark = None
     if tmp is not None:
         env.update(tmp.env())
         session = tmp.session
+        mark = tmp.mark  # every descendant inherits the execution mark (WI-PROC-01)
     try:
-        return await run_in_new_process_group(argv, cwd, timeout, env=env, session=session)
+        return await run_in_new_process_group(argv, cwd, timeout, env=env, session=session, mark=mark)
     except asyncio.TimeoutError as exc:
         stdout, stderr = partial_output(exc)
         raise ValidationTimeoutError(
@@ -923,7 +939,7 @@ class QualityGateRunner:
         for command in commands:
             started_at = self._clock()
             try:
-                result = await self._run_one(run_id, command, cwd, work_item_id=work_item_id)
+                result = await self._run_one(run_id, command, cwd, project_id=project_id, work_item_id=work_item_id)
             except asyncio.CancelledError as exc:
                 self._store.record_result(
                     run_id, project_id, self.interrupted_result(run_id, command, exc, started_at=started_at),
@@ -963,11 +979,10 @@ class QualityGateRunner:
             )
 
     async def run_command(
-        self, validation_run_id: str, command: ValidationCommand, cwd: Path
+        self, validation_run_id: str, command: ValidationCommand, cwd: Path, *, project_id: str | None = None,
     ) -> ValidationResult:
-        """Executes one command without persisting it: for a caller that has to
-        check the workspace before trusting and recording the outcome."""
-        return await self._run_one(validation_run_id, command, cwd)
+        """Execute one command and leave result persistence to the caller."""
+        return await self._run_one(validation_run_id, command, cwd, project_id=project_id)
 
     def interrupted_result(
         self, validation_run_id: str, command: ValidationCommand, cancelled: BaseException, *,
@@ -986,7 +1001,8 @@ class QualityGateRunner:
         )
 
     async def _run_one(
-        self, validation_run_id: str, command: ValidationCommand, cwd: Path, *, work_item_id: str | None = None,
+        self, validation_run_id: str, command: ValidationCommand, cwd: Path, *,
+        project_id: str | None, work_item_id: str | None = None,
     ) -> ValidationResult:
         if self._tmp_base is None:
             return await self._launch(validation_run_id, command, cwd, self._run_subprocess)
@@ -1004,6 +1020,8 @@ class QualityGateRunner:
                 stderr=_bounded(f"could not create a private TMPDIR under {self._tmp_base}: {exc}"),
             )
         try:
+            if project_id is not None:
+                self._store.record_execution_mark(project_id, tmp.mark)
             result = await self._launch(
                 validation_run_id, command, cwd, functools.partial(self._run_subprocess, tmp=tmp),
             )

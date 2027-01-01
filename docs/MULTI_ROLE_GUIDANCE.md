@@ -9,7 +9,7 @@ Source canonique : les fichiers `AGENTS.md` et `resources/roles/*/AGENTS.md` de 
 | `AGENTS.md` | Invariants communs, périmètre, réemploi, sécurité et autorisations | [Commun](../AGENTS.md) |
 | `resources/roles/dev/AGENTS.md` | Conception, sécurité et TDD du développeur | [DEV](../resources/roles/dev/AGENTS.md) |
 | `resources/roles/review/AGENTS.md` | Revue indépendante et corrections avérées | [REVIEW](../resources/roles/review/AGENTS.md) |
-| `resources/roles/qa/AGENTS.md` | Préparation des scénarios, invariants et résultats QA | [QA](../resources/roles/qa/AGENTS.md) |
+| `resources/roles/qa/AGENTS.md` | Complément de recette du produit pour DEV B | [QA](../resources/roles/qa/AGENTS.md) |
 | `resources/roles/ux/AGENTS.md` | Parcours, utilisabilité et accessibilité | [UX](../resources/roles/ux/AGENTS.md) |
 | `resources/roles/ui/AGENTS.md` | Composants, états, responsive et conventions UI | [UI](../resources/roles/ui/AGENTS.md) |
 
@@ -17,21 +17,21 @@ Source canonique : les fichiers `AGENTS.md` et `resources/roles/*/AGENTS.md` de 
 
 Le moteur supporte le chargement des guides de rôle via un champ optionnel `instruction_scope` sur le WorkItem (valeurs `backend` ou `frontend`). Quand ce champ est déclaré :
 
-- **backend** : charge `AGENTS.md` + `resources/roles/dev/AGENTS.md` (DEV A/DEV FIX) ou `resources/roles/review/AGENTS.md` (DEV B)
+- **backend** : charge `AGENTS.md` + `resources/roles/dev/AGENTS.md` (DEV A/DEV FIX) ou `resources/roles/review/AGENTS.md` et `resources/roles/qa/AGENTS.md` (DEV B, quand il existe à la base gouvernée)
 - **frontend** : ajoute `resources/roles/ux/AGENTS.md` et `resources/roles/ui/AGENTS.md`
 
 Le chargement s'effectue au SHA de base Git gouverné du WorkItem, compose un bloc unique et le transmet via le prompt Ralph existant. Un guide obligatoire manquant ou illisible produit un diagnostic avant le lancement de la phase.
 
-Un WorkItem sans `instruction_scope` ne reçoit pas les guides de rôle par ce mécanisme. Pour un lot d'interface, le projet déclare `Instruction scope: frontend` et versionne les guides requis avant le SHA de base du WorkItem. Ce chargement ne garantit ni la découverte des skills natifs du backend ni la consultation effective d'une maquette : les références approuvées doivent être déclarées dans la roadmap et vérifiées pendant la recette. La compatibilité avec l'absence de périmètre est préservée (données, roadmaps, appels historiques). `WorkerSelector` reste seul responsable de la sélection du worker. [Moteur](../src/orchestrator/mvp_manager.py) [Passation](../src/orchestrator/handoff.py)
+La consigne native demande à DEV B de revoir le code, puis de vérifier le produit par ses points d’entrée réels dans la même exécution. Elle s’applique avec ou sans `instruction_scope`, y compris à la reprise. Pour un lot d'interface, le projet déclare `Instruction scope: frontend` et versionne les guides requis avant le SHA de base du WorkItem. Les références approuvées doivent être déclarées dans la roadmap et vérifiées pendant la recette. `WorkerSelector` reste seul responsable de la sélection du worker. [Moteur](../src/orchestrator/mvp_manager.py) [Passation](../src/orchestrator/handoff.py)
 
 ### Faire bénéficier un projet de ces guides
 
 1. Écrire dans le dépôt cible un `AGENTS.md` propre au projet (celui de ce dépôt décrit le moteur et ne se copie pas).
-2. Copier `scripts/run_recipe.py`, `resources/roles/{dev,review}/AGENTS.md`, plus `ux` et `ui` pour le périmètre `frontend`, aux mêmes chemins.
+2. Copier `scripts/run_recipe.py` et `resources/roles/{dev,review}/AGENTS.md` aux mêmes chemins. Ajouter `ux` et `ui` pour le périmètre `frontend`, et `qa` si le projet fournit un complément de recette à DEV B.
 3. Les committer sur la branche de base, hors d'un lot en cours : le moteur les lit au SHA de base du WorkItem.
 4. Déclarer `instruction_scope` (ligne `Instruction scope:` d'une ROADMAP AIDO) sur les nouveaux WorkItems.
 
-`aido init` ne crée pas ces guides. Les lots sans périmètre gardent leur comportement, sans migration.
+`aido init` ne crée pas ces guides. Le périmètre reste facultatif.
 
 À la reprise, un worker reçoit les guides et la dernière passation (action suivante, SHA, points ouverts, note bornée à 500 caractères), pas l'historique des exécutions. DEV B reçoit les critères et examine le diff committé, sans compte rendu détaillé de DEV A : des résultats manuels ne sont réutilisables que s'ils sont consignés dans la passation, les commits ou les documents du projet.
 
@@ -41,7 +41,7 @@ Les référentiels demandent des pratiques adaptées à la surface changée. Val
 
 Le TDD est une pratique solo et obligatoire, sur la logique (fonctions, méthodes, règles), pas sur l'interface. Le moteur l'envoie à chaque phase de développement, même sans `instruction_scope`. Dans une même session, le worker écrit un seul test qui échoue pour la raison attendue, juste assez de code pour le faire passer, rejoue les tests, remanie, puis recommence sans s'arrêter ni passer la main. Un refactor éventuel conserve le comportement et fait rejouer les tests. La même méthode s'applique aux corrections de DEV B et de DEV FIX. Chaque développeur effectue la séquence dans son travail. Une revue sans correction ne crée aucun test artificiel. Rapporter les tests exécutés et leurs résultats observés dans le compte rendu habituel. La QA produit le verdict à partir des mécanismes existants, sans nouvelle preuve ou gate TDD.
 
-Le workflow reste DEV A → DEV B indépendant → QA déterministe au SHA → intégration Git gouvernée. En cas d'échec QA, les règles actuelles gardent DEV FIX → QA et les reprises bornées. Le guide QA aide à préparer les scénarios. La QA n'effectue aucune passe LLM supplémentaire. [Workflow moteur](../src/orchestrator/mvp_manager.py) [Gouvernance QA](QA_GOVERNANCE.md)
+Le workflow suit DEV A → DEV B indépendant → QA déterministe au SHA → intégration Git gouvernée. En cas d'échec QA, DEV FIX reprend les corrections, puis le moteur relance les commandes QA selon la politique de reprise. [Workflow moteur](../src/orchestrator/mvp_manager.py) [Gouvernance QA](QA_GOVERNANCE.md)
 
 ## Périmètre de recette et reprise
 
@@ -79,5 +79,4 @@ Limites : seul ce qui est lancé par le lanceur est couvert (pas `python3 script
 
 ## Notes de cohérence
 
-- `resources/roles/qa/AGENTS.md` est conservé comme documentation : la QA ne charge aucun guide au lancement (voir le tableau de chargement) et le verdict reste produit par les commandes. Il ne sera retiré que s'il est démontré inutile.
 - `CLAUDE.md` n'est volontairement pas ajouté. Claude Code lit `CLAUDE.md` de lui-même, tandis que le moteur injecte déjà les guides par le prompt de Ralph pour tous les backends : un second chargement pour le seul backend Claude ferait doublon, voire se contredirait. Il faut d'abord observer le comportement natif de Claude Code face aux instructions injectées.

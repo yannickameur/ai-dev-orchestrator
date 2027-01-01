@@ -231,27 +231,39 @@ def test_no_answering_worker_is_an_explicit_refusal():
         _select(_pinged_selector([_vivi(), _vidia()], _Answering("nvidia", silent={NEMOTRON})))
 
 
+def test_positive_ping_is_shared_between_developer_and_reviewer_workers():
+    adapter = _Answering("nvidia")
+    author = _worker("author", "openai", "codex", "gpt-x", priority=-1)
+    selector = _pinged_selector([_vivi(), _vidia(), author], adapter)
+
+    assert _select(selector, excluded_worker_ids=frozenset({"vidia"})).worker_id == "vivi"
+    assert _select(selector, author_worker_id="author", excluded_worker_ids=frozenset({"vivi"})).worker_id == "vidia"
+    assert adapter.pinged == [NEMOTRON]
+
+
+@pytest.mark.parametrize("author_worker_id", [None, "author"])
+def test_silent_worker_returns_on_the_next_selection(author_worker_id):
+    adapter = _Answering("nvidia", silent={NEMOTRON})
+    author = _worker("author", "openai", "codex", "gpt-x")
+    selector = _pinged_selector([_vivi(), author], adapter)
+    request = dict(author_worker_id=author_worker_id, excluded_worker_ids=frozenset({"author"}))
+
+    with pytest.raises(NoEligibleWorkerError, match="nvidia: no_answer"):
+        _select(selector, **request)
+    adapter.silent.clear()
+    assert _select(selector, **request).worker_id == "vivi"
+    assert adapter.pinged == [NEMOTRON, NEMOTRON]
+
+
+def test_execution_success_is_reused_by_the_selector():
+    adapter = _Answering("nvidia", silent={NEMOTRON})
+    selector = _pinged_selector([_vivi()], adapter)
+
+    selector.record_success("vivi", "nvidia", NEMOTRON)
+
+    assert _select(selector).worker_id == "vivi"
+    assert adapter.pinged == []
+
+
 def test_a_provider_without_ping_relies_on_its_own_probe():
     assert _select(_selector([_worker("sonnet", "anthropic", "claude_code", "claude-sonnet-5-5")])).worker_id == "sonnet"
-
-
-@pytest.mark.parametrize("script,answers", [
-    ("""echo '{"type":"step_start"}'; echo '{"type":"text","part":{"text":"OK"}}'""", True),
-    ("""echo '{"type":"step_start"}'""", False),  # seen for real: model withdrawn, exit code 0
-    ("""echo '{"type":"error"}'; exit 1""", False),
-    ("sleep 30", False),
-])
-def test_nvidia_ping_needs_a_real_answer_of_the_model(tmp_path, script, answers):
-    from orchestrator.providers.opencode_nvidia_adapter import OpenCodeNvidiaAdapter
-
-    cli = tmp_path / "opencode"
-    cli.write_text(f"#!/bin/sh\n{script}\n")
-    cli.chmod(0o755)
-    adapter = OpenCodeNvidiaAdapter(cli=str(cli), ping_timeout_seconds=1)
-    assert asyncio.run(adapter.ping(NEMOTRON)) is answers
-
-
-def test_nvidia_ping_without_cli_is_no_answer(tmp_path):
-    from orchestrator.providers.opencode_nvidia_adapter import OpenCodeNvidiaAdapter
-
-    assert asyncio.run(OpenCodeNvidiaAdapter(cli=str(tmp_path / "absent")).ping(NEMOTRON)) is False

@@ -13,7 +13,6 @@ def isolated_environment(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user-config"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for key, value in {
         "GIT_AUTHOR_NAME": "Bootstrap Test", "GIT_COMMITTER_NAME": "Bootstrap Test",
         "GIT_AUTHOR_EMAIL": "bootstrap@example.invalid",

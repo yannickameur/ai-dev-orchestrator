@@ -58,6 +58,7 @@ from orchestrator.qa import (
 )
 from orchestrator.recovery import RecoveryCoordinator
 from orchestrator.ralph_execution_engine import ExecutionResult
+from orchestrator.stop_cause import StopCause
 from orchestrator.validation import (
     QualityGateRunner,
     ValidationCommand,
@@ -68,6 +69,7 @@ from orchestrator.validation import (
     ValidationStore,
 )
 from orchestrator.wait import WaitStore
+from orchestrator.worker_health import WorkerHealth
 from orchestrator.worker_selector import (
     NoEligibleWorkerError,
     ProviderSelectionDiagnostic,
@@ -158,6 +160,7 @@ class ScriptedWorkerSelector:
     def __init__(self, script: list) -> None:
         self._script = list(script)
         self.requests: list = []
+        self.successes: list[tuple[str, str]] = []
 
     async def select(self, request):
         self.requests.append(request)
@@ -166,8 +169,11 @@ class ScriptedWorkerSelector:
             raise outcome
         return outcome
 
+    def record_success(self, worker_id: str, provider: str, model: str) -> None:
+        self.successes.append((provider, model))
 
-def _real_worker_selector(workers: list[Worker]):
+
+def _real_worker_selector(workers: list[Worker], *, worker_health: WorkerHealth | None = None):
     from orchestrator.providers.adapter import ProviderAdapter
     from orchestrator.providers.contracts import ProviderAvailability, ProviderState
     from orchestrator.quota_manager import QuotaManager, QuotaPolicy
@@ -188,7 +194,7 @@ def _real_worker_selector(workers: list[Worker]):
         {"anthropic": _AlwaysAvailableAdapter("anthropic"), "openai": _AlwaysAvailableAdapter("openai")},
         QuotaPolicy(state_ttl=timedelta(hours=1)), clock=lambda: UTC_NOW,
     )
-    return WorkerSelector(workers, manager)
+    return WorkerSelector(workers, manager, worker_health=worker_health)
 
 
 def _real_worker_selector_with_unavailable(workers: list[Worker], *, unavailable_provider: str):
@@ -392,7 +398,7 @@ _DEV_B_RECIPE = "sans refaire toute la recette de DEV A"
 
 
 def _commit_real_guides(repo: Path) -> None:
-    for path in ("AGENTS.md", *(f"resources/roles/{r}/AGENTS.md" for r in ("dev", "review", "ux", "ui"))):
+    for path in ("AGENTS.md", *(f"resources/roles/{r}/AGENTS.md" for r in ("dev", "review", "qa", "ux", "ui"))):
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         (repo / path).write_bytes((_GUIDES_ROOT / path).read_bytes())
     _run_git(repo, "add", "AGENTS.md", "resources")
@@ -455,17 +461,23 @@ class TestRepositoryGuidesReachTheWorkers:
 
 
 class TestWorkItemNominalFlow:
+    @pytest.mark.parametrize("qa_at_base", [True, False])
     @pytest.mark.parametrize("scope,extra", [("backend", ()), ("frontend", ("ux", "ui"))])
-    def test_scoped_guides_use_governed_base_for_each_role(self, tmp_path: Path, scope: str, extra: tuple[str, ...]) -> None:
+    def test_scoped_guides_use_governed_base_for_each_role(
+        self, tmp_path: Path, scope: str, extra: tuple[str, ...], qa_at_base: bool,
+    ) -> None:
+        qa_path = "resources/roles/qa/AGENTS.md"
         stack = _new_stack(
             tmp_path, workers=[_worker("alice"), _worker("victor", provider="openai", backend="codex")],
             work_item_options={"title": "A", "instruction_scope": scope},
-            dev_actions=[_commit_action("resources/roles/dev/AGENTS.md", "changed after base\n", "change guide"), None],
+            dev_actions=[_commit_action(qa_path, "changed after base\n", "change QA guide"), None],
         )
         repo = stack["repo"]
         paths = ("AGENTS.md", "resources/roles/dev/AGENTS.md", "resources/roles/review/AGENTS.md") + tuple(
             f"resources/roles/{role}/AGENTS.md" for role in extra
         )
+        if qa_at_base:
+            paths += (qa_path,)
         for path in paths:
             file = repo / path
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -480,6 +492,9 @@ class TestWorkItemNominalFlow:
         assert "base guide AGENTS.md" in first and "base guide AGENTS.md" in second
         assert "base guide resources/roles/dev/AGENTS.md" in first
         assert "base guide resources/roles/review/AGENTS.md" in second
+        assert qa_path not in first
+        assert (qa_path in second) is qa_at_base
+        assert (f"base guide {qa_path}" in second) is qa_at_base
         assert "changed after base" not in second
         for role in extra:
             assert f"base guide resources/roles/{role}/AGENTS.md" in first
@@ -1662,12 +1677,13 @@ class TestWorkItemDevBQuotaWait:
         alice, victor = _worker("alice"), _worker("victor", provider="openai", backend="codex")
         repo = _git_repo(tmp_path)
         project_store, handoff_store = _stores(tmp_path, repo)
-        project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A")
+        project_store.create_work_item(work_item_id="wi-1", mvp_id="mvp-1", title="A", instruction_scope="backend")
+        _commit_real_guides(repo)
         git_service, git_store = _git_service(tmp_path)
         qa_run_store = QARunStore(tmp_path / "qa_runs.sqlite3", clock=lambda: UTC_NOW)
         branches: list[str] = []
         engine = WorkItemFlowFakeEngine(dev_actions=[
-            _commit_action("feature.py", "x = 1\n", "DEV A"),
+            _commit_action("resources/roles/qa/AGENTS.md", "replacement guide after base\n", "DEV A"),
             lambda repo: branches.append(_checked_out_branch(repo)),
         ])
         clock_box = {"now": UTC_NOW}
@@ -1707,6 +1723,10 @@ class TestWorkItemDevBQuotaWait:
         dev_requests = [r for r in engine.requests if r.role == "developer"]
         assert dev_requests[0].worker.worker_id == "alice"
         assert dev_requests[1].worker.worker_id == "victor"
+        resumed = dev_requests[1].instructions
+        assert "Recette du produit (DEV B)" in resumed
+        assert "replacement guide after base" not in resumed
+        assert resumed.index("Code review:") < resumed.index("Product review:")
         assert git_store.get("wi-1").status is GitWorkItemStatus.MERGED
 
     def test_structurally_no_second_developer_blocks_not_waits(self, tmp_path: Path) -> None:
@@ -2072,7 +2092,7 @@ class TestOnEventFineGrainedEvents:
             ],
             qa_script=[_fail_for],  # first QA fails; the fake defaults to PASS afterwards
         )
-        for role in (None, "dev", "review", "ux", "ui"):
+        for role in (None, "dev", "review", "qa", "ux", "ui"):
             path = "AGENTS.md" if role is None else f"resources/roles/{role}/AGENTS.md"
             guide = stack["repo"] / path
             guide.parent.mkdir(parents=True, exist_ok=True)
@@ -2111,6 +2131,7 @@ class TestOnEventFineGrainedEvents:
         fix_prompt = stack["engine"].requests[2].instructions
         assert "guide dev" in fix_prompt and "guide ux" in fix_prompt and "guide ui" in fix_prompt
         assert "guide review" not in fix_prompt
+        assert "guide qa" not in fix_prompt and "Product review:" not in fix_prompt
 
     def test_on_event_none_is_unaffected(self, tmp_path: Path) -> None:
         """Byte-for-byte pre-P18 behavior when on_event is omitted."""
@@ -2521,6 +2542,108 @@ def _status(stack, work_item_id: str = "wi-1") -> WorkItemStatus:
     return stack["project_store"].get_work_item(work_item_id).status
 
 
+@pytest.mark.parametrize("scenario", ["normal", "concurrent_reset", "callback_failure", "pause_callback_failure"])
+def test_worker_failure_on_same_local_id_in_another_project_triggers_pause(
+    tmp_path, caplog, monkeypatch, scenario,
+):
+    workers = _pool()
+    db = tmp_path / "worker_health.sqlite"
+    health = WorkerHealth(db, clock=lambda: UTC_NOW)
+    try:
+        health.record_failure("alice", "other-project/wi-1", StopCause.TECHNICAL_ERROR)
+        health.record_failure("alice", "third-project/wi-1", StopCause.TECHNICAL_ERROR)
+        if scenario == "concurrent_reset":
+            record_failure = health.record_failure
+
+            def fail_and_reset(*args, **kwargs):
+                outcome = record_failure(*args, **kwargs)
+                other = WorkerHealth(db, clock=lambda: UTC_NOW)
+                try:
+                    other.reactivate("alice", "operator reset")
+                finally:
+                    other.close()
+                return outcome
+
+            monkeypatch.setattr(health, "record_failure", fail_and_reset)
+        selector = _real_worker_selector(workers, worker_health=health)
+        stack = _stop_stack(tmp_path, workers=workers, script=["silent"], selector=selector)
+        events = []
+
+        def on_event(event):
+            events.append(event)
+            if scenario == "callback_failure" and event.kind == "dev_a.failed":
+                raise RuntimeError("could not deliver phase transition")
+            if scenario == "pause_callback_failure" and event.kind == "worker.paused":
+                raise RuntimeError("sensitive renderer data")
+
+        run = stack["manager"].run_next_work_item("mvp-1", on_event=on_event)
+        if scenario == "callback_failure":
+            with pytest.raises(RuntimeError, match="could not deliver phase transition"):
+                asyncio.run(run)
+        else:
+            asyncio.run(run)
+
+        until = (UTC_NOW + timedelta(hours=1)).isoformat()
+        [pause] = [e for e in events if e.kind == "worker.paused"]
+        assert pause.phase == "dev_a"
+        assert pause.work_item_id == "wi-1"
+        assert pause.payload == dict(
+            worker="alice", work_item="proj-1/wi-1", cause="technical_error", tier=1, until=until,
+        )
+        state = health.pause_state("alice")
+        if scenario == "concurrent_reset":
+            assert not state.paused
+        else:
+            assert state.failed_work_items[-1] == ("proj-1/wi-1", "technical_error")
+        assert f"worker alice paused (tier 1, until {until}) after technical_error on proj-1/wi-1" in caplog.text
+        if scenario == "pause_callback_failure":
+            assert "worker.paused delivery failed" in caplog.text
+            assert "sensitive renderer data" not in caplog.text
+    finally:
+        health.close()
+
+
+def test_review_and_fix_failures_pause_workers_and_recovery_selects_alternatives(tmp_path):
+    workers = _pool()
+    health = WorkerHealth(tmp_path / "worker_health.sqlite", clock=lambda: UTC_NOW)
+    try:
+        for item in ("proj-1/wi-a", "proj-1/wi-b"):
+            for worker_id in ("alice", "victor"):
+                health.record_failure(worker_id, item, StopCause.TECHNICAL_ERROR)
+        selector = _real_worker_selector(workers, worker_health=health)
+        stack = _stop_stack(tmp_path, workers=workers, selector=selector, script=[
+            ("ok", _commit_action("feature.py", "x = 1\n", "develop")), "silent", "ok", "silent",
+            ("ok", _commit_action("feature.py", "x = 2\n", "fix")),
+        ])
+        stack["qa_engine"]._script.append(
+            lambda request: _qa_result(head_sha=request.head_sha, regressions=("tests/test_x.py::test_foo",)),
+        )
+        events = []
+
+        async def run_next():
+            result = await stack["manager"].run_next_work_item("mvp-1", on_event=events.append)
+            return result.work_item.status
+
+        assert asyncio.run(run_next()) is WorkItemStatus.RECOVERY_REQUIRED
+        assert not health.pause_state("alice").failed_work_items
+        assert health.pause_state("victor").paused
+        assert asyncio.run(run_next()) is WorkItemStatus.NEEDS_REWORK
+        for item in ("proj-1/wi-c", "proj-1/wi-d"):
+            health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+        assert asyncio.run(run_next()) is WorkItemStatus.RECOVERY_REQUIRED
+        assert health.pause_state("alice").paused
+        assert asyncio.run(run_next()) is WorkItemStatus.COMPLETED
+
+        assert [(event.phase, event.worker_id) for event in events if event.kind == "worker.paused"] == [
+            ("dev_b", "victor"), ("dev_fix", "alice"),
+        ]
+        assert [request.worker.worker_id for request in stack["engine"].requests] == [
+            "alice", "victor", "yannick", "alice", "yannick",
+        ]
+    finally:
+        health.close()
+
+
 class TestRecoverableStopsAreNotTerminal:
     def test_max_iterations_after_useful_commits_resumes_dev_b_only_with_another_worker(
         self, tmp_path: Path,
@@ -2648,6 +2771,9 @@ class TestRecoverableStopsAreNotTerminal:
 
         assert result.work_item.status is WorkItemStatus.COMPLETED
         assert len(engine.requests) == 3  # DEV A, interrupted DEV B, resumed DEV B
+        resumed = engine.requests[2].instructions
+        assert resumed.index("Code review:") < resumed.index("Product review:")
+        assert "result per criterion" in resumed
         assert "DEV A work" in _run_git(stack["repo"], "log", "--format=%s", "work/wi-1").stdout
 
     def test_qa_fail_dev_fix_stop_resumes_as_rework_with_qa_findings(self, tmp_path: Path) -> None:
@@ -2675,6 +2801,8 @@ class TestAuditedReopenOfFailedWorkItem:
         ])
         manager = stack["manager"]
         assert asyncio.run(manager.run_next_work_item("mvp-1")).work_item.status is WorkItemStatus.FAILED
+        assert stack["qa_engine"].requests == []
+        assert stack["git_store"].get("wi-1").status is not GitWorkItemStatus.MERGED
         asyncio.run(manager.run_next_work_item("mvp-1"))  # refresh: wi-2 becomes BLOCKED
         assert _status(stack, "wi-2") is WorkItemStatus.BLOCKED
         return stack

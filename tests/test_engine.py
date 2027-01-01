@@ -14,10 +14,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import select
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from textwrap import dedent
@@ -53,8 +59,21 @@ from orchestrator.providers.contracts import ProviderAvailability, ProviderState
 from orchestrator.validation import ValidationCommand, ValidationKind
 from orchestrator.worker_registry import WorkerRegistry
 from orchestrator.worker_selector import Worker
+from orchestrator.worker_health import WorkerHealth
+from orchestrator.stop_cause import StopCause
 
 UTC_T0 = datetime(2026, 9, 19, 10, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+
+
+class _FixedClock:
+    """Clock fixed at a chosen instant (advanced manually by the test)."""
+
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
 
 
 class _FakeAdapter(ProviderAdapter):
@@ -363,7 +382,254 @@ class TestWorkers:
         engine.workers()  # would raise via _NeverCalledAdapter.probe if ever called
 
 
+@pytest.fixture
+def worker_pause_health(tmp_path: Path):
+    clock = _FixedClock(NOW)
+    health = WorkerHealth(tmp_path / "worker_health.sqlite", clock=clock)
+    try:
+        yield health, clock
+    finally:
+        health.close()
+
+
+class TestWorkerPauseExposure:
+    """workers()/status() expose each worker's pause (cause, tier, end or no
+    end) read-only, without creating or writing the health database file."""
+
+    def _engine(self, tmp_path: Path, *, worker_health: WorkerHealth | None = None) -> OrchestratorEngine:
+        config_path = _write_config(tmp_path, include_workers_section=False)
+        return OrchestratorEngine.open(
+            str(config_path),
+            worker_registry=_worker_registry("alice", "bob"),
+            worker_health=worker_health,
+            provider_adapters={"anthropic": _NeverCalledAdapter()},
+        )
+
+    def _pause_alice(self, health: WorkerHealth, clock: _FixedClock) -> None:
+        clock.now = NOW
+        for item in ("wi-alpha", "wi-beta", "wi-gamma"):
+            health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+
+    def test_workers_exposes_pause_cause_tier_and_end(self, tmp_path: Path, worker_pause_health) -> None:
+        health, _ = worker_pause_health
+        engine = self._engine(tmp_path, worker_health=health)
+        for item in ("wi-alpha", "wi-beta"):
+            health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+        health.record_failure("alice", "wi-gamma", StopCause.INACTIVITY, produced_output=False)
+
+        workers = {w.worker_id: w for w in engine.workers()}
+        alice = workers["alice"]
+        assert alice.paused is True
+        assert alice.tier == 1
+        assert alice.cause == "inactivity"
+        assert alice.pause_until == (NOW + timedelta(hours=1)).isoformat()
+        assert alice.out_of_service is False
+        bob = workers["bob"]
+        assert bob.paused is False
+        assert bob.tier == 0
+        assert bob.cause is None
+        assert bob.pause_until is None
+        assert bob.out_of_service is False
+
+    def test_reads_never_create_health_db(self, tmp_path: Path, runtime_worker_health_db: Path) -> None:
+        engine = self._engine(tmp_path)
+        assert not runtime_worker_health_db.exists()
+        assert engine.workers() == engine.status().workers
+        assert not runtime_worker_health_db.exists()
+
+    def test_uninitialized_status_exposes_worker_pause_without_creating_project_state(
+        self, tmp_path: Path, worker_pause_health,
+    ) -> None:
+        health, clock = worker_pause_health
+        engine = self._engine(tmp_path, worker_health=health)
+        self._pause_alice(health, clock)
+
+        snapshot = engine.status()
+
+        assert snapshot.initialized is False
+        assert snapshot.workers == engine.workers()
+        assert next(w for w in snapshot.workers if w.worker_id == "alice").paused
+        assert not ProjectConfig.load(tmp_path / "aido.yaml").project.state_dir.exists()
+
+    def test_status_exposes_worker_pause(self, tmp_path: Path, worker_pause_health) -> None:
+        health, clock = worker_pause_health
+        registry = _worker_registry("alice", "bob")
+        engine = self._engine(tmp_path, worker_health=health)
+        from orchestrator.project_runtime import ProjectRuntime
+
+        config = ProjectConfig.load(tmp_path / "aido.yaml")
+        with ProjectRuntime.open(
+            config, clock=lambda: UTC_T0, worker_registry=registry,
+            provider_adapters={"anthropic": _FakeAdapter()},
+        ) as rt:
+            rt.bootstrap()
+        self._pause_alice(health, clock)
+
+        snapshot = engine.status()
+        workers = {w.worker_id: w for w in snapshot.workers}
+        assert workers["alice"].paused is True
+        assert workers["alice"].tier == 1
+        assert workers["alice"].cause == "technical_error"
+        assert workers["alice"].pause_until == (NOW + timedelta(hours=1)).isoformat()
+        assert workers["bob"].paused is False
+
+    def test_out_of_service_worker_shows_no_end_date(self, tmp_path: Path, worker_pause_health) -> None:
+        health, clock = worker_pause_health
+        engine = self._engine(tmp_path, worker_health=health)
+        health.record_failure("alice", "wi-alpha", StopCause.TECHNICAL_ERROR)
+        health.record_failure("alice", "wi-beta", StopCause.TECHNICAL_ERROR)
+        health.record_failure("alice", "wi-gamma", StopCause.TECHNICAL_ERROR)
+        clock.now = NOW + timedelta(hours=1, seconds=1)
+        health.record_failure("alice", "wi-delta", StopCause.TECHNICAL_ERROR)  # tier 2
+        clock.now = NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1)
+        health.record_failure("alice", "wi-epsilon", StopCause.TECHNICAL_ERROR)  # tier 3
+        clock.now = (
+            NOW + timedelta(hours=1, seconds=1) + timedelta(hours=24, seconds=1) + timedelta(days=7, seconds=1)
+        )
+        health.record_failure("alice", "wi-zeta", StopCause.TECHNICAL_ERROR)  # tier 4
+
+        workers = {w.worker_id: w for w in engine.workers()}
+        alice = workers["alice"]
+        assert alice.paused is True
+        assert alice.tier == 4
+        assert alice.out_of_service is True
+        assert alice.pause_until is None  # no end date
+        assert alice.cause == "technical_error"
+
+
+class TestReactivateWorker:
+    """reactivate_worker() puts a paused worker back in service with a
+    mandatory reason and refuses unknown / not-paused workers clearly."""
+
+    @pytest.fixture
+    def paused_engine(self, tmp_path: Path, worker_pause_health) -> OrchestratorEngine:
+        health, clock = worker_pause_health
+        engine = self._make_engine(tmp_path, health)
+        self._pause_alice(health, clock)
+        assert health.pause_state("alice").paused is True
+        return engine
+
+    def _make_engine(self, tmp_path: Path, health: WorkerHealth) -> OrchestratorEngine:
+        config_path = _write_config(tmp_path, include_workers_section=False)
+        return OrchestratorEngine.open(
+            str(config_path),
+            worker_registry=_worker_registry("alice", "bob"),
+            worker_health=health,
+            provider_adapters={"anthropic": _NeverCalledAdapter()},
+        )
+
+    def _pause_alice(self, health: WorkerHealth, clock: _FixedClock) -> None:
+        clock.now = NOW
+        for item in ("wi-alpha", "wi-beta", "wi-gamma"):
+            health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+
+    def test_reactivate_returns_not_paused_tier_zero(self, paused_engine: OrchestratorEngine) -> None:
+        engine = paused_engine
+        state = engine.reactivate_worker("alice", reason="clé API renouvelée, worker de nouveau fiable")
+        assert state.tier == 0
+        assert state.paused is False
+        assert state.pause_until is None
+        assert state.out_of_service is False
+        assert state.failed_work_items == ()
+        alice = next(w for w in engine.workers() if w.worker_id == "alice")
+        assert alice.paused is False
+        assert alice.tier == 0
+        assert alice.cause is None
+
+    def test_default_api_reads_and_reactivates_shared_pause(
+        self, tmp_path: Path, runtime_worker_health_db: Path,
+    ) -> None:
+        config_path = _write_config(tmp_path)
+        health = WorkerHealth()
+        try:
+            for item in ("wi-alpha", "wi-beta", "wi-gamma"):
+                health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+        finally:
+            health.close()
+        engine = OrchestratorEngine.open(str(config_path), provider_adapters={})
+        before = runtime_worker_health_db.read_bytes()
+        mtime = runtime_worker_health_db.stat().st_mtime_ns
+
+        workers = engine.workers()
+        assert engine.status().workers == workers
+        assert next(w for w in workers if w.worker_id == "alice").paused
+        assert runtime_worker_health_db.read_bytes() == before
+        assert runtime_worker_health_db.stat().st_mtime_ns == mtime
+
+        engine.reactivate_worker("alice", reason="operator check")
+        assert not WorkerHealth.pause_state_for("alice").paused
+
+    def test_reactivate_requires_non_empty_reason(self, paused_engine: OrchestratorEngine) -> None:
+        for bad in ("", "   ", None):  # type: ignore[list-item]
+            with pytest.raises(EngineError, match="non-empty reason"):
+                paused_engine.reactivate_worker("alice", reason=bad)  # type: ignore[arg-type]
+
+    def test_reactivate_refuses_unknown_worker(self, paused_engine: OrchestratorEngine) -> None:
+        with pytest.raises(EngineError, match="unknown worker"):
+            paused_engine.reactivate_worker("nobody", reason="opérateur")
+
+    def test_reactivate_refuses_not_paused_worker(self, paused_engine: OrchestratorEngine) -> None:
+        with pytest.raises(EngineError, match="is not paused"):
+            paused_engine.reactivate_worker("bob", reason="opérateur")
+
+    def test_reactivate_reports_failed_storage_write(self, tmp_path: Path, worker_pause_health) -> None:
+        health, clock = worker_pause_health
+        engine = self._make_engine(tmp_path, health)
+        self._pause_alice(health, clock)
+
+        def deny_delete(action, *_args):
+            return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_DELETE else sqlite3.SQLITE_OK
+
+        health._conn.set_authorizer(deny_delete)
+
+        with pytest.raises(EngineError, match="could not reactivate"):
+            engine.reactivate_worker("alice", reason="operator check")
+        assert WorkerHealth.pause_state_for(
+            "alice", db_path=tmp_path / "worker_health.sqlite", clock=clock,
+        ).paused
+
+    def test_reactivate_preserves_failure_recorded_after_concurrent_reset(
+        self, tmp_path: Path, worker_pause_health, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        health, clock = worker_pause_health
+        engine = self._make_engine(tmp_path, health)
+        self._pause_alice(health, clock)
+        reactivate = health.reactivate
+
+        def after_concurrent_reset(*args, **kwargs):
+            other = WorkerHealth(tmp_path / "worker_health.sqlite", clock=clock)
+            try:
+                other.record_success("alice")
+                other.record_failure("alice", "wi-new", StopCause.TECHNICAL_ERROR)
+            finally:
+                other.close()
+            return reactivate(*args, **kwargs)
+
+        monkeypatch.setattr(health, "reactivate", after_concurrent_reset)
+
+        with pytest.raises(EngineError, match="is not paused"):
+            engine.reactivate_worker("alice", reason="operator check")
+        assert health.pause_state("alice").failed_work_items == (("wi-new", "technical_error"),)
+
+
 class TestStatus:
+    @pytest.mark.parametrize("invalid_contents", [None, b"\xff"])
+    def test_uninitialized_status_survives_unreadable_registry(
+        self, tmp_path: Path, invalid_contents: bytes | None,
+    ) -> None:
+        config_path = _write_config(tmp_path)
+        engine = OrchestratorEngine.open(str(config_path), provider_adapters={})
+        registry_path = tmp_path / "workers.yaml"
+        if invalid_contents is None:
+            registry_path.unlink()
+        else:
+            registry_path.write_bytes(invalid_contents)
+
+        snapshot = engine.status()
+
+        assert snapshot.initialized is False
+        assert snapshot.workers == ()
+
     def test_uninitialized_project_reports_not_initialized(self, tmp_path: Path) -> None:
         config_path = _write_config(tmp_path)
         engine = OrchestratorEngine.open(str(config_path), provider_adapters={"anthropic": _NeverCalledAdapter()})
@@ -766,6 +1032,168 @@ class TestRun:
         assert result.cycles_run == 1
         assert result.all_terminal is True
         assert len(second_runner.calls) == 0
+
+    def test_run_sweeps_only_this_projects_leftover_processes(self, tmp_path: Path, caplog) -> None:
+        from orchestrator.project_runtime import ProjectRuntime
+
+        config_path = _write_config(tmp_path)
+        adapter = _FakeAdapter()
+        mark, foreign_mark = uuid.uuid4().hex, uuid.uuid4().hex
+
+        def verify_before_launch(cwd):
+            assert marked.poll() is not None
+            assert foreign.poll() is None
+            assert unmarked.poll() is None
+            _commit_action("feature.py", "x = 1\n", "DEV A")(cwd)
+
+        runner = _ScriptedRalphRunner([
+            {"topic": "work.completed", "mutate": verify_before_launch},
+            {"topic": "work.completed"},
+        ])
+        engine = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=runner,
+        )
+
+        with ProjectRuntime.open(ProjectConfig.load(config_path), provider_adapters={"anthropic": adapter}) as runtime:
+            runtime.bootstrap()
+            state = runtime.project_store
+            state.create_project(project_id="foreign", name="Foreign", workspace=tmp_path)
+            for project_id, mvp_id, task_id in (("demo", "mvp-old", "wi-old"), ("foreign", "mvp-other", "wi-other")):
+                state.create_mvp(mvp_id=mvp_id, project_id=project_id, objective="Previous milestone")
+                state.create_work_item(work_item_id=task_id, mvp_id=mvp_id, title="Previous work")
+
+            for task_id, execution_mark in (("wi-old", mark), ("wi-other", foreign_mark)):
+                runtime.execution_store.create(
+                    execution_id=task_id, task_id=task_id, worker_id="alice", provider="anthropic",
+                    backend="claude_code", model="sonnet", role="developer", execution_mark=execution_mark,
+                )
+            runtime.validation_store.record_execution_mark("foreign", foreign_mark)
+
+        with ExitStack() as processes:
+            def sleeper(env):
+                process = subprocess.Popen(["sleep", "60"], env=env, start_new_session=True)
+                processes.callback(process.wait, timeout=5)
+                processes.callback(process.kill)
+                return process
+
+            marked = sleeper({"RALPH_EXECUTION_MARK": mark})
+            foreign = sleeper({"RALPH_EXECUTION_MARK": foreign_mark})
+            unmarked = sleeper({})
+            engine.status()
+            engine.validate()
+            assert marked.poll() is None
+            assert engine.run().all_terminal
+            assert foreign.poll() is None
+            assert unmarked.poll() is None
+            assert "terminated 1 leftover process(es) from a previous execution of this project" in caplog.text
+            assert f"{marked.pid} sleep" in caplog.text
+
+    def test_run_refuses_while_an_older_run_holds_a_shared_lock(self, tmp_path: Path) -> None:
+        from orchestrator.delivery_reconciliation import project_lock
+
+        engine = OrchestratorEngine.open(
+            str(_write_config(tmp_path)), provider_adapters={"anthropic": _NeverCalledAdapter()},
+            subprocess_runner=_ScriptedRalphRunner([]),
+        )
+        with project_lock(tmp_path / "state", exclusive=False):
+            with pytest.raises(EngineError, match="another run or reconciliation"):
+                engine.run()
+
+    @pytest.mark.parametrize("inspection_fails", [False, True])
+    def test_run_refuses_to_launch_when_recovery_cannot_finish(self, tmp_path: Path, monkeypatch, inspection_fails):
+        from orchestrator import engine as engine_module
+        from orchestrator.project_runtime import ProjectRuntime
+
+        config_path = _write_config(tmp_path)
+        adapter = _FakeAdapter()
+        with ProjectRuntime.open(ProjectConfig.load(config_path), provider_adapters={"anthropic": adapter}) as runtime:
+            runtime.bootstrap()
+            runtime.validation_store.record_execution_mark("demo", "leftover")
+
+        async def incomplete_sweep(marks, grace):
+            assert marks == ["leftover"]
+            if inspection_fails:
+                raise OSError("/proc unavailable")
+            return [], ["42 sleep"]
+
+        monkeypatch.setattr(engine_module, "_sweep_marked_processes", incomplete_sweep)
+        engine = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=_ScriptedRalphRunner([]),
+        )
+        message = "could not inspect marked processes" if inspection_fails else "still alive after cleanup: 42 sleep"
+        with pytest.raises(EngineError, match=message):
+            engine.run()
+        assert adapter.probe_calls == 0
+
+    @pytest.mark.parametrize("mode", ["workitem", "campaign"])
+    def test_run_recovers_a_real_qa_command_after_sigkill(self, tmp_path: Path, caplog, mode: str) -> None:
+        config_path = _write_config(tmp_path)
+        state_dir = tmp_path / "state"
+        pidfile = tmp_path / "qa.pid"
+        qa_code = (
+            "import os, pathlib, sys, time\n"
+            "pidfile = pathlib.Path(sys.argv[1])\n"
+            "pending = pidfile.with_suffix('.tmp')\n"
+            "pending.write_text(str(os.getpid()), encoding='ascii')\n"
+            "pending.replace(pidfile)\n"
+            "time.sleep(30)\n"
+        )
+        controller_code = dedent("""
+            import asyncio, sys
+            from contextlib import closing
+            from pathlib import Path
+            from orchestrator.campaign import run_campaign
+            from orchestrator.delivery_reconciliation import project_lock
+            from orchestrator.project_runtime import STORE_FILENAMES
+            from orchestrator.validation import DeliveryStage, QualityGateRunner, ValidationCommand, ValidationKind, ValidationStore
+
+            state, workspace, pidfile = map(Path, sys.argv[1:4])
+            mode, qa_code = sys.argv[4:]
+            command = ValidationCommand('crash-test', ValidationKind.UNIT_TEST, (sys.executable, '-c', qa_code, str(pidfile)))
+            with project_lock(state, exclusive=True), closing(ValidationStore(state / STORE_FILENAMES['validation'])) as store:
+                if mode == 'workitem':
+                    store.set_project_commands('demo', [command])
+                    runner = QualityGateRunner(store, tmp_base=state / 'tmp')
+                    asyncio.run(runner.run_gate(project_id='demo', cwd=workspace))
+                else:
+                    asyncio.run(run_campaign(
+                        store, project_id='demo', mvp_id='mvp-1', stage=DeliveryStage.RELEASE,
+                        commands=[command], workspace=workspace, head_sha='HEAD', tmp_base=state / 'tmp',
+                    ))
+        """)
+        runner = _ScriptedRalphRunner([
+            {"topic": "work.completed", "mutate": _commit_action("feature.py", "x = 1\n", "DEV A")},
+            {"topic": "work.completed"},
+        ])
+        engine = OrchestratorEngine.open(
+            str(config_path), provider_adapters={"anthropic": _FakeAdapter()}, subprocess_runner=runner,
+        )
+        with subprocess.Popen([
+            sys.executable, "-c", controller_code, str(state_dir), str(tmp_path / "proj"), str(pidfile), mode, qa_code,
+        ]) as controller:
+            try:
+                deadline = time.monotonic() + 10
+                while not pidfile.exists():
+                    assert controller.poll() is None
+                    assert time.monotonic() < deadline, "QA command did not start"
+                    time.sleep(0.01)
+                pid = int(pidfile.read_text(encoding="ascii"))
+                fd = os.pidfd_open(pid)
+                try:
+                    poller = select.poll()
+                    poller.register(fd, select.POLLIN)
+                    controller.kill()
+                    assert controller.wait(timeout=5) == -signal.SIGKILL
+                    assert not poller.poll(0)
+                    assert engine.run().all_terminal
+                    assert poller.poll(0), "QA command survived the next run"
+                    assert f"{pid} " in caplog.text
+                finally:
+                    with suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    os.close(fd)
+            finally:
+                controller.kill()
 
     @pytest.mark.parametrize("legacy", [False, True])
     def test_refused_merge_is_readable_then_resumed_by_the_next_run(self, tmp_path: Path, monkeypatch, legacy) -> None:
@@ -1533,6 +1961,41 @@ class TestExecutionOutputAndDiagnostics:
         assert diag.last_output == "observed activity"
         assert any(event.kind == "execution.inactivity" and event.payload == {"reason": "no_subprocess_output"} for event in seen)
 
+    @pytest.mark.parametrize("produced_output", [False, True])
+    def test_worker_pause_uses_subprocess_activity_before_public_filtering(
+        self, tmp_path, runtime_worker_health_db, produced_output,
+    ):
+        from orchestrator.ralph_execution_engine import RalphInactivityError
+        from orchestrator.stop_cause import StopCause
+        from orchestrator.worker_health import WorkerHealth
+
+        class InactiveRunner:
+            async def __call__(self, args, cwd, timeout, *, on_output=None):
+                raise RalphInactivityError("inactive", produced_output=produced_output)
+
+        health = WorkerHealth(runtime_worker_health_db)
+        try:
+            for item in ("demo/wi-a", "demo/wi-b"):
+                health.record_failure("alice", item, StopCause.TECHNICAL_ERROR)
+            engine = OrchestratorEngine.open(
+                str(_write_config(tmp_path)),
+                provider_adapters={"anthropic": _FakeAdapter()},
+                subprocess_runner=InactiveRunner(),
+            )
+            events = []
+            engine.run(max_cycles=1, on_event=events.append)
+
+            pauses = [event for event in events if event.kind == "worker.paused"]
+            assert health.pause_state("alice").paused is not produced_output
+            if produced_output:
+                assert not pauses
+            else:
+                [pause] = pauses
+                assert pause.payload["cause"] == "inactivity"
+                assert pause.payload["work_item"] == "demo/wi-1"
+        finally:
+            health.close()
+
     def test_explicit_work_failed_keeps_business_verdict_failed(self, tmp_path: Path) -> None:
         engine = _open_engine(tmp_path, [{"topic": "work.failed", "exit_code": 0}])
         (diag,) = engine.run(max_cycles=1).diagnostics
@@ -1889,6 +2352,17 @@ class TestReopenFailedWorkItem:
 
 
 class TestRetryHumanReviewQAProduction:
+    def test_retry_cannot_launch_qa_while_a_run_holds_the_project_lock(self, tmp_path: Path) -> None:
+        from orchestrator.delivery_reconciliation import project_lock
+
+        engine = OrchestratorEngine.open(
+            str(_write_config(tmp_path)), provider_adapters={"anthropic": _NeverCalledAdapter()},
+            subprocess_runner=_ScriptedRalphRunner([]),
+        )
+        with project_lock(tmp_path / "state", exclusive=True):
+            with pytest.raises(EngineError, match="another run or reconciliation"):
+                engine.retry_human_review_qa("wi-1", candidate_sha="a" * 40, reason="fixed QA", confirm=True)
+
     def test_production_composition_retries_missing_executable_once(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # The legacy classifier matches GNU env's exact English diagnostic.
         monkeypatch.setenv("LANG", "C")
@@ -1980,8 +2454,14 @@ class TestDynamicAvailability:
         assert result.work_items[0].status == "completed"
         assert len(runner.calls) == 2  # DEV A then DEV B: no reviewer skipped
 
-    def test_quota_exhausted_with_a_reset_waits_then_resumes_once_it_is_renewed(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("workers_paused", [False, True])
+    def test_quota_wait_rechecks_worker_eligibility_at_reset(
+        self, tmp_path: Path, runtime_worker_health_db: Path, workers_paused: bool,
+    ) -> None:
         import time
+
+        from orchestrator.stop_cause import StopCause
+        from orchestrator.worker_health import WorkerHealth
 
         config_path = _write_config(tmp_path)
         adapter = _LiveStateAdapter()
@@ -1998,6 +2478,24 @@ class TestDynamicAvailability:
 
         time.sleep(1.7)
         adapter.available, adapter.reason, adapter.reset_in = True, None, None  # quota renewed
+        if workers_paused:
+            now = datetime.now(timezone.utc)
+            health = WorkerHealth(runtime_worker_health_db, clock=lambda: now)
+            try:
+                for worker_id in ("alice", "bob"):
+                    for item in ("wi-a", "wi-b", "wi-c"):
+                        health.record_failure(worker_id, f"other-project/{item}", StopCause.TECHNICAL_ERROR)
+                until = (now + timedelta(hours=1)).isoformat()
+                result = OrchestratorEngine.open(
+                    str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=idle,
+                ).run()
+                assert result.work_items[0].status == "blocked"
+                for worker_id in ("alice", "bob"):
+                    assert f"{worker_id} (technical_error, palier 1, jusqu'au {until})" in result.work_items[0].blocked_reason
+                assert idle.calls == []
+            finally:
+                health.close()
+            return
         runner = _two_step_runner()
         result = OrchestratorEngine.open(
             str(config_path), provider_adapters={"anthropic": adapter}, subprocess_runner=runner,
